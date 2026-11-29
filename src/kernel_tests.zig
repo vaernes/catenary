@@ -15,6 +15,7 @@ test {
     _ = @import("vmm/nested_vmx.zig");
     _ = @import("vmm/buffer_grant.zig");
     _ = @import("user/protocols/clusterd_protocol.zig");
+    _ = @import("user/protocols/span_weave.zig");
     _ = @import("arch/x86_64/vmx.zig");
     _ = @import("user/tui/tui_tests.zig");
     _ = @import("user/tui/stress_tests.zig");

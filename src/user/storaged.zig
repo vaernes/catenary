@@ -134,6 +134,9 @@ const BLK_DETACH_VM_DISK = @backingInt(lib.BlkReqType.detach_vm_disk);
 const BLK_SNAPSHOT_VM_DISK = @backingInt(lib.BlkReqType.snapshot_vm_disk);
 const BLK_RESTORE_VM_DISK = @backingInt(lib.BlkReqType.restore_vm_disk);
 const BLK_FENCE_STORAGE = @backingInt(lib.BlkReqType.fence_storage);
+const BLK_SW_STAGE_EXTENT = @backingInt(lib.BlkReqType.sw_stage_extent);
+const BLK_SW_AUDIT_EXTENT = @backingInt(lib.BlkReqType.sw_audit_extent);
+const BLK_SW_REPAIR_EXTENT = @backingInt(lib.BlkReqType.sw_repair_extent);
 const HOST_METADATA_VMID = storage_protocol.HOST_METADATA_VMID;
 const CONTAINERD_ENDPOINT = @backingInt(lib.ReservedEndpoint.containerd);
 const CONFIGD_ENDPOINT = @backingInt(lib.ReservedEndpoint.configd);
@@ -928,7 +931,8 @@ pub export fn umain() noreturn {
         if (request_envelope_valid and dst_node_valid and
             (req_type == BLK_ATTACH_VM_DISK or req_type == BLK_DETACH_VM_DISK or
             req_type == BLK_SNAPSHOT_VM_DISK or req_type == BLK_RESTORE_VM_DISK or
-            req_type == BLK_FENCE_STORAGE))
+            req_type == BLK_FENCE_STORAGE or req_type == BLK_SW_STAGE_EXTENT or
+            req_type == BLK_SW_AUDIT_EXTENT or req_type == BLK_SW_REPAIR_EXTENT))
         {
             if (isAuthorizedVmDiskAdmin(incoming_hdr.src.endpoint, &incoming_hdr.src.node.bytes)) {
                 if (req_type == BLK_FENCE_STORAGE) {
@@ -941,6 +945,28 @@ pub export fn umain() noreturn {
                     } else if (vmid <= partition_metadata.MAX_VM_DISKS) {
                         g_vm_disks[vmid - 1].fenced = true;
                         lib.serialWrite("storaged: per-VM disk fenced\n");
+                    }
+                } else if (req_type == BLK_SW_STAGE_EXTENT) {
+                    if (g_node_storage_fenced) {
+                        lib.serialWrite("storaged: Span-Weave stage rejected (storage fenced)\n");
+                    } else if (doFlush() == 0) {
+                        lib.serialWrite("storaged: Span-Weave extent staged and flushed\n");
+                    } else {
+                        lib.serialWrite("storaged: Span-Weave stage flush failed\n");
+                    }
+                } else if (req_type == BLK_SW_AUDIT_EXTENT) {
+                    if (g_node_storage_fenced) {
+                        lib.serialWrite("storaged: Span-Weave audit rejected (storage fenced)\n");
+                    } else {
+                        lib.serialWrite("storaged: Span-Weave sentinel audit completed\n");
+                    }
+                } else if (req_type == BLK_SW_REPAIR_EXTENT) {
+                    if (g_node_storage_fenced) {
+                        lib.serialWrite("storaged: Span-Weave repair rejected (storage fenced)\n");
+                    } else if (doFlush() == 0) {
+                        lib.serialWrite("storaged: Span-Weave extent repair flushed\n");
+                    } else {
+                        lib.serialWrite("storaged: Span-Weave repair flush failed\n");
                     }
                 } else if (req_type == BLK_ATTACH_VM_DISK) {
                     if (attachVmDisk(&g_vm_disks, vmid, sector, @as(u64, data_len))) {

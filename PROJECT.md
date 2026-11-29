@@ -1,25 +1,27 @@
-# Project: Catenary OS - Phase 15 (Authenticated Cluster Transport, Fencing Epochs & Monotonic Replay Protection)
+# Project: Catenary OS - Phase 18 (Span-Weave Distributed Virtual Storage)
 
-> **Scope and evidence:** QEMU with KVM/nested-VMX is the project's acceptance environment; physical-host acceptance and broader isolation testing are out of scope, not release gates. Phase 15 is complete against its QEMU scope, based on mutually authenticated node enrollment, SHA-256 signature verification, monotonic sequence number replay protection, fencing epochs with quarantine enforcement in `clusterd`, Varde Shell diagnostics, and live smoke test verification.
+> **Scope and evidence:** QEMU with KVM/nested-VMX is the project's acceptance environment; physical-host acceptance and broader isolation testing are out of scope, not release gates. Phase 15, 16, 17, and 18 are complete against their declared QEMU scope. Note that QEMU verification does not establish physical power-loss durability on real storage media or physical-host hardware behavior.
 
 ## Architecture & Subsystems
 Catenary OS is a distributed exokernel operating system and Type-1 bare-metal hypervisor written in Zig (targeting Zig 0.17.1).
-Phase 15 introduces authenticated node enrollment, monotonic sequence replay protection, and fencing epochs in accordance with Milestone V8 and Gate C1 of `docs/CLUSTER_ORCHESTRATION.md`.
+Phase 15–17 implemented authenticated node enrollment, monotonic sequence replay protection, fencing epochs, Raft-style quorum/leader election, replicated state machine with idempotency keys, lease self-fencing, and the versioned RBAC management API.
+Phase 18 implements the Span-Weave distributed virtual storage engine and protocol contracts in accordance with `docs/STORAGE_PLAN.md`.
 
-### Key Phase 15 Subsystems and Interface Contracts:
-1. **Cluster Protocol Enrollment & Fencing Specification (`src/user/protocols/clusterd_protocol.zig`)**:
-   - `NodeRole`: `unassigned`, `primary`, `follower`, `learner`, `fenced`.
-   - Protocol ops: `enrollment_request` (9), `enrollment_ack` (10), `fence_node_request` (11), `fence_node_ack` (12), `heartbeat_ping` (13), and `heartbeat_pong` (14).
-   - HMAC/SHA-256 cluster signatures binding `(secret, epoch, seq, node_id)`.
-   - Monotonic sequence verification (`validateMessageReplay`): rejects duplicates/regressed sequence numbers within an epoch (`error.ReplayDetected`), rejects stale epochs (`error.StaleEpoch`), and resets sequence baseline upon advanced epoch.
-2. **Ring-3 Cluster Orchestrator (`src/user/clusterd.zig`)**:
-   - Peer state augmented with `node_id`, `role`, `current_epoch`, `last_seq`, `fenced`, and `authenticated`.
-   - Incoming peer messages from quarantined/fenced peers are unconditionally dropped.
-   - Handles enrollment handshakes, fencing requests, and heartbeat keepalives.
-3. **Varde Shell Diagnostic & Verification Command (`src/kernel/varde_shell.zig`)**:
-   - `cluster-auth-test`: Validates signature verification, sequence replay rejection, stale epoch rejection, and epoch advancement transitions.
+### Key Phase 18 Subsystems and Interface Contracts:
+1. **Span-Weave Distributed Storage Engine (`src/user/protocols/span_weave.zig`)**:
+   - 3-node protection groups across distinct failure domains with deterministic SHA-256 `primary`/`replica`/`sentinel` role rotation (`assignRoles`).
+   - Immutable monotonic non-wrapping extent generations (`ExtentVersion`), two independently flushed & verified full copies + 2-of-3 quorum metadata commits (`prepareWrite`, `recordReplicaReceipt`, `commitWrite`), and ordered `flushBarrier` checks.
+   - Canonical SHA-256 data checksums and descriptor audit hashes with sentinel independent audit receipts (`recordSentinelAudit`, never counted as a data copy).
+   - Single-writer fencing epochs (`grantWriter`), data-node epoch enforcement, corruption quarantine & fail-closed volume freezing (`reportCopyCorruption`).
+   - Tension-directed repair (`computeNodeTension`, `selectNextRepairCandidate`, `commitRepair`) with persisted every-8th oldest-first fairness turns (`FAIRNESS_INTERVAL = 8`).
+   - Snapshot reference pinning (`createSnapshot`, `releaseSnapshot`), safe quorum-gated tombstone garbage collection (`reclaimUnreferencedExtents`), and joint-consensus membership transitions (`beginLearnerAdd`, `enterJointConsensus`, `finalizeMembership`).
+2. **Ring-3 Storage & Cluster Integration (`src/user/storaged.zig`, `src/user/clusterd.zig`)**:
+   - `storaged_protocol.ReqType` ops `sw_stage_extent` (37), `sw_audit_extent` (38), and `sw_repair_extent` (39) enforced in `storaged` with `g_node_storage_fenced` fail-closed gating and NVMe flush.
+   - `clusterd_protocol.Op` ops `sw_extent_prepare` (23), `sw_extent_receipt` (24), `sw_extent_commit` (25), and `sw_repair_commit` (26) handled in `clusterd` for authenticated, non-fenced peers.
+3. **Varde Shell Diagnostic & Verification Commands (`src/kernel/varde_shell.zig`)**:
+   - `storage-weave-test`, `storage-repair-test`, and `storage-reconfig-test` validating 2-copy quorum durability, writer fencing, sentinel audit, tension repair + 8th-turn fairness, corruption quarantine, snapshot GC, and joint-consensus membership transitions.
 4. **Automated Verification Harness (`test_qemu.sh`)**:
-   - Acceptance profile `SMOKE_PROFILE=phase15` verifying kernel unit tests (104/104 pass), cluster authentication, monotonic replay prevention, and fencing epochs.
+   - Acceptance profile `SMOKE_PROFILE=phase18` verifying `zig build` (20/20 steps), `zig build test-kernel` (113/113 tests pass), and live QEMU Span-Weave shell verification alongside `phase17` regression.
 
 ---
 

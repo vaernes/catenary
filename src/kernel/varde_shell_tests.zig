@@ -228,4 +228,19 @@ test "varde_shell: all 14 commands execute, format output, and emit exact COM1 m
     varde_shell.dispatch("cluster-mgmt-test");
     try testing.expectEqualStrings("varde_shell: executed 'cluster-mgmt-test'\n", getMilestone());
     try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Unified management API, RBAC roles, version negotiation & audit trail validated.") != null);
+
+    // 24. Phase 18A Span-Weave quorum, 2-copy durability, fencing & sentinel audit
+    varde_shell.dispatch("storage-weave-test");
+    try testing.expectEqualStrings("varde_shell: executed 'storage-weave-test'\n", getMilestone());
+    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Span-Weave quorum, 2-copy durability, fencing & sentinel audit validated.") != null);
+
+    // 25. Phase 18B Span-Weave tension-directed repair & 8th-turn fairness
+    varde_shell.dispatch("storage-repair-test");
+    try testing.expectEqualStrings("varde_shell: executed 'storage-repair-test'\n", getMilestone());
+    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Span-Weave tension-directed repair & 8th-turn fairness validated.") != null);
+
+    // 26. Phase 18C Span-Weave corruption quarantine, snapshot GC & joint membership
+    varde_shell.dispatch("storage-reconfig-test");
+    try testing.expectEqualStrings("varde_shell: executed 'storage-reconfig-test'\n", getMilestone());
+    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Span-Weave corruption quarantine, snapshot GC & joint membership validated.") != null);
 }

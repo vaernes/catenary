@@ -36,6 +36,12 @@ pub const ReqType = enum(u32) {
     restore_vm_disk = 35,
     /// Host/cluster control: fence storage writes for a VM (vmid > 0) or entire node (vmid == 0) at epoch (sector).
     fence_storage = 36,
+    /// Host/cluster control: stage and flush a Span-Weave immutable extent copy.
+    sw_stage_extent = 37,
+    /// Host/cluster control: perform a Span-Weave sentinel audit read/check.
+    sw_audit_extent = 38,
+    /// Host/cluster control: flush a Span-Weave repair extent copy.
+    sw_repair_extent = 39,
 };
 
 /// Block I/O request.  The physical address of the data buffer (for reads:

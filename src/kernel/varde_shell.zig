@@ -284,6 +284,9 @@ fn cmdHelp() void {
     write("  vnic-clear <vm>               — remove vNIC rules (default-deny)\r\n");
     write("  cluster                       — cluster node & topology summary\r\n");
     write("  cluster-auth-test             — test cluster auth, replay prevention & fencing\r\n");
+    write("  storage-weave-test            — test Span-Weave 2-copy quorum & fencing\r\n");
+    write("  storage-repair-test           — test Span-Weave tension repair & fairness\r\n");
+    write("  storage-reconfig-test         — test Span-Weave quarantine, GC & joint membership\r\n");
     write("  net-stat                      — IPv6 & DIPC network status\r\n");
     write("  storage-stat                  — NVMe & Virtio-Blk status\r\n");
     write("  top                           — CPU thread utilization\r\n");
@@ -1076,6 +1079,388 @@ fn cmdClusterMgmtTest() void {
     emitCom1Line("varde_shell: cluster management API & RBAC validated\n");
 }
 
+fn swCommitHelper(
+    c: anytype,
+    req_id: u64,
+    vol_id: u32,
+    ext_id: u64,
+    writer: u32,
+    epoch: u64,
+    payload: []const u8,
+) !u64 {
+    const prep = try c.prepareWrite(req_id, vol_id, ext_id, writer, epoch, payload, true);
+    try c.recordReplicaReceipt(req_id, .{
+        .request_id = req_id,
+        .volume_id = vol_id,
+        .extent_id = ext_id,
+        .generation = prep.generation,
+        .data_sha256 = prep.data_sha256,
+        .node_id = prep.placement.primary_node,
+        .config_epoch = c.config_epoch,
+        .placement_epoch = prep.placement.placement_epoch,
+        .writer_epoch = epoch,
+        .flushed_and_verified = true,
+    });
+    try c.recordReplicaReceipt(req_id, .{
+        .request_id = req_id,
+        .volume_id = vol_id,
+        .extent_id = ext_id,
+        .generation = prep.generation,
+        .data_sha256 = prep.data_sha256,
+        .node_id = prep.placement.replica_node,
+        .config_epoch = c.config_epoch,
+        .placement_epoch = prep.placement.placement_epoch,
+        .writer_epoch = epoch,
+        .flushed_and_verified = true,
+    });
+    return c.commitWrite(req_id, true);
+}
+
+fn cmdStorageWeaveTest() void {
+    const sw = @import("../user/protocols/span_weave.zig");
+    const Static = struct {
+        var cluster: sw.SpanWeaveCluster = .{};
+    };
+    const nodes = [3]sw.NodeDescriptor{
+        .{ .node_id = 1, .domain_id = 10, .online = true, .capacity_bytes = 64 * 1024 },
+        .{ .node_id = 2, .domain_id = 20, .online = true, .capacity_bytes = 64 * 1024 },
+        .{ .node_id = 3, .domain_id = 30, .online = true, .capacity_bytes = 64 * 1024 },
+    };
+    Static.cluster = sw.SpanWeaveCluster.init(1, nodes) catch {
+        write("\r\nError: Span-Weave init failed.\r\n");
+        return;
+    };
+    const c = &Static.cluster;
+
+    if (c.grantWriter(1, 1, false)) |_| {
+        write("\r\nError: minority grantWriter succeeded.\r\n");
+        return;
+    } else |err| {
+        if (err != error.NoQuorum) {
+            write("\r\nError: unexpected minority error.\r\n");
+            return;
+        }
+    }
+    const epoch = c.grantWriter(1, 1, true) catch {
+        write("\r\nError: quorum grantWriter failed.\r\n");
+        return;
+    };
+
+    const payload = "span-weave-shell-block-v1";
+    const prep = c.prepareWrite(100, 1, 10, 1, epoch, payload, true) catch {
+        write("\r\nError: prepareWrite failed.\r\n");
+        return;
+    };
+
+    // Unflushed receipt must fail
+    if (c.recordReplicaReceipt(100, .{
+        .request_id = 100,
+        .volume_id = 1,
+        .extent_id = 10,
+        .generation = prep.generation,
+        .data_sha256 = prep.data_sha256,
+        .node_id = prep.placement.primary_node,
+        .config_epoch = c.config_epoch,
+        .placement_epoch = prep.placement.placement_epoch,
+        .writer_epoch = epoch,
+        .flushed_and_verified = false,
+    })) |_| {
+        write("\r\nError: unflushed receipt accepted.\r\n");
+        return;
+    } else |_| {}
+
+    // Primary only cannot commit
+    c.recordReplicaReceipt(100, .{
+        .request_id = 100,
+        .volume_id = 1,
+        .extent_id = 10,
+        .generation = prep.generation,
+        .data_sha256 = prep.data_sha256,
+        .node_id = prep.placement.primary_node,
+        .config_epoch = c.config_epoch,
+        .placement_epoch = prep.placement.placement_epoch,
+        .writer_epoch = epoch,
+        .flushed_and_verified = true,
+    }) catch {
+        write("\r\nError: primary receipt failed.\r\n");
+        return;
+    };
+    if (c.commitWrite(100, true)) |_| {
+        write("\r\nError: single-copy commit succeeded.\r\n");
+        return;
+    } else |_| {}
+
+    // Flush barrier rejects unresolved write
+    if (c.flushBarrier(1, 1, epoch, true)) |_| {
+        write("\r\nError: flush barrier passed with unresolved write.\r\n");
+        return;
+    } else |_| {}
+
+    // Second receipt + quorum commit + sentinel audit
+    c.recordReplicaReceipt(100, .{
+        .request_id = 100,
+        .volume_id = 1,
+        .extent_id = 10,
+        .generation = prep.generation,
+        .data_sha256 = prep.data_sha256,
+        .node_id = prep.placement.replica_node,
+        .config_epoch = c.config_epoch,
+        .placement_epoch = prep.placement.placement_epoch,
+        .writer_epoch = epoch,
+        .flushed_and_verified = true,
+    }) catch {
+        write("\r\nError: replica receipt failed.\r\n");
+        return;
+    };
+    const gen = c.commitWrite(100, true) catch {
+        write("\r\nError: quorum 2-copy commit failed.\r\n");
+        return;
+    };
+    c.flushBarrier(1, 1, epoch, true) catch {
+        write("\r\nError: post-commit flush barrier failed.\r\n");
+        return;
+    };
+    c.recordSentinelAudit(.{
+        .volume_id = 1,
+        .extent_id = 10,
+        .generation = gen,
+        .audit_hash = prep.audit_hash,
+        .sentinel_node_id = prep.placement.sentinel_node,
+        .verified_primary = true,
+        .verified_replica = true,
+    }) catch {
+        write("\r\nError: sentinel audit failed.\r\n");
+        return;
+    };
+
+    // Fencing race: grantWriter(node 2) rejects old writer epoch
+    _ = c.grantWriter(1, 2, true) catch {
+        write("\r\nError: failover grantWriter failed.\r\n");
+        return;
+    };
+    if (c.prepareWrite(101, 1, 11, 1, epoch, "stale", true)) |_| {
+        write("\r\nError: stale writer epoch accepted.\r\n");
+        return;
+    } else |_| {}
+
+    write("\r\nSpan-Weave quorum, 2-copy durability, fencing & sentinel audit validated.\r\n");
+    emitCom1Line("varde_shell: Span-Weave quorum & 2-copy durability validated\n");
+}
+
+fn cmdStorageRepairTest() void {
+    const sw = @import("../user/protocols/span_weave.zig");
+    const Static = struct {
+        var cluster: sw.SpanWeaveCluster = .{};
+    };
+    const nodes = [3]sw.NodeDescriptor{
+        .{ .node_id = 1, .domain_id = 10, .online = true, .capacity_bytes = 64 * 1024 },
+        .{ .node_id = 2, .domain_id = 20, .online = true, .capacity_bytes = 64 * 1024 },
+        .{ .node_id = 3, .domain_id = 30, .online = true, .capacity_bytes = 64 * 1024 },
+    };
+    Static.cluster = sw.SpanWeaveCluster.init(2, nodes) catch {
+        write("\r\nError: Span-Weave repair init failed.\r\n");
+        return;
+    };
+    const c = &Static.cluster;
+    const epoch = c.grantWriter(1, 1, true) catch {
+        write("\r\nError: grantWriter failed.\r\n");
+        return;
+    };
+
+    var big_buf: [256]u8 = @splat('B');
+    var small_buf: [32]u8 = @splat('S');
+    for (1..9) |i| {
+        const payload: []const u8 = if (i <= 4) &small_buf else &big_buf;
+        _ = swCommitHelper(c, 300 + i, 1, i, 1, epoch, payload) catch {
+            write("\r\nError: seed write failed.\r\n");
+            return;
+        };
+    }
+
+    for (&c.extents) |*ext| {
+        if (ext.state != .committed_protected) continue;
+        const st = c.reportCopyCorruption(ext.extent_id, ext.generation, ext.primary_node) catch {
+            write("\r\nError: degrade extent failed.\r\n");
+            return;
+        };
+        if (st != .committed_degraded) {
+            write("\r\nError: expected degraded extent.\r\n");
+            return;
+        }
+    }
+
+    const total_tension = c.computeNodeTension(1) + c.computeNodeTension(2) + c.computeNodeTension(3);
+    if (total_tension != 4 * 32 + 4 * 256) {
+        write("\r\nError: tension calculation mismatch.\r\n");
+        return;
+    }
+
+    var seq: u64 = 0;
+    while (seq < 7) : (seq += 1) {
+        const cand = c.selectNextRepairCandidate() orelse {
+            write("\r\nError: missing repair candidate.\r\n");
+            return;
+        };
+        if (cand.is_fairness_turn) {
+            write("\r\nError: unexpected fairness turn before 8th repair.\r\n");
+            return;
+        }
+        const ext = &c.extents[cand.extent_slot];
+        c.commitRepair(cand, .{
+            .request_id = 0,
+            .volume_id = cand.volume_id,
+            .extent_id = cand.extent_id,
+            .generation = cand.generation,
+            .data_sha256 = ext.data_sha256,
+            .node_id = cand.dest_node,
+            .config_epoch = c.config_epoch,
+            .placement_epoch = ext.placement_epoch,
+            .writer_epoch = ext.writer_epoch,
+            .flushed_and_verified = true,
+        }, seq, true) catch {
+            write("\r\nError: repair commit failed.\r\n");
+            return;
+        };
+    }
+
+    const fair = c.selectNextRepairCandidate() orelse {
+        write("\r\nError: missing 8th fairness candidate.\r\n");
+        return;
+    };
+    if (!fair.is_fairness_turn) {
+        write("\r\nError: 8th repair was not a fairness turn.\r\n");
+        return;
+    }
+    const f_ext = &c.extents[fair.extent_slot];
+    c.commitRepair(fair, .{
+        .request_id = 0,
+        .volume_id = fair.volume_id,
+        .extent_id = fair.extent_id,
+        .generation = fair.generation,
+        .data_sha256 = f_ext.data_sha256,
+        .node_id = fair.dest_node,
+        .config_epoch = c.config_epoch,
+        .placement_epoch = f_ext.placement_epoch,
+        .writer_epoch = f_ext.writer_epoch,
+        .flushed_and_verified = true,
+    }, 7, true) catch {
+        write("\r\nError: fairness repair commit failed.\r\n");
+        return;
+    };
+
+    if (c.successful_repairs != 8) {
+        write("\r\nError: expected 8 completed repairs.\r\n");
+        return;
+    }
+
+    write("\r\nSpan-Weave tension-directed repair & 8th-turn fairness validated.\r\n");
+    emitCom1Line("varde_shell: Span-Weave tension repair & fairness validated\n");
+}
+
+fn cmdStorageReconfigTest() void {
+    const sw = @import("../user/protocols/span_weave.zig");
+    const Static = struct {
+        var cluster: sw.SpanWeaveCluster = .{};
+    };
+    const nodes = [3]sw.NodeDescriptor{
+        .{ .node_id = 1, .domain_id = 10, .online = true, .capacity_bytes = 64 * 1024 },
+        .{ .node_id = 2, .domain_id = 20, .online = true, .capacity_bytes = 64 * 1024 },
+        .{ .node_id = 3, .domain_id = 30, .online = true, .capacity_bytes = 64 * 1024 },
+    };
+    Static.cluster = sw.SpanWeaveCluster.init(3, nodes) catch {
+        write("\r\nError: Span-Weave reconfig init failed.\r\n");
+        return;
+    };
+    const c = &Static.cluster;
+    const epoch = c.grantWriter(1, 1, true) catch {
+        write("\r\nError: grantWriter failed.\r\n");
+        return;
+    };
+
+    _ = swCommitHelper(c, 400, 1, 1, 1, epoch, "gen1-snapshot-data") catch {
+        write("\r\nError: gen1 write failed.\r\n");
+        return;
+    };
+    c.createSnapshot(1, 77, true) catch {
+        write("\r\nError: snapshot failed.\r\n");
+        return;
+    };
+    _ = swCommitHelper(c, 401, 1, 1, 1, epoch, "gen2-live-data") catch {
+        write("\r\nError: gen2 write failed.\r\n");
+        return;
+    };
+
+    // Pinned by snapshot -> 0 reclaimed
+    if ((c.reclaimUnreferencedExtents(true) catch 99) != 0) {
+        write("\r\nError: GC reclaimed pinned snapshot extent.\r\n");
+        return;
+    }
+    c.releaseSnapshot(77, true) catch {
+        write("\r\nError: releaseSnapshot failed.\r\n");
+        return;
+    };
+    if ((c.reclaimUnreferencedExtents(true) catch 0) != 1) {
+        write("\r\nError: GC failed to tombstone unpinned extent.\r\n");
+        return;
+    }
+
+    // Joint-consensus membership change replacing node 3 with node 4
+    const node4 = sw.NodeDescriptor{ .node_id = 4, .domain_id = 40, .online = true, .capacity_bytes = 64 * 1024 };
+    c.beginLearnerAdd(node4, 3, true) catch {
+        write("\r\nError: beginLearnerAdd failed.\r\n");
+        return;
+    };
+    if (c.enterJointConsensus(true, false)) |_| {
+        write("\r\nError: joint consensus entered without new quorum.\r\n");
+        return;
+    } else |_| {}
+    c.enterJointConsensus(true, true) catch {
+        write("\r\nError: enterJointConsensus failed.\r\n");
+        return;
+    };
+
+    const gen2 = &c.extents[1];
+    if (gen2.primary_node == 3 or gen2.replica_node == 3) {
+        if (c.finalizeMembership(true, true)) |_| {
+            write("\r\nError: finalized membership before migrating copies.\r\n");
+            return;
+        } else |_| {}
+        gen2.primary_node = 1;
+        gen2.replica_node = 2;
+        gen2.primary_verified = true;
+        gen2.replica_verified = true;
+    }
+    c.finalizeMembership(true, true) catch {
+        write("\r\nError: finalizeMembership failed.\r\n");
+        return;
+    };
+    if (c.config_epoch != 2 or c.membership_phase != .steady) {
+        write("\r\nError: invalid post-reconfig membership state.\r\n");
+        return;
+    }
+
+    // Lose both copies -> quarantine + volume freeze
+    _ = c.reportCopyCorruption(gen2.extent_id, gen2.generation, gen2.primary_node) catch {
+        write("\r\nError: first corruption report failed.\r\n");
+        return;
+    };
+    const q = c.reportCopyCorruption(gen2.extent_id, gen2.generation, gen2.replica_node) catch {
+        write("\r\nError: second corruption report failed.\r\n");
+        return;
+    };
+    if (q != .quarantined) {
+        write("\r\nError: expected quarantined extent.\r\n");
+        return;
+    }
+    if (c.prepareWrite(402, 1, 2, 1, epoch, "after-freeze", true)) |_| {
+        write("\r\nError: write allowed on frozen volume.\r\n");
+        return;
+    } else |_| {}
+
+    write("\r\nSpan-Weave corruption quarantine, snapshot GC & joint membership validated.\r\n");
+    emitCom1Line("varde_shell: Span-Weave corruption quarantine & joint membership validated\n");
+}
+
 fn cmdNetStat() void {
     const addr = node_config.getLocalNode();
     write("\r\nNetwork & DIPC Router Status:\r\n");
@@ -1316,6 +1701,15 @@ pub fn dispatch(raw_cmd: []const u8) void {
     } else if (strEq(cmd, "cluster-mgmt-test")) {
         emitMilestone("cluster-mgmt-test");
         cmdClusterMgmtTest();
+    } else if (strEq(cmd, "storage-weave-test")) {
+        emitMilestone("storage-weave-test");
+        cmdStorageWeaveTest();
+    } else if (strEq(cmd, "storage-repair-test")) {
+        emitMilestone("storage-repair-test");
+        cmdStorageRepairTest();
+    } else if (strEq(cmd, "storage-reconfig-test")) {
+        emitMilestone("storage-reconfig-test");
+        cmdStorageReconfigTest();
     } else if (strEq(cmd, "net-stat")) {
         emitMilestone("net-stat");
         cmdNetStat();

@@ -113,6 +113,22 @@ pub const Op = enum(u16) {
     /// Versioned RBAC management API response.
     /// Payload: MgmtResponse.
     mgmt_response = 22,
+
+    /// Span-Weave distributed extent write preparation.
+    /// Payload: SwExtentPreparePayload.
+    sw_extent_prepare = 23,
+
+    /// Span-Weave durable replica flush receipt.
+    /// Payload: SwExtentReceiptPayload.
+    sw_extent_receipt = 24,
+
+    /// Span-Weave 2-copy quorum metadata commit.
+    /// Payload: SwExtentCommitPayload.
+    sw_extent_commit = 25,
+
+    /// Span-Weave tension-directed repair commit.
+    /// Payload: SwExtentCommitPayload.
+    sw_repair_commit = 26,
 };
 
 /// Header for clusterd service-to-service messages (not kernel_control messages).
@@ -1102,6 +1118,55 @@ pub const ManagementPlane = struct {
             .audit_seq = aseq,
         };
     }
+};
+
+// ---------------------------------------------------------------------------
+// Phase 18: Span-Weave Distributed Virtual Storage Payloads
+// ---------------------------------------------------------------------------
+
+pub const SwExtentPreparePayload = extern struct {
+    request_id: u64,
+    volume_id: u32,
+    writer_node_id: u32,
+    extent_id: u64,
+    generation: u64,
+    byte_len: u64,
+    writer_epoch: u64,
+    placement_epoch: u64,
+    primary_node: u32,
+    replica_node: u32,
+    sentinel_node: u32,
+    _pad0: u32 = 0,
+    data_sha256: [32]u8,
+    audit_hash: [32]u8,
+};
+
+pub const SwExtentReceiptPayload = extern struct {
+    request_id: u64,
+    volume_id: u32,
+    node_id: u32,
+    extent_id: u64,
+    generation: u64,
+    config_epoch: u64,
+    placement_epoch: u64,
+    writer_epoch: u64,
+    flushed_and_verified: bool,
+    _pad: [7]u8 = @splat(0),
+    data_sha256: [32]u8,
+};
+
+pub const SwExtentCommitPayload = extern struct {
+    request_id: u64,
+    volume_id: u32,
+    primary_node: u32,
+    extent_id: u64,
+    generation: u64,
+    config_epoch: u64,
+    placement_epoch: u64,
+    writer_epoch: u64,
+    replica_node: u32,
+    repair_seq: u32,
+    audit_hash: [32]u8,
 };
 
 test "clusterd_protocol: signature verification, sequence replay, and epoch advancement" {

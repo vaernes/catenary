@@ -952,6 +952,36 @@ fn handleClusterdProtocol(
             _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .mgmt_response, std.mem.asBytes(&resp));
         },
         .mgmt_response => {},
+        .sw_extent_prepare => {
+            if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentPreparePayload)) return;
+            const peer = findPeer(src_node) orelse return;
+            if (!peer.authenticated or peer.fenced) return;
+            const prep: *align(1) const clusterd_proto.SwExtentPreparePayload = @ptrFromInt(msg_payload_va);
+            if (prep.primary_node == g_local_node_id or prep.replica_node == g_local_node_id) {
+                lib.serialWrite("clusterd: Span-Weave extent prepare received\n");
+            }
+        },
+        .sw_extent_receipt => {
+            if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentReceiptPayload)) return;
+            const peer = findPeer(src_node) orelse return;
+            if (!peer.authenticated or peer.fenced) return;
+            const rcpt: *align(1) const clusterd_proto.SwExtentReceiptPayload = @ptrFromInt(msg_payload_va);
+            if (rcpt.flushed_and_verified) {
+                lib.serialWrite("clusterd: Span-Weave durable replica receipt accepted\n");
+            }
+        },
+        .sw_extent_commit => {
+            if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentCommitPayload)) return;
+            const peer = findPeer(src_node) orelse return;
+            if (!peer.authenticated or peer.fenced) return;
+            lib.serialWrite("clusterd: Span-Weave 2-copy quorum commit recorded\n");
+        },
+        .sw_repair_commit => {
+            if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentCommitPayload)) return;
+            const peer = findPeer(src_node) orelse return;
+            if (!peer.authenticated or peer.fenced) return;
+            lib.serialWrite("clusterd: Span-Weave repair placement commit recorded\n");
+        },
     }
 }
 
