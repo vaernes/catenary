@@ -991,7 +991,7 @@ pub export fn umain() noreturn {
     const text_phys = lib.syscall(SYS_ALLOC_DMA, 2, 0, token);
     if (text_phys == 0) {
         lib.serialWrite("configd: DMA alloc failed\n");
-        while (true) asm volatile ("pause");
+        while (true) lib.cpuRelax();
     }
     // Slot 1 physical = slot 0 + PAGE_SIZE
     const dipc_phys: u64 = text_phys + PAGE_SIZE;
@@ -1072,7 +1072,7 @@ pub export fn umain() noreturn {
         }
 
         _ = lib.syscall(lib.SYS_YIELD, 0, 0, token);
-        asm volatile ("pause");
+        lib.cpuRelax();
     }
 }
 

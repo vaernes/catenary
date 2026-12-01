@@ -23,6 +23,7 @@ CORRUPT_JOURNAL=0
 JOURNAL_RECOVERY=0
 JOURNAL_HEADER_PRESENT=0
 USE_UEFI=0
+BOOT_FROM_NVME=0
 OVMF_VARS_TMP=""
 QEMU_UEFI_ARGS=()
 
@@ -32,6 +33,7 @@ DEFAULT_VMX_EPT_PATTERNS=""
 DEFAULT_VMX_LINUX_PATTERNS=""
 NVME_DEVICE_ARGS=()
 QEMU_NETDEV_ARGS="-netdev user,id=net0"
+QEMU_NET_DEVICE_ARGS="-device virtio-net-pci,netdev=net0,romfile="
 
 case "${SMOKE_PROFILE}" in
     default)
@@ -210,6 +212,40 @@ case "${SMOKE_PROFILE}" in
         DEFAULT_VMX_EPT_PATTERNS="VMX: initialized EPT root for VM 1"
         DEFAULT_VMX_LINUX_PATTERNS="VMX: launching VM 1 on core 0;Linux version;Catenary OS Guest Init: SUCCESS"
         ;;
+    phase30)
+        if [ "${SMP:-4}" -lt 4 ]; then
+            SMP=4
+        fi
+        DEFAULT_TIMEOUT_SECS=180
+        DEFAULT_ZIG_BUILD_ARGS="-Dserial_syscall_keepalive=false -Dvmm_active=true -Dvmm_launch_linux=true"
+        DEFAULT_CORE_PATTERNS="booting...;smp: AP core;selftest: PASS paging.canonical;Timer initialized.;inputd: registered at endpoint 8;windowd: registered at endpoint 9;varde_shell: vm-create-full admitted profile=uefi-smp2;VMX: staged UEFI Full-VM for VM 2 warm_reboot=0;VMX: LAPIC SIPI waking AP vCPU;VMX: AP vCPU halted cleanly;uefi_vm: SMP 2-vCPU verified via LAPIC SIPI (vcpu1_apic_id=1);uefi_vm: ready"
+        DEFAULT_VMX_EPT_PATTERNS="VMX: initialized EPT root for VM 1;VMX: initialized EPT root for VM 2"
+        DEFAULT_VMX_LINUX_PATTERNS="VMX: launching VM 1 on core 0"
+        ;;
+    phase31-e1000)
+        if [ "${SMP:-2}" -lt 2 ]; then
+            SMP=2
+        fi
+        DEFAULT_TIMEOUT_SECS=150
+        DEFAULT_ZIG_BUILD_ARGS="-Dserial_syscall_keepalive=false -Dvmm_active=true -Dvmm_launch_linux=false -Dcluster_secret=catenary-prod-acceptance-key-2026"
+        QEMU_NETDEV_ARGS="-netdev user,id=net0,hostfwd=tcp:127.0.0.1:18080-10.0.2.15:8080"
+        QEMU_NET_DEVICE_ARGS="-device e1000,netdev=net0,romfile="
+        DEFAULT_CORE_PATTERNS="booting...;smp: AP core;selftest: PASS paging.canonical;Timer initialized.;netd: Intel e1000 NIC ready;clusterd: HTTP management API listening on TCP 8080;clusterd: HTTP management request served;clusterd: cluster genesis initialized via ManagementPlane;clusterd: encrypted HTTP management request verified;clusterd: encrypted HTTP management replay/auth rejected"
+        DEFAULT_VMX_EPT_PATTERNS=""
+        DEFAULT_VMX_LINUX_PATTERNS=""
+        ;;
+    phase31-nvme)
+        if [ "${SMP:-2}" -lt 2 ]; then
+            SMP=2
+        fi
+        USE_UEFI=1
+        BOOT_FROM_NVME=1
+        DEFAULT_TIMEOUT_SECS=150
+        DEFAULT_ZIG_BUILD_ARGS="-Dproduction=true -Dcluster_secret=catenary-prod-acceptance-key-2026 -Dserial_syscall_keepalive=false -Dvmm_active=true -Dvmm_launch_linux=true"
+        DEFAULT_CORE_PATTERNS="booting...;SECURE BOOT: Integrity verified. Kernel trusted.;smp: AP core;selftest: PASS paging.canonical;Timer initialized.;containerd: smoke block WRITE SUCCESS!;inputd: registered at endpoint 8;windowd: registered at endpoint 9;clusterd: requesting local MicroVM launch"
+        DEFAULT_VMX_EPT_PATTERNS="VMX: initialized EPT root for VM 1"
+        DEFAULT_VMX_LINUX_PATTERNS="VMX: launching VM 1 on core 0;Linux version;Catenary OS Guest Init: SUCCESS"
+        ;;
     no-nvme)
         NVME_DEVICE_ARGS=()
         DEFAULT_CORE_PATTERNS="booting...;selftest: PASS paging.canonical;Timer initialized.;storaged: no NVMe found; block requests will fail;containerd: block I/O FAILED"
@@ -278,31 +314,38 @@ pattern_seen() {
 echo "[+] Building Catenary OS..."
 zig build ${ZIG_BUILD_ARGS}
 
-echo "[+] Preparing ISO..."
-mkdir -p iso_root/boot
-mkdir -p iso_root/modules
-mkdir -p iso_root/EFI/BOOT
-cp zig-out/bin/kernel.elf iso_root/boot/
-cp zig-out/bin/netd iso_root/modules/netd.elf
-cp zig-out/bin/storaged iso_root/modules/storaged.elf
-cp zig-out/bin/dashd iso_root/modules/dashd.elf
-cp zig-out/bin/containerd iso_root/modules/containerd.elf
-cp zig-out/bin/clusterd iso_root/modules/clusterd.elf
-cp zig-out/bin/inputd iso_root/modules/inputd.elf
-cp zig-out/bin/windowd iso_root/modules/windowd.elf
-cp zig-out/bin/configd iso_root/modules/configd.elf
-KERNEL_SHA256=$(sha256sum zig-out/bin/kernel.elf | awk '{print $1}')
-sed "/kernel_path:/a\\    cmdline: golden_hash=${KERNEL_SHA256}" limine.conf > iso_root/limine.conf
-cp limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin iso_root/
-cp limine/BOOTX64.EFI iso_root/EFI/BOOT/BOOTX64.EFI
+QEMU_BOOT_ARGS=(-cdrom catenary.iso -boot d)
+if [ "${BOOT_FROM_NVME}" -eq 1 ]; then
+    echo "[+] Installing Catenary OS onto GPT/FAT32 NVMe image (${NVME_DISK_IMAGE})..."
+    ./tools/install_nvme_disk.sh "${NVME_DISK_IMAGE}"
+    QEMU_BOOT_ARGS=()
+else
+    echo "[+] Preparing ISO..."
+    mkdir -p iso_root/boot
+    mkdir -p iso_root/modules
+    mkdir -p iso_root/EFI/BOOT
+    cp zig-out/bin/kernel.elf iso_root/boot/
+    cp zig-out/bin/netd iso_root/modules/netd.elf
+    cp zig-out/bin/storaged iso_root/modules/storaged.elf
+    cp zig-out/bin/dashd iso_root/modules/dashd.elf
+    cp zig-out/bin/containerd iso_root/modules/containerd.elf
+    cp zig-out/bin/clusterd iso_root/modules/clusterd.elf
+    cp zig-out/bin/inputd iso_root/modules/inputd.elf
+    cp zig-out/bin/windowd iso_root/modules/windowd.elf
+    cp zig-out/bin/configd iso_root/modules/configd.elf
+    KERNEL_SHA256=$(sha256sum zig-out/bin/kernel.elf | awk '{print $1}')
+    sed "/kernel_path:/a\\    cmdline: golden_hash=${KERNEL_SHA256}" limine.conf > iso_root/limine.conf
+    cp limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin iso_root/
+    cp limine/BOOTX64.EFI iso_root/EFI/BOOT/BOOTX64.EFI
 
-xorriso -as mkisofs -b limine-bios-cd.bin \
-    -no-emul-boot -boot-load-size 4 -boot-info-table \
-    --efi-boot limine-uefi-cd.bin \
-    -efi-boot-part --efi-boot-image --protective-msdos-label \
-    iso_root -o catenary.iso
+    xorriso -as mkisofs -b limine-bios-cd.bin \
+        -no-emul-boot -boot-load-size 4 -boot-info-table \
+        --efi-boot limine-uefi-cd.bin \
+        -efi-boot-part --efi-boot-image --protective-msdos-label \
+        iso_root -o catenary.iso
 
-./limine/limine bios-install catenary.iso
+    ./limine/limine bios-install catenary.iso
+fi
 
 rm -f qemu_serial.log qemu.pid /tmp/catenary_qemu_mon.sock
 
@@ -380,7 +423,7 @@ GTK_PATH= qemu-system-x86_64 \
     -cpu "${CPU}" -accel "${ACCEL}" \
     -smp "${SMP:-2}" \
     "${QEMU_UEFI_ARGS[@]}" \
-    -cdrom catenary.iso -boot d \
+    "${QEMU_BOOT_ARGS[@]}" \
     -chardev file,id=s0,path=qemu_serial.log \
     -serial chardev:s0 \
     -monitor unix:/tmp/catenary_qemu_mon.sock,server,nowait \
@@ -388,7 +431,7 @@ GTK_PATH= qemu-system-x86_64 \
     -pidfile qemu.pid \
     -no-reboot \
     -daemonize \
-    ${QEMU_NETDEV_ARGS} -device virtio-net-pci,netdev=net0,romfile= \
+    ${QEMU_NETDEV_ARGS} ${QEMU_NET_DEVICE_ARGS} \
     "${NVME_DEVICE_ARGS[@]}"
 
 cleanup() {
@@ -1201,6 +1244,29 @@ except urllib.error.HTTPError as err:
 PY
 }
 
+inject_ui_phase30_keys() {
+    python3 -c '
+import socket, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect("/tmp/catenary_qemu_mon.sock")
+time.sleep(0.2)
+
+def send_keys(keys, delay=0.08):
+    for k in keys:
+        s.sendall(f"sendkey {k}\n".encode())
+        time.sleep(delay)
+
+def send_command(command, delay=0.05):
+    special = {" ": "spc", "-": "minus", ".": "dot", ":": "shift-semicolon"}
+    send_keys([special.get(ch, ch) for ch in command] + ["ret"], delay)
+
+send_keys(["f4"], 0.2)
+send_command("vm-create-full uefi-smp2")
+s.close()
+'
+}
+
 echo "[+] Waiting for all milestones (timeout ${TIMEOUT_SECS}s)..."
 ok=0
 required_patterns=()
@@ -1319,10 +1385,17 @@ for ((i=0; i<${TIMEOUT_SECS}; i++)); do
                 ui_keys_injected=1
             fi
         fi
-        if [ "${SMOKE_PROFILE}" = "phase28" ] && [ "${ui_keys_injected}" -eq 0 ]; then
+        if { [ "${SMOKE_PROFILE}" = "phase28" ] || [ "${SMOKE_PROFILE}" = "phase31-e1000" ]; } && [ "${ui_keys_injected}" -eq 0 ]; then
             if pattern_seen "clusterd: HTTP management API listening on TCP 8080"; then
                 echo "[+] Probing live host->guest IPv4 HTTP & ChaCha20-Poly1305 API on http://127.0.0.1:18080..."
                 run_phase28_http_probe
+                ui_keys_injected=1
+            fi
+        fi
+        if [ "${SMOKE_PROFILE}" = "phase30" ] && [ "${ui_keys_injected}" -eq 0 ]; then
+            if pattern_seen "windowd: registered at endpoint 9" && pattern_seen "inputd: registered at endpoint 8" && pattern_seen "kernel_control: staged MicroVM launched via DIPC"; then
+                echo "[+] Injecting Phase 30 Multi-vCPU SMP Full-VM keystrokes via QEMU monitor..."
+                inject_ui_phase30_keys
                 ui_keys_injected=1
             fi
         fi
@@ -1406,17 +1479,17 @@ if [ "${ok}" -eq 1 ]; then
             exit 1
         fi
     fi
-    if [ "${SMOKE_PROFILE}" = "phase29" ]; then
+    if [ "${SMOKE_PROFILE}" = "phase29" ] || [ "${SMOKE_PROFILE}" = "phase31-nvme" ]; then
         sb_count=$(grep -Fc "SECURE BOOT: Service verified" qemu_serial.log 2>/dev/null || true)
         if [ "${sb_count}" -ne 8 ]; then
-            echo "[!] SMOKE FAIL: Phase 29 expected 8 verified Ring-3 services, saw ${sb_count}"
+            echo "[!] SMOKE FAIL: ${SMOKE_PROFILE} expected 8 verified Ring-3 services, saw ${sb_count}"
             exit 1
         fi
         if grep -Eq "SECURE BOOT WARNING: No golden hash|Permissive mode active|SECURITY WARNING: default cluster secret" qemu_serial.log; then
-            echo "[!] SMOKE FAIL: Phase 29 permissive/default security warning observed"
+            echo "[!] SMOKE FAIL: ${SMOKE_PROFILE} permissive/default security warning observed"
             exit 1
         fi
-        echo "[+] Phase 29 UEFI full kernel + 8/8 service Secure Boot verified cleanly."
+        echo "[+] ${SMOKE_PROFILE} UEFI full kernel + 8/8 service Secure Boot verified cleanly."
     fi
     if [ "${CORRUPT_METADATA}" -eq 1 ] &&
         grep -Eq "containerd: (smoke block WRITE SUCCESS!|partition header write requested)" qemu_serial.log; then

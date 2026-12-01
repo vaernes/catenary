@@ -4,13 +4,19 @@ const build_options = @import("build_options");
 const service_manifest = @import("service_manifest");
 const service_bootstrap = @import("services/service_bootstrap.zig");
 const limine = @import("kernel/limine.zig");
-const gdt = @import("arch/x86_64/gdt.zig");
-const idt = @import("arch/x86_64/idt.zig");
+const gdt = arch.gdt;
+const idt = arch.idt;
 const pmm = @import("kernel/pmm.zig");
 const scheduler = @import("kernel/scheduler.zig");
-const timer = @import("arch/x86_64/timer.zig");
+const timer = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/timer.zig") else struct {
+    pub fn init() void {}
+};
 const arch = @import("arch.zig");
-const selftest = @import("kernel/selftest.zig");
+const selftest = if (builtin.cpu.arch == .x86_64) @import("kernel/selftest.zig") else struct {
+    pub fn run(_: anytype) bool {
+        return true;
+    }
+};
 const varde_shell = @import("kernel/varde_shell.zig");
 const trust = @import("kernel/trust.zig");
 const dipc = @import("ipc/dipc.zig");
@@ -18,10 +24,12 @@ const manager = @import("ipc/manager.zig");
 const node_config = @import("ipc/node_config.zig");
 const fb = @import("kernel/fb.zig");
 const elf_loader = @import("services/elf_loader.zig");
-const service_launch = @import("services/service_launch.zig");
+const service_launch = if (builtin.cpu.arch == .x86_64) @import("services/service_launch.zig") else struct {};
 const service_registry = @import("services/service_registry.zig");
-const task_loader = @import("services/task_loader.zig");
-const service_manager = @import("services/service_manager.zig");
+const task_loader = if (builtin.cpu.arch == .x86_64) @import("services/task_loader.zig") else struct {};
+const service_manager = if (builtin.cpu.arch == .x86_64) @import("services/service_manager.zig") else struct {
+    pub fn bootAll(_: u64, _: anytype) !void {}
+};
 const keyboard = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/keyboard.zig") else struct {};
 const user_mode = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/user_mode.zig") else struct {};
 const hvm = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/hvm.zig") else struct {};

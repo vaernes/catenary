@@ -38,8 +38,8 @@ fn acquireLock() u64 {
         );
     }
     while (@atomicRmw(bool, &bridge_lock, .Xchg, true, .seq_cst)) {
-        if (!builtin.is_test and comptime builtin.cpu.arch == .x86_64) {
-            asm volatile ("pause");
+        if (!builtin.is_test) {
+            @import("../arch.zig").cpu.pause();
         } else {
             std.atomic.spinLoopHint();
         }
@@ -157,7 +157,7 @@ fn translateGuestPageHpa(vmid: u32, page_gpa: u64) ?u64 {
         const raw = translate(vmid, aligned) orelse return null;
         return raw & ~@as(u64, 0xFFF);
     }
-    if (!builtin.is_test) {
+    if (comptime @import("builtin").cpu.arch == .x86_64 and !builtin.is_test) {
         const microvm_reg = @import("microvm_registry.zig");
         const inst = microvm_reg.findMutable(vmid) orelse return null;
         const root = inst.ept_pml4_phys orelse return null;
@@ -172,7 +172,7 @@ fn injectGuestIrq(vmid: u32, vector: u8) void {
         inject(vmid, vector);
         return;
     }
-    if (!@import("builtin").is_test) {
+    if (comptime @import("builtin").cpu.arch == .x86_64 and !@import("builtin").is_test) {
         const vmx = @import("../arch/x86_64/vmx.zig");
         vmx.injectGuestInterrupt(vmid, vector);
     }

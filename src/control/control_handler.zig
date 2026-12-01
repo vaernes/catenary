@@ -7,7 +7,7 @@ const node_config = @import("../ipc/node_config.zig");
 const control_protocol = @import("control_protocol.zig");
 const pmm = @import("../kernel/pmm.zig");
 const router = @import("../ipc/router.zig");
-const arch_cpu = @import("../arch/x86_64/cpu.zig");
+const arch_cpu = @import("../arch.zig").cpu;
 const trust = @import("../kernel/trust.zig");
 const service_bootstrap = @import("../services/service_bootstrap.zig");
 
@@ -23,15 +23,11 @@ pub const HandleError = (error{
 } || dipc.AllocError || router.RouteError);
 
 fn serialWrite(s: []const u8) void {
-    const smp = @import("../arch/x86_64/smp.zig");
-    smp.serialAcquire();
-    defer smp.serialRelease();
+    const arch_layer = @import("../arch.zig");
+    arch_layer.smp.serialAcquire();
+    defer arch_layer.smp.serialRelease();
     for (s) |c| {
-        asm volatile ("outb %al, %dx"
-            :
-            : [al] "{al}" (c),
-              [dx] "{dx}" (@as(u16, 0x3F8)),
-        );
+        arch_layer.cpu.outb(0x3F8, c);
     }
 }
 
@@ -437,17 +433,17 @@ pub fn handleKernelControlPage(
                 .instance_id = 0,
             };
             const table_const: *const endpoint_table.EndpointTable = table;
-            if (p.vcpus != 1) {
+            const microvm_registry = @import("../vmm/microvm_registry.zig");
+            if (p.vcpus == 0 or p.vcpus > microvm_registry.MAX_VCPUS) {
                 reply.status = .invalid_payload;
                 try sendControlReply(control_protocol.CreateMicrovmResult, hhdm_offset, table_const, hdr, .create_microvm, reply);
                 return;
             }
-            const microvm_registry = @import("../vmm/microvm_registry.zig");
-            const smp = @import("../arch/x86_64/smp.zig");
+            const smp = @import("../arch.zig").smp;
             const online_cpus = smp.getCpuCount();
 
             // 1. If boot-staged instance 1 is ready, launch it on Core 0
-            if (build_options.vmm_active and build_options.services_active) {
+            if (comptime @import("builtin").cpu.arch == .x86_64 and build_options.vmm_active and build_options.services_active) {
                 const vmx = @import("../arch/x86_64/vmx.zig");
                 if (vmx.launchStagedInstance()) |id| {
                     if (microvm_registry.findMutable(id)) |inst| {
@@ -477,7 +473,7 @@ pub fn handleKernelControlPage(
             // 3. Allocate slot in microvm_registry with core affinity
             if (microvm_registry.createWithAffinity(p.name, p.container, p.mem_pages, p.vcpus, p.kernel_phys, p.kernel_size, p.initramfs_phys, p.initramfs_size, target_core)) |id| {
                 if (microvm_registry.findMutable(id)) |inst| {
-                    if (build_options.vmm_active) {
+                    if (comptime @import("builtin").cpu.arch == .x86_64 and build_options.vmm_active) {
                         const vmx = @import("../arch/x86_64/vmx.zig");
                         vmx.stageGuestForInstance(inst) catch {
                             serialWrite("kernel_control: dynamic staging failed for VM\n");
@@ -521,7 +517,7 @@ pub fn handleKernelControlPage(
             if (inst.state == .running) return;
 
             // Resolve target core affinity
-            const smp = @import("../arch/x86_64/smp.zig");
+            const smp = @import("../arch.zig").smp;
             const online_cpus = smp.getCpuCount();
             const target_core: u8 = if (inst.pinned_cpu) |pin|
                 pin
@@ -534,7 +530,7 @@ pub fn handleKernelControlPage(
 
             if (!microvm_registry.start(p.instance_id)) return error.BadPayload;
 
-            if (build_options.vmm_active) {
+            if (comptime @import("builtin").cpu.arch == .x86_64 and build_options.vmm_active) {
                 const vmx = @import("../arch/x86_64/vmx.zig");
                 if (inst.ept_pml4_phys == null) {
                     vmx.stageGuestForInstance(inst) catch {
@@ -561,7 +557,7 @@ pub fn handleKernelControlPage(
             if (remaining != @sizeOf(control_protocol.DeleteMicrovmPayload)) return error.BadPayload;
             const p: *const control_protocol.DeleteMicrovmPayload = @ptrCast(@alignCast(payload_ptr));
             const microvm_registry = @import("../vmm/microvm_registry.zig");
-            if (build_options.vmm_active) {
+            if (comptime @import("builtin").cpu.arch == .x86_64 and build_options.vmm_active) {
                 const vmx = @import("../arch/x86_64/vmx.zig");
                 if (!vmx.reclaimInstanceById(p.instance_id)) return error.BadPayload;
             }
@@ -599,7 +595,7 @@ pub fn handleKernelControlPage(
             _ = try router.routePageWithLocalNode(hhdm_offset, table_const, msg_page);
         },
         .get_node_status => {
-            const logical_cpu_total: u32 = @intCast(@import("../arch/x86_64/smp.zig").getCpuCount());
+            const logical_cpu_total: u32 = @intCast(@import("../arch.zig").smp.getCpuCount());
             var res = control_protocol.NodeStatusResult{
                 .total_mem_pages = @intCast(pmm.getTotalPages()),
                 .free_mem_pages = @intCast(pmm.getFreePages()),

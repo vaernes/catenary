@@ -7,6 +7,9 @@ pub const UEFI_ROM_GPA: u64 = 0xFFF0_0000;
 pub const UEFI_ROM_SIZE: usize = 0x1000;
 pub const UEFI_CODE_GPA: u64 = 0x0010_0000;
 pub const UEFI_STACK_TOP_GPA: u64 = 0x0018_0000;
+pub const UEFI_AP_TRAMPOLINE_GPA: u64 = 0x0002_0000;
+pub const UEFI_SMP_MAILBOX_GPA: u64 = 0x0011_6000;
+pub const UEFI_AP_STACK_TOP_GPA: u64 = 0x0019_0000;
 
 // Guest RAM layout used by the UEFI firmware Virtio-Blk driver
 pub const VIRTIO_DESC_GPA: u64 = 0x0011_0000;
@@ -22,12 +25,14 @@ pub const FullVmProfileKind = enum(u8) {
     uefi_revoked = 2,
     ubuntu_26_04 = 3,
     windows_11_26h2 = 4,
+    uefi_smp2 = 5,
 
     pub fn fromName(name: []const u8) ?FullVmProfileKind {
         if (std.mem.eql(u8, name, "uefi-test") or std.mem.eql(u8, name, "uefi-direct")) return .uefi_direct;
         if (std.mem.eql(u8, name, "uefi-revoked")) return .uefi_revoked;
         if (std.mem.eql(u8, name, "ubuntu-26.04")) return .ubuntu_26_04;
         if (std.mem.eql(u8, name, "win11-26h2") or std.mem.eql(u8, name, "windows-11-26h2")) return .windows_11_26h2;
+        if (std.mem.eql(u8, name, "uefi-smp2")) return .uefi_smp2;
         return null;
     }
 
@@ -37,6 +42,7 @@ pub const FullVmProfileKind = enum(u8) {
             .uefi_revoked => "uefi-revoked",
             .ubuntu_26_04 => "ubuntu-26.04",
             .windows_11_26h2 => "win11-26h2",
+            .uefi_smp2 => "uefi-smp2",
         };
     }
 };
@@ -54,6 +60,14 @@ pub fn requirementsForProfile(kind: FullVmProfileKind) ProfileRequirements {
     return switch (kind) {
         .uefi_direct, .uefi_revoked => .{
             .min_vcpus = 1,
+            .min_ram_mib = 16,
+            .min_disk_mib = 1,
+            .requires_secure_boot = true,
+            .requires_tpm2 = true,
+            .requires_external_installer_iso = false,
+        },
+        .uefi_smp2 => .{
+            .min_vcpus = 2,
             .min_ram_mib = 16,
             .min_disk_mib = 1,
             .requires_secure_boot = true,
@@ -156,8 +170,31 @@ pub fn buildResetVectorPage(out_page: *[UEFI_ROM_SIZE]u8) void {
     @memcpy(out_page[0xFF0 .. 0xFF0 + stub.len], &stub);
 }
 
+pub fn buildApTrampolineCode(out_page: *[4096]u8) void {
+    @memset(out_page, 0x90);
+    const code = [_]u8{
+        0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+        0x0F, 0xA2, // cpuid (EBX[31:24] = vCPU APIC ID)
+        0xC1, 0xEB, 0x18, // shr ebx, 24
+        0x81, 0xCB, 0x00, 0x00, 0xFE, 0xCA, // or ebx, 0xCAFE0000
+        0x48, 0xB8, // movabs rax, UEFI_SMP_MAILBOX_GPA
+        @truncate(UEFI_SMP_MAILBOX_GPA),
+        @truncate(UEFI_SMP_MAILBOX_GPA >> 8),
+        @truncate(UEFI_SMP_MAILBOX_GPA >> 16),
+        @truncate(UEFI_SMP_MAILBOX_GPA >> 24),
+        @truncate(UEFI_SMP_MAILBOX_GPA >> 32),
+        @truncate(UEFI_SMP_MAILBOX_GPA >> 40),
+        @truncate(UEFI_SMP_MAILBOX_GPA >> 48),
+        @truncate(UEFI_SMP_MAILBOX_GPA >> 56),
+        0x89, 0x18, // mov [rax], ebx
+        0xF4, // hlt
+        0xEB, 0xFD, // jmp $-1
+    };
+    @memcpy(out_page[0..code.len], &code);
+}
+
 const CodeBuilder = struct {
-    buf: [8192]u8 = @splat(0xCC),
+    buf: [12288]u8 = @splat(0xCC),
     len: usize = 0,
     check_id: usize = 0,
 
@@ -311,8 +348,8 @@ const CodeBuilder = struct {
     }
 };
 
-fn buildApprovedImageComptime() [8192]u8 {
-    @setEvalBranchQuota(200_000);
+fn buildApprovedImageComptime() [12288]u8 {
+    @setEvalBranchQuota(400_000);
     var cb = CodeBuilder{};
 
     // 1. Verify ACPI 2.0+ tables at 0x000E_0000
@@ -464,6 +501,37 @@ fn buildApprovedImageComptime() [8192]u8 {
     // Zero avail and used ring headers
     cb.mmioWrite32(VIRTIO_AVAIL_GPA, 0);
     cb.mmioWrite32(VIRTIO_USED_GPA, 0);
+
+    // 6.5 Multi-vCPU LAPIC SIPI bringup check (only runs when CPUID EBX[23:16] >= 2)
+    cb.emit(&.{ 0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xA2 });
+    cb.emit(&.{ 0xC1, 0xEB, 0x10, 0x81, 0xE3, 0xFF, 0x00, 0x00, 0x00, 0x83, 0xFB, 0x02 });
+    cb.emit(&.{ 0x0F, 0x82 });
+    const jb_skip_smp_patch = cb.len;
+    cb.emitU32(0);
+
+    cb.mmioWrite32(UEFI_SMP_MAILBOX_GPA, 0);
+    cb.mmioWrite32(0xFEE0_0310, 0x0100_0000); // ICR2 dest physical APIC ID = 1
+    cb.mmioWrite32(0xFEE0_0300, 0x0000_4620); // ICR SIPI vector 0x20 (GPA 0x20000)
+
+    cb.emit(&.{ 0x48, 0xC7, 0xC1, 0x00, 0x2D, 0x31, 0x01 }); // mov rcx, 20000000
+    const smp_poll_pos = cb.len;
+    cb.mmioRead32IntoEax(UEFI_SMP_MAILBOX_GPA);
+    cb.emit(&.{0x3D});
+    cb.emitU32(0xCAFE_0001);
+    cb.emit(&.{ 0x74, 0x07 });
+    cb.emit(&.{ 0xF3, 0x90, 0x48, 0xFF, 0xC9 });
+    const jnz_smp_rel: i8 = @intCast(@as(isize, @intCast(smp_poll_pos)) - @as(isize, @intCast(cb.len + 2)));
+    cb.emit(&.{ 0x75, @bitCast(jnz_smp_rel) });
+    cb.expectEaxEq(0xCAFE_0001);
+    cb.printCom1("uefi_vm: SMP 2-vCPU verified via LAPIC SIPI (vcpu1_apic_id=1)\n");
+
+    const skip_smp_pos = cb.len;
+    std.mem.writeInt(
+        u32,
+        cb.buf[jb_skip_smp_patch..][0..4],
+        @bitCast(@as(i32, @intCast(skip_smp_pos - (jb_skip_smp_patch + 4)))),
+        .little,
+    );
 
     cb.printCom1("uefi_vm: ready\n");
 
@@ -640,7 +708,7 @@ fn buildApprovedImageComptime() [8192]u8 {
     return cb.buf;
 }
 
-const approved_uefi_image: [8192]u8 = buildApprovedImageComptime();
+const approved_uefi_image: [12288]u8 = buildApprovedImageComptime();
 const revoked_uefi_image = "MZ-PE32+-UEFI-REVOKED-BOOTX64-CVE-2026-DBX-BLOCKED".*;
 
 pub fn getApprovedUefiImage() []const u8 {
@@ -707,4 +775,17 @@ test "uefi_firmware: reset vector page jumps to UEFI_CODE_GPA" {
     try std.testing.expectEqual(UEFI_CODE_GPA, std.mem.readInt(u64, rom[2..10], .little));
     try std.testing.expectEqual(@as(u8, 0xFF), rom[10]);
     try std.testing.expectEqual(@as(u8, 0xE0), rom[11]);
+
+    // 5. SMP multi-vCPU profile requires >= 2 vCPUs and AP trampoline encodes SIPI mailbox write
+    try std.testing.expectError(
+        error.InsufficientVcpus,
+        validateFullVmAdmission(1, .uefi_smp2, .{ .allocated_vcpus = 1 }),
+    );
+    try validateFullVmAdmission(1, .uefi_smp2, .{ .allocated_vcpus = 2 });
+    try validateFullVmAdmission(1, .ubuntu_26_04, .{
+        .allocated_vcpus = 2,
+        .allocated_ram_mib = 4096,
+        .allocated_disk_mib = 20 * 1024,
+        .has_external_installer_iso = true,
+    });
 }

@@ -37,8 +37,8 @@ fn acquireLock() u64 {
         );
     }
     while (@atomicRmw(bool, &grant_lock, .Xchg, true, .seq_cst)) {
-        if (!builtin.is_test and comptime builtin.cpu.arch == .x86_64) {
-            asm volatile ("pause");
+        if (!builtin.is_test) {
+            @import("../arch.zig").cpu.pause();
         } else {
             std.atomic.spinLoopHint();
         }

@@ -52,12 +52,9 @@ var capability_nonce: u64 = 1;
 const MANIFEST_MAGIC: u64 = 0x4341544D414E4946;
 
 fn serialWrite(s: []const u8) void {
+    const cpu = @import("../arch.zig").cpu;
     for (s) |c| {
-        asm volatile ("outb %al, %dx"
-            :
-            : [al] "{al}" (c),
-              [dx] "{dx}" (@as(u16, 0x3F8)),
-        );
+        cpu.outb(0x3F8, c);
     }
 }
 

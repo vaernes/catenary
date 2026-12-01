@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const pmm = @import("pmm.zig");
 const arch = @import("../arch.zig");
 const microvm_registry = @import("../vmm/microvm_registry.zig");
-const gdt = @import("../arch/x86_64/gdt.zig");
+const gdt = @import("../arch.zig").gdt;
 const smp = arch.smp;
 
 pub const THREAD_TARGET_COUNT = 64;
@@ -124,7 +124,7 @@ fn acquireScheduleLock() void {
     lock_depth[cpu_id] += 1;
 
     while (@atomicRmw(bool, &schedule_spinlock, .Xchg, true, .seq_cst)) {
-        asm volatile ("pause");
+        arch.cpu.pause();
     }
 }
 
@@ -224,6 +224,7 @@ fn fmtVmxName(vmid: u32) [16]u8 {
 }
 
 pub fn spawnThreadForService(sid: u32, kind: @import("../services/service_bootstrap.zig").ServiceKind) !u32 {
+    if (comptime builtin.cpu.arch != .x86_64) return error.OutOfMemory;
     acquireScheduleLock();
     defer releaseScheduleLock();
     arch.cpu.outb(0x3F8, 's');
@@ -300,10 +301,10 @@ fn kernel_thread_bridge() void {
     if (thread.entry_fn) |f| {
         f();
     }
-    get_current_thread().state = .Waiting;
+        get_current_thread().state = .Waiting;
     while (true) {
         schedule();
-        asm volatile ("pause");
+        arch.cpu.pause();
     }
 }
 
@@ -404,6 +405,7 @@ pub fn sendToService(sid: u32, data: u64) bool {
 /// The new thread shares the service's address space and capability token but
 /// is NOT eligible for inbound DIPC delivery (dipc_eligible = false).
 pub fn spawnUserThread(sid: u32, entry_va: u64, stack_va: u64) !u32 {
+    if (comptime builtin.cpu.arch != .x86_64) return error.OutOfMemory;
     acquireScheduleLock();
     defer releaseScheduleLock();
     const user_mode = @import("../arch/x86_64/user_mode.zig");
@@ -565,6 +567,10 @@ pub fn reclaimVmxThreadForVm(vmid: u32) bool {
     for (0..max_slots) |i| {
         if (threads[i].state != .Empty and threads[i].is_vmx and threads[i].vmid == vmid) {
             if (threads[i].state != .Waiting or thread_active[i]) return false;
+        }
+    }
+    for (0..max_slots) |i| {
+        if (threads[i].state != .Empty and threads[i].is_vmx and threads[i].vmid == vmid) {
             const stack_phys = threads[i].kernel_stack_phys;
             threads[i] = Thread{
                 .rsp = 0,
@@ -581,14 +587,16 @@ pub fn reclaimVmxThreadForVm(vmid: u32) bool {
 
 fn vmx_thread_bridge() void {
     onThreadFirstDispatch();
-    const vmx = @import("../arch/x86_64/vmx.zig");
-    const thread = get_current_thread();
-    if (microvm_registry.findMutable(thread.vmid)) |inst| {
-        vmx.resumeInstance(inst) catch {
-            _ = microvm_registry.fail(thread.vmid);
-            arch.cpu.outb(0x3F8, 'V');
-            arch.cpu.outb(0x3F8, 'F');
-        };
+    if (comptime builtin.cpu.arch == .x86_64) {
+        const vmx = @import("../arch/x86_64/vmx.zig");
+        const thread = get_current_thread();
+        if (microvm_registry.findMutable(thread.vmid)) |inst| {
+            vmx.resumeInstanceVcpu(inst, thread.vcpu_idx) catch {
+                _ = microvm_registry.fail(thread.vmid);
+                arch.cpu.outb(0x3F8, 'V');
+                arch.cpu.outb(0x3F8, 'F');
+            };
+        }
     }
     // If we return, mark thread as Waiting, re-enable interrupts, and yield
     get_current_thread().state = .Waiting;
@@ -597,7 +605,7 @@ fn vmx_thread_bridge() void {
     }
     while (true) {
         schedule();
-        asm volatile ("pause");
+        arch.cpu.pause();
     }
 }
 
@@ -620,7 +628,7 @@ fn logApTaskExecution(cpu_id: usize, task_idx: usize) void {
 
 pub fn apScheduleLoop(cpu_id: usize) noreturn {
     while (!@atomicLoad(bool, &scheduler_active, .seq_cst)) {
-        asm volatile ("pause");
+        arch.cpu.pause();
     }
 
     const idle_idx = THREAD_TARGET_COUNT - cpu_id;
@@ -630,7 +638,7 @@ pub fn apScheduleLoop(cpu_id: usize) noreturn {
 
     while (true) {
         schedule();
-        asm volatile ("pause");
+        arch.cpu.pause();
     }
 }
 
@@ -736,7 +744,9 @@ pub fn schedule() void {
 
     const t = &threads[current_thread_per_cpu[current_cpu]];
     if (t.user_pml4 != 0) {
-        arch.cpu.writeCr3(t.user_pml4);
+        if (comptime builtin.cpu.arch == .x86_64) {
+            arch.cpu.writeCr3(t.user_pml4);
+        }
     }
     if (t.kernel_int_stack_top != 0) {
         gdt.setKernelRsp0ForCpu(current_cpu, t.kernel_int_stack_top);
@@ -757,6 +767,6 @@ pub export fn catenary_vmx_guest_done() callconv(.c) noreturn {
     }
     while (true) {
         schedule();
-        asm volatile ("pause");
+        arch.cpu.pause();
     }
 }

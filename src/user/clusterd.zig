@@ -2121,7 +2121,7 @@ pub export fn umain() noreturn {
     const dipc_phys = lib.syscall(SYS_ALLOC_DMA, 3, 0, token);
     if (dipc_phys == 0) {
         lib.serialWrite("clusterd: DMA alloc failed\n");
-        while (true) asm volatile ("pause");
+        while (true) lib.cpuRelax();
     }
     g_journal_a_phys = dipc_phys + 1 * lib.PAGE_SIZE;
     g_journal_b_phys = dipc_phys + 2 * lib.PAGE_SIZE;
@@ -2467,7 +2467,7 @@ pub export fn umain() noreturn {
         }
 
         _ = lib.syscall(SYS_YIELD, 0, 0, token);
-        asm volatile ("pause");
+        lib.cpuRelax();
     }
 }
 

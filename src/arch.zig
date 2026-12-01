@@ -12,6 +12,7 @@ pub const gdt = switch (builtin.cpu.arch) {
     .x86_64 => @import("arch/x86_64/gdt.zig"),
     .aarch64 => struct {
         pub fn init() void {}
+        pub fn setKernelRsp0ForCpu(_: usize, _: u64) void {}
     },
     else => @compileError("Unsupported arch for GDT"),
 };
@@ -26,7 +27,12 @@ pub const idt = switch (builtin.cpu.arch) {
 
 pub const paging = switch (builtin.cpu.arch) {
     .x86_64 => @import("arch/x86_64/paging.zig"),
-    else => struct {},
+    else => struct {
+        pub fn initKasrl(_: u64) void {}
+        pub fn isCanonical(_: u64) bool {
+            return true;
+        }
+    },
 };
 
 pub const cpu = switch (builtin.cpu.arch) {
@@ -42,6 +48,11 @@ pub const smp = switch (builtin.cpu.arch) {
         pub fn getCurrentCpuId() usize {
             return 0;
         }
+        pub fn getCpuCount() usize {
+            return 1;
+        }
+        pub fn serialAcquire() void {}
+        pub fn serialRelease() void {}
     },
 };
 
@@ -53,7 +64,10 @@ pub const hardening = switch (builtin.cpu.arch) {
             nx_supported: bool = false,
             smep_enabled: bool = false,
             smep_supported: bool = false,
+            smap_enabled: bool = false,
             smap_supported: bool = false,
+            umip_enabled: bool = false,
+            umip_supported: bool = false,
         };
         pub fn applyBaseline() BaselineReport {
             return .{};

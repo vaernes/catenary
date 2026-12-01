@@ -197,6 +197,8 @@ pub const VirtualDeviceState = struct {
 // Instance Struct
 // ---------------------------------------------------------------------------
 
+pub const MAX_VCPUS: u32 = 4;
+
 pub const Instance = struct {
     in_use: bool = false,
     instance_id: u32 = 0,
@@ -216,6 +218,11 @@ pub const Instance = struct {
     initramfs_size: u64 = 0,
     vmcs_phys: ?u64 = null,
     vmcs_active_cpu: ?u8 = null,
+    ap_vmcs_phys: [MAX_VCPUS]?u64 = @splat(null),
+    ap_vmcs_active_cpu: [MAX_VCPUS]?u8 = @splat(null),
+    ap_vcpu_started: [MAX_VCPUS]bool = @splat(false),
+    ap_vcpu_halted: [MAX_VCPUS]bool = @splat(false),
+    ap_vcpu_rip: [MAX_VCPUS]u64 = @splat(0),
     ept_pml4_phys: ?u64 = null,
     /// Host-physical address of the guest-specific page pool.
     pool_phys: ?u64 = null,
@@ -251,6 +258,11 @@ pub const Instance = struct {
         self.initramfs_size = 0;
         self.vmcs_phys = null;
         self.vmcs_active_cpu = null;
+        self.ap_vmcs_phys = @splat(null);
+        self.ap_vmcs_active_cpu = @splat(null);
+        self.ap_vcpu_started = @splat(false);
+        self.ap_vcpu_halted = @splat(false);
+        self.ap_vcpu_rip = @splat(0);
         self.ept_pml4_phys = null;
         self.pool_phys = null;
         self.pool_used = 0;
@@ -282,8 +294,8 @@ fn acquireLock() u64 {
         );
     }
     while (@atomicRmw(bool, &registry_lock, .Xchg, true, .seq_cst)) {
-        if (!builtin.is_test and comptime builtin.cpu.arch == .x86_64) {
-            asm volatile ("pause");
+        if (!builtin.is_test) {
+            @import("../arch.zig").cpu.pause();
         } else {
             std.atomic.spinLoopHint();
         }
@@ -356,7 +368,7 @@ pub fn create(name: [32]u8, container: [32]u8, mem_pages: u32, vcpus: u32, kerne
 
 /// Allocate a new MicroVM slot with explicit core affinity.
 pub fn createWithAffinity(name: [32]u8, container: [32]u8, mem_pages: u32, vcpus: u32, kernel_phys: u64, kernel_size: u64, initramfs_phys: u64, initramfs_size: u64, pinned_cpu: ?u8) ?u32 {
-    if (vcpus != 1) return null;
+    if (vcpus == 0 or vcpus > MAX_VCPUS) return null;
 
     ensureInit();
     const flags = acquireLock();
@@ -485,6 +497,9 @@ fn canDeleteState(state: MicrovmState) bool {
 }
 
 fn canDeleteInstance(instance: *const Instance) bool {
+    for (1..MAX_VCPUS) |idx| {
+        if (instance.ap_vmcs_phys[idx] != null or instance.ap_vmcs_active_cpu[idx] != null) return false;
+    }
     return canDeleteState(instance.state) and
         instance.vmcs_phys == null and
         instance.vmcs_active_cpu == null and
@@ -570,16 +585,21 @@ test "registry refuses deletion while VM-owned pages or VMCS remain" {
     try std.testing.expect(lookup(id) == null);
 }
 
-test "registry rejects unsupported multi-vCPU requests without consuming an ID" {
+test "registry admits bounded multi-vCPU requests (1..MAX_VCPUS) and rejects invalid counts" {
     init();
     const name: [32]u8 = @splat(0);
     const container: [32]u8 = @splat(0);
-    try std.testing.expect(create(name, container, 1, 2, 0, 0, 0, 0) == null);
+    try std.testing.expect(create(name, container, 1, 0, 0, 0, 0, 0) == null);
+    try std.testing.expect(create(name, container, 1, MAX_VCPUS + 1, 0, 0, 0, 0) == null);
 
-    const id = create(name, container, 1, 1, 0, 0, 0, 0) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u32, 1), id);
-    try std.testing.expectEqual(@as(u32, 1), lookup(id).?.vcpus);
-    try std.testing.expect(delete(id));
+    const id2 = create(name, container, 1, 2, 0, 0, 0, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), id2);
+    try std.testing.expectEqual(@as(u32, 2), lookup(id2).?.vcpus);
+    try std.testing.expect(delete(id2));
+
+    const id4 = create(name, container, 1, MAX_VCPUS, 0, 0, 0, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, MAX_VCPUS), lookup(id4).?.vcpus);
+    try std.testing.expect(delete(id4));
 }
 
 test "registry exhausts VM IDs instead of wrapping and reusing identities" {

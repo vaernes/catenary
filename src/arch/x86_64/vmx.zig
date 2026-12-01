@@ -255,6 +255,7 @@ const DEMO_EXIT_CPUID_LEAF: u32 = 0x4341_5445; // 'CATE'
 const X86_NMI_VECTOR: u8 = 2;
 const APIC_DEST_MODE_LOGICAL: u32 = 1 << 11;
 const APIC_DELIVERY_MODE_NMI: u32 = 4;
+const APIC_DELIVERY_MODE_SIPI: u32 = 6;
 const APIC_DEST_SHORTHAND_SELF: u32 = 1;
 const APIC_DEST_SHORTHAND_ALL_INC_SELF: u32 = 2;
 const APIC_DEST_SHORTHAND_ALL_EX_SELF: u32 = 3;
@@ -482,6 +483,9 @@ fn resetLapicState() void {
 }
 
 fn lapicRead(offset: u64) u32 {
+    if (offset == APIC_ID_REG) {
+        return getCurrentVcpuIdx() << 24;
+    }
     const idx = lapicRegIndex(offset) orelse return 0;
     if (getCurrentInstanceId()) |vmid| {
         if (microvm_registry.findMutable(vmid)) |inst| {
@@ -526,6 +530,23 @@ fn queueLapicIcrDelivery(icr_low: u32) void {
     const delivery_mode = (icr_low >> 8) & 0x7;
     if (delivery_mode == APIC_DELIVERY_MODE_NMI and lapicIcrTargetsLocal(icr_low)) {
         lapic_nmi_pending = true;
+    } else if (delivery_mode == APIC_DELIVERY_MODE_SIPI and !@import("builtin").is_test) {
+        const dest_vcpu = @as(u32, @truncate(lapicRead(APIC_ICR2_REG) >> 24));
+        const vector = icr_low & 0xFF;
+        const entry_gpa = @as(u64, vector) << 12;
+        if (getCurrentInstanceId()) |vmid| {
+            if (microvm_registry.findMutable(vmid)) |inst| {
+                if (dest_vcpu >= 1 and dest_vcpu < inst.vcpus and dest_vcpu < microvm_registry.MAX_VCPUS and !inst.ap_vcpu_started[dest_vcpu]) {
+                    inst.ap_vcpu_started[dest_vcpu] = true;
+                    inst.ap_vcpu_rip[dest_vcpu] = entry_gpa;
+                    const online_cpus = @max(smp.getCpuCount(), 1);
+                    const ap_core: u8 = @intCast((smp.getCurrentCpuId() + dest_vcpu) % online_cpus);
+                    serialWrite("VMX: LAPIC SIPI waking AP vCPU\n");
+                    const scheduler = @import("../../kernel/scheduler.zig");
+                    _ = scheduler.spawnWithVmx(null, true, inst.instance_id, dest_vcpu, ap_core) catch {};
+                }
+            }
+        }
     }
 }
 
@@ -723,6 +744,37 @@ const GuestLaunchState = struct {
 pub var per_cpu_vmxon: [smp.MAX_CPUS]?u64 = @splat(null);
 pub var per_cpu_host_stack: [smp.MAX_CPUS]?u64 = @splat(null);
 pub var current_instance_per_cpu: [smp.MAX_CPUS]?u32 = @splat(null);
+pub var current_vcpu_per_cpu: [smp.MAX_CPUS]u32 = @splat(0);
+
+fn getCurrentVcpuIdx() u32 {
+    const cpu_id = smp.getCurrentCpuId();
+    if (cpu_id < smp.MAX_CPUS) {
+        return current_vcpu_per_cpu[cpu_id];
+    }
+    return 0;
+}
+
+fn vmcsPtrForVcpu(inst: *const microvm_registry.Instance, vcpu_idx: u32) ?u64 {
+    if (vcpu_idx == 0) return inst.vmcs_phys;
+    if (vcpu_idx < microvm_registry.MAX_VCPUS) return inst.ap_vmcs_phys[vcpu_idx];
+    return null;
+}
+
+fn clearActiveVmcsForCpu(inst: *microvm_registry.Instance, vcpu_idx: u32) void {
+    if (vcpu_idx == 0) {
+        inst.vmcs_active_cpu = null;
+    } else if (vcpu_idx < microvm_registry.MAX_VCPUS) {
+        inst.ap_vmcs_active_cpu[vcpu_idx] = null;
+    }
+}
+
+fn setActiveVmcsForCpu(inst: *microvm_registry.Instance, vcpu_idx: u32, cpu_id: u8) void {
+    if (vcpu_idx == 0) {
+        inst.vmcs_active_cpu = cpu_id;
+    } else if (vcpu_idx < microvm_registry.MAX_VCPUS) {
+        inst.ap_vmcs_active_cpu[vcpu_idx] = cpu_id;
+    }
+}
 
 // Backwards-compatible aliases
 pub var vmxon_region_phys: ?u64 = null;
@@ -1591,7 +1643,7 @@ pub fn stageUefiFullVmForInstance(inst: *microvm_registry.Instance, is_warm_rebo
     // Stage UEFI firmware code at 0x0010_0000
     try copyIntoGuestForInstance(inst, uefi_firmware.UEFI_CODE_GPA, approved_img);
 
-    // Pre-map and zero Virtio-Blk queue, descriptor, request, data, and serial command pages
+    // Pre-map and zero Virtio-Blk queue, descriptor, request, data, serial, and SMP scratch pages
     const scratch_pages = [_]u64{
         uefi_firmware.VIRTIO_DESC_GPA,
         uefi_firmware.VIRTIO_AVAIL_GPA,
@@ -1600,10 +1652,18 @@ pub fn stageUefiFullVmForInstance(inst: *microvm_registry.Instance, is_warm_rebo
         uefi_firmware.VIRTIO_DATA_BUF_GPA,
         uefi_firmware.SERIAL_CMD_BUF_GPA,
         uefi_firmware.UEFI_STACK_TOP_GPA - pmm.PAGE_SIZE,
+        uefi_firmware.UEFI_SMP_MAILBOX_GPA,
+        uefi_firmware.UEFI_AP_STACK_TOP_GPA - pmm.PAGE_SIZE,
     };
     for (scratch_pages) |page_gpa| {
         const hpa = try ensureGuestPageForInstance(inst, page_gpa);
         clearPage(hpa);
+    }
+
+    if (inst.vcpus >= 2) {
+        const ap_tramp_hpa = try ensureGuestPageForInstance(inst, uefi_firmware.UEFI_AP_TRAMPOLINE_GPA);
+        const ap_tramp_page = @as(*[4096]u8, @ptrFromInt(ap_tramp_hpa + vmx_hhdm_offset));
+        uefi_firmware.buildApTrampolineCode(ap_tramp_page);
     }
 
     // Stage UEFI Firmware Reset Vector ROM at 0xFFF0_0000
@@ -2031,6 +2091,19 @@ fn handleCpuid(regs: *GuestRegs) void {
         out.ecx &= ~@as(u32, 1 << 31); // Clear HYPERVISOR bit
         out.ecx &= ~@as(u32, 1 << 21); // Hide x2APIC; only xAPIC-style behavior is emulated.
         out.ecx &= ~@as(u32, 1 << 24); // Hide TSC-deadline timer; LAPIC deadline MSRs are not emulated.
+        const vcpu_idx = getCurrentVcpuIdx();
+        const vcpu_count: u32 = blk: {
+            if (getCurrentInstanceId()) |vmid| {
+                if (microvm_registry.lookup(vmid)) |inst| break :blk inst.vcpus;
+            }
+            break :blk 1;
+        };
+        out.ebx = (out.ebx & 0x0000_FFFF) | ((vcpu_idx & 0xFF) << 24) | ((vcpu_count & 0xFF) << 16);
+        if (vcpu_count > 1) {
+            out.edx |= (@as(u32, 1) << 28); // HTT
+        } else {
+            out.edx &= ~(@as(u32, 1) << 28);
+        }
     } else if (leaf == 0xA) {
         out.eax = 0;
         out.ebx = 0;
@@ -2975,9 +3048,17 @@ fn handlePreemptionTimerExit() bool {
     }
     if (build_options.services_active) {
         const scheduler = @import("../../kernel/scheduler.zig");
+        const cur_vcpu = getCurrentVcpuIdx();
         asm volatile ("sti");
         scheduler.schedule();
         asm volatile ("cli");
+        if (maybe_inst) |inst| {
+            if (vmcsPtrForVcpu(inst, cur_vcpu)) |vmcs| {
+                if (vmptrld(vmcs)) {
+                    setActiveVmcsForCpu(inst, cur_vcpu, @intCast(core_id));
+                }
+            }
+        }
     }
     return true;
 }
@@ -3167,9 +3248,20 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
             }
             if (build_options.services_active) {
                 const scheduler = @import("../../kernel/scheduler.zig");
+                const core_id = smp.getCurrentCpuId();
+                const cur_vcpu = getCurrentVcpuIdx();
+                const active_vmid = if (core_id < smp.MAX_CPUS) current_instance_per_cpu[core_id] else current_instance_id;
+                const maybe_inst = if (active_vmid) |id| microvm_registry.findMutable(id) else null;
                 asm volatile ("sti");
                 scheduler.schedule();
                 asm volatile ("cli");
+                if (maybe_inst) |inst| {
+                    if (vmcsPtrForVcpu(inst, cur_vcpu)) |vmcs| {
+                        if (vmptrld(vmcs)) {
+                            setActiveVmcsForCpu(inst, cur_vcpu, @intCast(core_id));
+                        }
+                    }
+                }
             }
             return true;
         },
@@ -3203,8 +3295,20 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
             // Linux often HLTs when idling. We should trigger a timer interrupt
             // to ensure it doesn't sleep forever if we haven't injected one recently.
             const core_id = smp.getCurrentCpuId();
+            const cur_vcpu = getCurrentVcpuIdx();
             const active_vmid = if (core_id < smp.MAX_CPUS) current_instance_per_cpu[core_id] else current_instance_id;
             const maybe_inst = if (active_vmid) |id| microvm_registry.findMutable(id) else null;
+            if (cur_vcpu >= 1 and cur_vcpu < microvm_registry.MAX_VCPUS) {
+                if (maybe_inst) |inst| {
+                    inst.ap_vcpu_halted[cur_vcpu] = true;
+                    if (inst.ap_vmcs_phys[cur_vcpu]) |ap_vmcs| {
+                        _ = vmclear(ap_vmcs);
+                        inst.ap_vmcs_active_cpu[cur_vcpu] = null;
+                    }
+                }
+                serialWrite("VMX: AP vCPU halted cleanly\n");
+                return false;
+            }
             if (maybe_inst) |inst| {
                 inst.devices.pit.timer_irq_pending = true;
             } else {
@@ -3216,9 +3320,9 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
                 scheduler.schedule();
                 asm volatile ("cli");
                 if (maybe_inst) |inst| {
-                    if (inst.vmcs_phys) |vmcs| {
+                    if (vmcsPtrForVcpu(inst, cur_vcpu)) |vmcs| {
                         if (vmptrld(vmcs)) {
-                            inst.vmcs_active_cpu = @intCast(core_id);
+                            setActiveVmcsForCpu(inst, cur_vcpu, @intCast(core_id));
                         }
                     }
                 }
@@ -3419,61 +3523,83 @@ pub export fn catenary_vmx_vmexit_bridge(regs: *GuestRegs) u8 {
         else
             false;
     }
+    const cur_vcpu = getCurrentVcpuIdx();
     if (!should_resume) {
-        if (active_vmid) |id| {
-            if (microvm_registry.findMutable(id)) |inst| {
-                if (inst.vmcs_phys) |vmcs| {
-                    if (vmclear(vmcs)) {
-                        inst.vmcs_active_cpu = null;
+        if (cur_vcpu >= 1 and cur_vcpu < microvm_registry.MAX_VCPUS) {
+            if (active_vmid) |id| {
+                if (microvm_registry.findMutable(id)) |inst| {
+                    if (inst.ap_vmcs_phys[cur_vcpu]) |ap_vmcs| {
+                        if (vmclear(ap_vmcs)) {
+                            inst.ap_vmcs_active_cpu[cur_vcpu] = null;
+                        }
                     }
                 }
             }
-            if (!microvm_registry.completeStop(id)) {
-                _ = microvm_registry.fail(id);
+            if (core_id < smp.MAX_CPUS) {
+                current_instance_per_cpu[core_id] = null;
+                current_vcpu_per_cpu[core_id] = 0;
             }
-        }
-        if (core_id < smp.MAX_CPUS) {
-            current_instance_per_cpu[core_id] = null;
-        }
-        if (current_instance_id == active_vmid) {
-            current_instance_id = null;
+        } else {
+            if (active_vmid) |id| {
+                if (microvm_registry.findMutable(id)) |inst| {
+                    if (inst.vmcs_phys) |vmcs| {
+                        if (vmclear(vmcs)) {
+                            inst.vmcs_active_cpu = null;
+                        }
+                    }
+                }
+                if (!microvm_registry.completeStop(id)) {
+                    _ = microvm_registry.fail(id);
+                }
+            }
+            if (core_id < smp.MAX_CPUS) {
+                current_instance_per_cpu[core_id] = null;
+                current_vcpu_per_cpu[core_id] = 0;
+            }
+            if (current_instance_id == active_vmid) {
+                current_instance_id = null;
+            }
         }
     }
 
-    if (should_resume) {
+    if (should_resume and cur_vcpu == 0) {
         drainMicrovmIngress(active_vmid);
     }
 
     // Broadcast telemetry immediately on early exits or final exit (for single-exit test guests),
     // and throttle during continuous Linux execution so dashd's receive queue is not flooded.
-    if (vmexit_count <= 4 or !should_resume or (vmexit_count & 0xFF) == 0) {
+    if (cur_vcpu == 0 and (vmexit_count <= 4 or !should_resume or (vmexit_count & 0xFF) == 0)) {
         microvm_bridge.broadcastTelemetryFromContext();
     }
 
     if (should_resume) {
         if (active_vmid) |id| {
             if (microvm_registry.findMutable(id)) |inst| {
-                if (inst.vmcs_phys) |vmcs| {
+                if (vmcsPtrForVcpu(inst, cur_vcpu)) |vmcs| {
                     if (vmptrld(vmcs)) {
-                        inst.vmcs_active_cpu = @intCast(core_id);
+                        setActiveVmcsForCpu(inst, cur_vcpu, @intCast(core_id));
                     }
                 }
-                if (inst.reboot_requested) {
-                    performWarmReboot(inst, regs);
-                }
-                if (inst.pause_requested) {
-                    inst.is_paused = true;
-                    inst.state = .paused;
-                    smp.serialAcquire();
-                    serialWrite("VMX: VM ");
-                    printDec(inst.instance_id);
-                    serialWrite(" execution paused\n");
-                    smp.serialRelease();
-                    return 0; // Suspend VM resume
+                if (cur_vcpu == 0) {
+                    if (inst.reboot_requested) {
+                        performWarmReboot(inst, regs);
+                    }
+                    if (inst.pause_requested) {
+                        inst.is_paused = true;
+                        inst.state = .paused;
+                        smp.serialAcquire();
+                        serialWrite("VMX: VM ");
+                        printDec(inst.instance_id);
+                        serialWrite(" execution paused\n");
+                        smp.serialRelease();
+                        return 0; // Suspend VM resume
+                    }
                 }
             }
         }
-        tryInjectTimerIrq();
+        if (cur_vcpu == 0) {
+            tryInjectTimerIrq();
+        }
         const now = cpu.rdtsc();
         if (core_id < smp.MAX_CPUS) {
             per_cpu_vmx_start_tsc[core_id] = now;
@@ -3536,6 +3662,7 @@ fn vmexitStub() callconv(.naked) noreturn {
         \\setna %al
         \\testb %al, %al
         \\jz 2f
+        \\andq $-16, %rsp
         \\callq catenary_vmx_vmresume_failed
         \\2:
         \\addq $120, %rsp
@@ -3793,6 +3920,77 @@ pub fn setupVmcsForCpu(instance: *microvm_registry.Instance, core_id: usize) !vo
     return setupVmcs(instance, core_id);
 }
 
+pub fn setupApVmcs(instance: *microvm_registry.Instance, vcpu_idx: u32, core_id: usize) !void {
+    if (core_id >= smp.MAX_CPUS or vcpu_idx == 0 or vcpu_idx >= microvm_registry.MAX_VCPUS) return error.Unsupported;
+
+    const basic = cpu.rdmsr(IA32_VMX_BASIC);
+    const revision_id: u32 = @as(u32, @truncate(basic & 0x7FFF_FFFF));
+
+    _ = try ensureHostStackForCpu(core_id);
+    if (instance.ept_pml4_phys == null) return error.Unsupported;
+
+    _ = try ensureRegion(&instance.ap_vmcs_phys[vcpu_idx], vmx_hhdm_offset, revision_id);
+    const ap_vmcs = instance.ap_vmcs_phys[vcpu_idx].?;
+
+    if (!vmclear(ap_vmcs)) return error.VmclearFailed;
+    instance.ap_vmcs_active_cpu[vcpu_idx] = null;
+    if (!vmptrld(ap_vmcs)) return error.VmptrldFailed;
+    instance.ap_vmcs_active_cpu[vcpu_idx] = @intCast(smp.getCurrentCpuId());
+
+    current_instance_per_cpu[core_id] = instance.instance_id;
+    current_vcpu_per_cpu[core_id] = vcpu_idx;
+
+    try loadControlFields(basic, instance);
+    try loadHostStateForCore(core_id);
+    const base_state: *const GuestLaunchState = if (instance.instance_id < per_instance_launch_state.len and per_instance_launch_state[instance.instance_id].guest_rip != 0)
+        &per_instance_launch_state[instance.instance_id]
+    else
+        &staged_launch_state;
+    var ap_launch = base_state.*;
+    ap_launch.guest_rip = instance.ap_vcpu_rip[vcpu_idx];
+    ap_launch.guest_rsp = (uefi_firmware.UEFI_AP_STACK_TOP_GPA - 16) & ~@as(u64, 0xF);
+    ap_launch.guest_rsi = 0;
+    try loadGuestState(&ap_launch);
+}
+
+pub fn resumeInstanceVcpu(instance: *microvm_registry.Instance, vcpu_idx: u32) !void {
+    const core_id = smp.getCurrentCpuId();
+    if (vcpu_idx == 0) {
+        if (core_id < smp.MAX_CPUS) {
+            current_vcpu_per_cpu[core_id] = 0;
+        }
+        return resumeInstance(instance);
+    }
+    if (core_id >= smp.MAX_CPUS or vcpu_idx >= microvm_registry.MAX_VCPUS) return error.Unsupported;
+
+    current_instance_per_cpu[core_id] = instance.instance_id;
+    current_vcpu_per_cpu[core_id] = vcpu_idx;
+
+    try setupApVmcs(instance, vcpu_idx, core_id);
+
+    smp.serialAcquire();
+    serialWrite("[SMP core ");
+    printDec(core_id);
+    serialWrite("] VMX launching VM ");
+    printDec(instance.instance_id);
+    serialWrite(" AP vCPU ");
+    printDec(vcpu_idx);
+    serialWrite("\n");
+    smp.serialRelease();
+
+    const now = cpu.rdtsc();
+    per_cpu_vmx_start_tsc[core_id] = now;
+    if (!vmlaunchWithGuestRsi(0)) {
+        serialWrite("VMX: AP vmlaunch failed err=0x");
+        printHex(vmread(VMCS_VM_INSTRUCTION_ERROR) orelse 0);
+        serialWrite("\n");
+        if (instance.ap_vmcs_phys[vcpu_idx]) |ap_vmcs| {
+            if (vmclear(ap_vmcs)) instance.ap_vmcs_active_cpu[vcpu_idx] = null;
+        }
+        return error.VmlaunchFailed;
+    }
+}
+
 pub fn resumeInstance(instance: *microvm_registry.Instance) !void {
     const core_id = smp.getCurrentCpuId();
     if (core_id < smp.MAX_CPUS) {
@@ -3943,6 +4141,21 @@ pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
         }
     }
 
+    for (1..microvm_registry.MAX_VCPUS) |v_i| {
+        if (instance.ap_vmcs_phys[v_i]) |ap_vmcs| {
+            if (instance.ap_vmcs_active_cpu[v_i]) |active_cpu| {
+                if (@import("builtin").is_test) {
+                    instance.ap_vmcs_active_cpu[v_i] = null;
+                } else {
+                    const current_cpu = smp.getCurrentCpuId();
+                    if (active_cpu != @as(u8, @intCast(current_cpu))) return false;
+                    if (!vmclear(ap_vmcs)) return false;
+                    instance.ap_vmcs_active_cpu[v_i] = null;
+                }
+            }
+        }
+    }
+
     if (instance.ept_pml4_phys) |root_phys| {
         if (!invalidateEptRoot(root_phys)) return false;
         freeEptHierarchy(instance, root_phys);
@@ -3953,6 +4166,13 @@ pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
         clearPage(vmcs);
         pmm.freePage(vmcs);
         instance.vmcs_phys = null;
+    }
+    for (1..microvm_registry.MAX_VCPUS) |v_i| {
+        if (instance.ap_vmcs_phys[v_i]) |ap_vmcs| {
+            clearPage(ap_vmcs);
+            pmm.freePage(ap_vmcs);
+            instance.ap_vmcs_phys[v_i] = null;
+        }
     }
 
     if (instance.pool_phys) |pool| {

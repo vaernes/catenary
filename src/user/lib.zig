@@ -11,13 +11,35 @@ const inputd_proto = @import("protocols/inputd_protocol.zig");
 
 pub fn ptrFrom(comptime T: type, addr: u64) T {
     switch (builtin.cpu.arch) {
-        .x86_64, .aarch64 => {
+        .x86_64 => {
             return @ptrFromInt(asm volatile (""
                 : [ret] "={rax}" (-> u64),
                 : [val] "{rax}" (addr),
             ));
         },
+        .aarch64 => {
+            return @ptrFromInt(asm volatile (""
+                : [ret] "={x0}" (-> u64),
+                : [val] "{x0}" (addr),
+            ));
+        },
         else => @compileError("Unsupported architecture"),
+    }
+}
+
+pub inline fn cpuRelax() void {
+    switch (builtin.cpu.arch) {
+        .x86_64 => asm volatile ("pause" ::: .{ .memory = true }),
+        .aarch64 => asm volatile ("yield" ::: .{ .memory = true }),
+        else => {},
+    }
+}
+
+pub inline fn cpuHalt() void {
+    switch (builtin.cpu.arch) {
+        .x86_64 => asm volatile ("hlt" ::: .{ .memory = true }),
+        .aarch64 => asm volatile ("wfi" ::: .{ .memory = true }),
+        else => {},
     }
 }
 

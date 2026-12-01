@@ -256,7 +256,7 @@ fn dispatchShellCommand(cmd: []const u8) void {
 
 pub export fn umain() noreturn {
     const bs: *const BootstrapDescriptor = lib.ptrFrom(*const BootstrapDescriptor, USER_BOOTSTRAP_VADDR);
-    if (bs.magic != 0x53565442) while (true) asm volatile ("hlt");
+    if (bs.magic != 0x53565442) while (true) lib.cpuHalt();
     const token = bs.capability_token;
 
     lib.serialWrite("dashd: starting\n");
@@ -272,7 +272,7 @@ pub export fn umain() noreturn {
     const text_phys = lib.syscall(lib.SYS_ALLOC_DMA, 1, 0, token);
     if (text_phys == 0) {
         lib.serialWrite("dashd: DMA alloc failed\n");
-        while (true) asm volatile ("pause");
+        while (true) lib.cpuRelax();
     }
 
     // Main event loop.

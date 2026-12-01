@@ -186,7 +186,7 @@ pub export fn umain() noreturn {
 
     if (data_phys == 0 or dipc_phys == 0) {
         lib.serialWrite("containerd: DMA alloc failed\n");
-        while (true) asm volatile ("pause");
+        while (true) lib.cpuRelax();
     }
 
     lib.serialWrite("containerd: simulating image pull...\n");
@@ -610,7 +610,7 @@ pub export fn umain() noreturn {
             _ = lib.syscall(lib.SYS_RECV, 0, 0, token);
         } else {
             _ = lib.syscall(lib.SYS_YIELD, 0, 0, token);
-            asm volatile ("pause");
+            lib.cpuRelax();
         }
     }
 }

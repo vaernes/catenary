@@ -37,7 +37,7 @@ var pmm_lock: bool = false;
 
 fn pmmAcquire() void {
     while (@atomicRmw(bool, &pmm_lock, .Xchg, true, .seq_cst)) {
-        asm volatile ("pause");
+        @import("../arch.zig").cpu.pause();
     }
 }
 

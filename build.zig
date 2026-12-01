@@ -70,10 +70,10 @@ pub fn build(b: *std.Build) void {
         user_exe.root_module.addOptions("build_options", opts);
         user_exe.linkage = .static;
         user_exe.pie = false;
-        if (arch == .x86_64) {
+        user_exe.entry = .{ .symbol_name = "_user_start" };
+        if (arch == .x86_64 or arch == .aarch64) {
             user_exe.use_llvm = true;
             user_exe.use_lld = true;
-            user_exe.entry = .{ .symbol_name = "_user_start" };
         }
 
         b.installArtifact(user_exe);
@@ -107,7 +107,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = kernel_target,
             .optimize = optimize,
-            .code_model = .kernel,
+            .code_model = if (arch == .x86_64) .kernel else .small,
         }),
     });
 
@@ -129,6 +129,9 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addAssemblyFile(b.path("src/arch/x86_64/tables.S"));
         exe.setLinkerScript(b.path("linker.ld"));
     } else if (arch == .aarch64) {
+        exe.use_llvm = true;
+        exe.use_lld = true;
+        exe.entry = .{ .symbol_name = "_start" };
         exe.root_module.addAssemblyFile(b.path("src/arch/aarch64/entry.S"));
         exe.root_module.addAssemblyFile(b.path("src/arch/aarch64/exceptions.S"));
         exe.root_module.addAssemblyFile(b.path("src/arch/aarch64/switch_context.S"));

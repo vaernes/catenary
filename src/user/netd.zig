@@ -227,7 +227,15 @@ const OVERLAY_SEGMENT_DEFAULT: u64 = 1;
 const IPV6_ALL_NODES_MULTICAST: [16]u8 = .{ 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 
 // State globals
+const NicKind = enum { none, virtio_net, e1000 };
+var g_nic_kind: NicKind = .none;
 var g_io_base: u16 = 0;
+var g_e1000_mmio_va: u64 = 0;
+var g_e1000_rx_ring_phys: u64 = 0;
+var g_e1000_tx_ring_phys: u64 = 0;
+var g_e1000_rxbuf_phys: u64 = 0;
+var g_e1000_rx_cur: usize = 0;
+var g_e1000_tx_tail: usize = 0;
 var g_our_mac: [6]u8 = @splat(0);
 var g_our_ipv6: [16]u8 = @splat(0);
 var g_rx_last_used: u16 = 0;
@@ -251,7 +259,7 @@ var g_virtual_switch: virtual_switch.Switch = .{};
 
 fn acquireSwitchLock() void {
     while (@atomicRmw(bool, &g_switch_lock, .Xchg, true, .seq_cst)) {
-        asm volatile ("pause");
+        lib.cpuRelax();
     }
 }
 
@@ -281,7 +289,7 @@ var g_overlay_guest_deliver: u64 = 0;
 
 fn acquireOverlayLock() void {
     while (@atomicRmw(bool, &g_overlay_lock, .Xchg, true, .seq_cst)) {
-        asm volatile ("pause");
+        lib.cpuRelax();
     }
 }
 
@@ -382,7 +390,7 @@ fn sendOverlayFrameToPeer(
 
 fn acquireTxLock() void {
     while (@atomicRmw(bool, &g_tx_lock, .Xchg, true, .seq_cst)) {
-        asm volatile ("pause");
+        lib.cpuRelax();
     }
 }
 
@@ -392,7 +400,7 @@ fn releaseTxLock() void {
 
 fn acquireTcpLock() void {
     while (@atomicRmw(bool, &g_tcp_lock, .Xchg, true, .seq_cst)) {
-        asm volatile ("pause");
+        lib.cpuRelax();
     }
 }
 
@@ -1332,7 +1340,108 @@ fn replenishRx(desc_idx: u16) void {
 
 // Transmit a raw ethernet frame (no virtio-net header wrap needed for legacy
 // DMA-direct; the header is prepended here).
+const E1000_NUM_RX: usize = 8;
+const E1000_NUM_TX: usize = 8;
+const E1000_RX_DESC_VA: u64 = DMA_BASE_VA + 0 * PAGE_SIZE;
+const E1000_TX_DESC_VA: u64 = DMA_BASE_VA + 1 * PAGE_SIZE;
+const E1000_RXBUF_VA: u64 = DMA_BASE_VA + 2 * PAGE_SIZE;
+
+const E1000RxDesc = extern struct {
+    addr: u64,
+    length: u16,
+    csum: u16,
+    status: u8,
+    errors: u8,
+    special: u16,
+};
+const E1000TxDesc = extern struct {
+    addr: u64,
+    length: u16,
+    cso: u8,
+    cmd: u8,
+    status: u8,
+    css: u8,
+    special: u16,
+};
+
+fn isIntelE1000Device(vid: u16, did: u16) bool {
+    if (vid != 0x8086) return false;
+    return switch (did) {
+        0x100E, 0x100F, 0x10D3, 0x10EA, 0x153A, 0x15B7 => true,
+        else => false,
+    };
+}
+
+fn e1000RegW(off: u32, val: u32) void {
+    @as(*volatile u32, @ptrFromInt(g_e1000_mmio_va + off)).* = val;
+}
+
+fn e1000RegR(off: u32) u32 {
+    return @as(*volatile u32, @ptrFromInt(g_e1000_mmio_va + off)).*;
+}
+
+fn e1000ReadEeprom(word_addr: u8) ?u16 {
+    e1000RegW(0x0014, (@as(u32, word_addr) << 8) | 1);
+    var t: u32 = 100_000;
+    while (t > 0) : (t -= 1) {
+        const v = e1000RegR(0x0014);
+        if ((v & (1 << 4)) != 0) return @truncate(v >> 16);
+        lib.cpuRelax();
+    }
+    return null;
+}
+
+fn e1000TxFrame(frame: []const u8) void {
+    if (frame.len == 0 or frame.len > 1514 or g_e1000_mmio_va == 0) return;
+    acquireTxLock();
+    defer releaseTxLock();
+
+    const descs: [*]volatile E1000TxDesc = lib.ptrFrom([*]volatile E1000TxDesc, E1000_TX_DESC_VA);
+    const idx = g_e1000_tx_tail;
+    var spin: u32 = 100_000;
+    while ((descs[idx].status & 0x01) == 0 and spin > 0) : (spin -= 1) {
+        lib.cpuRelax();
+    }
+
+    @memcpy(lib.ptrFrom([*]u8, TXBUF_VA)[0..frame.len], frame);
+    descs[idx] = .{
+        .addr = g_txbuf_phys,
+        .length = @intCast(frame.len),
+        .cso = 0,
+        .cmd = 0x0B, // EOP | IFCS | RS
+        .status = 0,
+        .css = 0,
+        .special = 0,
+    };
+    g_e1000_tx_tail = (idx + 1) % E1000_NUM_TX;
+    e1000RegW(0x3818, @intCast(g_e1000_tx_tail)); // TDT
+}
+
+fn e1000PollRx(token: u64) void {
+    if (g_e1000_mmio_va == 0) return;
+    const descs: [*]volatile E1000RxDesc = lib.ptrFrom([*]volatile E1000RxDesc, E1000_RX_DESC_VA);
+    while (true) {
+        const cur = g_e1000_rx_cur;
+        const st = descs[cur].status;
+        if ((st & 0x01) == 0) break; // DD bit not set
+        const pkt_len = descs[cur].length;
+        if ((st & 0x02) != 0 and pkt_len >= 14 and pkt_len <= 2048) {
+            handleFrame(E1000_RXBUF_VA + @as(u64, cur) * 2048, pkt_len, token);
+        }
+        descs[cur].status = 0;
+        descs[cur].errors = 0;
+        descs[cur].length = 0;
+        e1000RegW(0x2818, @intCast(cur)); // RDT
+        g_e1000_rx_cur = (cur + 1) % E1000_NUM_RX;
+    }
+}
+
 fn txFrame(frame: []const u8) void {
+    if (g_nic_kind == .e1000) {
+        e1000TxFrame(frame);
+        return;
+    }
+    if (g_nic_kind != .virtio_net) return;
     acquireTxLock();
     defer releaseTxLock();
 
@@ -2652,13 +2761,17 @@ var g_token: u64 = 0;
 fn rxPollerLoop() callconv(.c) noreturn {
     lib.serialWrite("netd: rx-poller starting\n");
     while (true) {
-        // Read and clear the legacy virtio ISR status register.
-        _ = inb(g_io_base + VIRTIO_PCI_ISR);
-        pollRx(g_token);
+        if (g_nic_kind == .e1000) {
+            e1000PollRx(g_token);
+        } else if (g_nic_kind == .virtio_net) {
+            // Read and clear the legacy virtio ISR status register.
+            _ = inb(g_io_base + VIRTIO_PCI_ISR);
+            pollRx(g_token);
+        }
         _ = lib.syscall(SYS_YIELD, 0, 0, g_token);
         var i: usize = 0;
         while (i < 50) : (i += 1) {
-            asm volatile ("pause");
+            lib.cpuRelax();
         }
     }
 }
@@ -2679,6 +2792,10 @@ pub export fn umain() noreturn {
     var found_dev: u8 = 0;
     var found_func: u8 = 0;
     var found = false;
+    var found_e1000 = false;
+    var e1000_bus: u8 = 0;
+    var e1000_dev: u8 = 0;
+    var e1000_func: u8 = 0;
     // Fast-path probe bus 0 dev 2 and dev 3 func 0 (standard QEMU virtio-net locations)
     var dev_try: u8 = 2;
     while (dev_try <= 3) : (dev_try += 1) {
@@ -2691,6 +2808,12 @@ pub export fn umain() noreturn {
             found_func = 0;
             found = true;
             break;
+        }
+        if (!found_e1000 and isIntelE1000Device(probe_vid, probe_did)) {
+            e1000_bus = 0;
+            e1000_dev = dev_try;
+            e1000_func = 0;
+            found_e1000 = true;
         }
     }
 
@@ -2717,12 +2840,133 @@ pub export fn umain() noreturn {
                         found = true;
                         break :outer;
                     }
+                    if (!found_e1000 and isIntelE1000Device(vid, did)) {
+                        e1000_bus = bus;
+                        e1000_dev = dev;
+                        e1000_func = func;
+                        found_e1000 = true;
+                    }
                 }
             }
         }
     }
 
-    if (!found) {
+    if (!found and found_e1000) {
+        lib.serialWrite("netd: Intel e1000 NIC at dev=");
+        printHex(e1000_dev);
+        lib.serialWrite("\n");
+
+        const pci_cmd_e = @as(u16, @truncate(pciRead(e1000_bus, e1000_dev, e1000_func, 0x04, 2, token)));
+        pciWrite(e1000_bus, e1000_dev, e1000_func, 0x04, 2, pci_cmd_e | 0x0006, token); // MEM + BusMaster
+
+        const bar0_lo = pciRead(e1000_bus, e1000_dev, e1000_func, 0x10, 4, token);
+        const bar0_hi = if ((bar0_lo & 0x6) == 0x4) pciRead(e1000_bus, e1000_dev, e1000_func, 0x14, 4, token) else 0;
+        const bar0_phys = (@as(u64, bar0_hi) << 32) | (bar0_lo & ~@as(u64, 0xF));
+        g_e1000_mmio_va = lib.syscall(lib.SYS_MAP_MMIO, bar0_phys, 32, token);
+        if (g_e1000_mmio_va == 0) {
+            lib.serialWrite("netd: e1000 MMIO map failed\n");
+            while (true) lib.cpuRelax();
+        }
+
+        const dma_base_phys = lib.syscall(SYS_ALLOC_DMA, 16, 0, token);
+        if (dma_base_phys == 0) {
+            lib.serialWrite("netd: DMA alloc failed\n");
+            while (true) lib.cpuRelax();
+        }
+        g_e1000_rx_ring_phys = dma_base_phys + 0 * PAGE_SIZE;
+        g_e1000_tx_ring_phys = dma_base_phys + 1 * PAGE_SIZE;
+        g_e1000_rxbuf_phys = dma_base_phys + 2 * PAGE_SIZE;
+        g_txbuf_phys = dma_base_phys + 8 * PAGE_SIZE;
+        g_tx_dipc_scratch_phys = dma_base_phys + 9 * PAGE_SIZE;
+        g_tx_control_outbox_phys = dma_base_phys + 10 * PAGE_SIZE;
+        g_rx_dipc_scratch_phys = dma_base_phys + 11 * PAGE_SIZE;
+        g_rx_control_outbox_phys = dma_base_phys + 12 * PAGE_SIZE;
+
+        // Reset e1000 MAC & mask interrupts
+        e1000RegW(0x00D8, 0xFFFF_FFFF); // IMC
+        e1000RegW(0x0000, e1000RegR(0x0000) | (1 << 26)); // CTRL.RST
+        var rst_t: u32 = 20_000;
+        while (rst_t > 0) : (rst_t -= 1) {
+            if ((e1000RegR(0x0000) & (1 << 26)) == 0) break;
+            lib.cpuRelax();
+        }
+        e1000RegW(0x00D8, 0xFFFF_FFFF);
+        _ = e1000RegR(0x00C0); // clear ICR
+        e1000RegW(0x0000, (e1000RegR(0x0000) & ~@as(u32, (1 << 31) | (1 << 3))) | (1 << 6) | (1 << 5)); // SLU | ASDE
+
+        const ral0 = e1000RegR(0x5400);
+        const rah0 = e1000RegR(0x5404);
+        var e_mac: [6]u8 = .{
+            @truncate(ral0),
+            @truncate(ral0 >> 8),
+            @truncate(ral0 >> 16),
+            @truncate(ral0 >> 24),
+            @truncate(rah0),
+            @truncate(rah0 >> 8),
+        };
+        var mac_ok = false;
+        for (e_mac) |b| {
+            if (b != 0 and b != 0xFF) mac_ok = true;
+        }
+        if (!mac_ok) {
+            if (e1000ReadEeprom(0)) |w0| {
+                if (e1000ReadEeprom(1)) |w1| {
+                    if (e1000ReadEeprom(2)) |w2| {
+                        e_mac = .{ @truncate(w0), @truncate(w0 >> 8), @truncate(w1), @truncate(w1 >> 8), @truncate(w2), @truncate(w2 >> 8) };
+                        for (e_mac) |b| {
+                            if (b != 0 and b != 0xFF) mac_ok = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (mac_ok) {
+            g_our_mac = e_mac;
+        } else {
+            seedSyntheticMac(token, &g_our_mac);
+        }
+        e1000RegW(0x5400, @as(u32, g_our_mac[0]) | (@as(u32, g_our_mac[1]) << 8) | (@as(u32, g_our_mac[2]) << 16) | (@as(u32, g_our_mac[3]) << 24));
+        e1000RegW(0x5404, (@as(u32, g_our_mac[4]) | (@as(u32, g_our_mac[5]) << 8)) | (1 << 31));
+        lib.serialWrite("netd: MAC=");
+        writeMacAddressLine(&g_our_mac);
+        deriveLinkLocal(&g_our_mac, &g_our_ipv6);
+        lib.serialWrite("netd: link-local IPv6 assigned\n");
+
+        // Program RX & TX descriptor rings
+        const rx_descs: [*]volatile E1000RxDesc = lib.ptrFrom([*]volatile E1000RxDesc, E1000_RX_DESC_VA);
+        for (0..E1000_NUM_RX) |ri| {
+            rx_descs[ri] = .{
+                .addr = g_e1000_rxbuf_phys + @as(u64, ri) * 2048,
+                .length = 0,
+                .csum = 0,
+                .status = 0,
+                .errors = 0,
+                .special = 0,
+            };
+        }
+        e1000RegW(0x2800, @truncate(g_e1000_rx_ring_phys));
+        e1000RegW(0x2804, @truncate(g_e1000_rx_ring_phys >> 32));
+        e1000RegW(0x2808, @intCast(E1000_NUM_RX * @sizeOf(E1000RxDesc)));
+        e1000RegW(0x2810, 0);
+        e1000RegW(0x2818, E1000_NUM_RX - 1);
+        g_e1000_rx_cur = 0;
+        e1000RegW(0x0100, (1 << 1) | (1 << 15) | (1 << 26)); // RCTL: EN | BAM | SECRC
+
+        const tx_descs: [*]volatile E1000TxDesc = lib.ptrFrom([*]volatile E1000TxDesc, E1000_TX_DESC_VA);
+        for (0..E1000_NUM_TX) |ti| {
+            tx_descs[ti] = .{ .addr = 0, .length = 0, .cso = 0, .cmd = 0, .status = 1, .css = 0, .special = 0 };
+        }
+        e1000RegW(0x3800, @truncate(g_e1000_tx_ring_phys));
+        e1000RegW(0x3804, @truncate(g_e1000_tx_ring_phys >> 32));
+        e1000RegW(0x3808, @intCast(E1000_NUM_TX * @sizeOf(E1000TxDesc)));
+        e1000RegW(0x3810, 0);
+        e1000RegW(0x3818, 0);
+        g_e1000_tx_tail = 0;
+        e1000RegW(0x0400, (1 << 1) | (1 << 3) | (0x0F << 4) | (0x40 << 12)); // TCTL: EN | PSP | CT | COLD
+
+        g_nic_kind = .e1000;
+        lib.serialWrite("netd: Intel e1000 NIC ready\n");
+    } else if (!found) {
         lib.serialWrite("netd: no virtio-net found; entering fallback loop\n");
         const dma_base_phys = lib.syscall(SYS_ALLOC_DMA, 16, 0, token);
         if (dma_base_phys != 0) {
@@ -2738,103 +2982,106 @@ pub export fn umain() noreturn {
         while (true) {
             if (!pollDipc(token)) {
                 _ = lib.syscall(SYS_YIELD, 0, 0, token);
-                asm volatile ("pause");
+                lib.cpuRelax();
             }
         }
     }
 
-    lib.serialWrite("netd: virtio-net at ");
-    printHex(found_dev);
-    lib.serialWrite("\n");
+    if (found) {
+        lib.serialWrite("netd: virtio-net at ");
+        printHex(found_dev);
+        lib.serialWrite("\n");
 
-    // Enable PCI I/O space (bit 0) and Bus-Mastering (bit 2) for DMA.
-    const pci_cmd = @as(u16, @truncate(pciRead(found_bus, found_dev, found_func, 0x04, 2, token)));
-    pciWrite(found_bus, found_dev, found_func, 0x04, 2, pci_cmd | 0x0005, token);
+        // Enable PCI I/O space (bit 0) and Bus-Mastering (bit 2) for DMA.
+        const pci_cmd = @as(u16, @truncate(pciRead(found_bus, found_dev, found_func, 0x04, 2, token)));
+        pciWrite(found_bus, found_dev, found_func, 0x04, 2, pci_cmd | 0x0005, token);
 
-    // Read BAR0 (IO BAR for legacy virtio).
-    const bar0_raw: u32 = @truncate(pciRead(found_bus, found_dev, found_func, 0x10, 4, token));
-    if ((bar0_raw & 1) != 1) {
-        lib.serialWrite("netd: BAR0 is MMIO, not IO — not legacy virtio, giving up\n");
-        while (true) asm volatile ("pause");
+        // Read BAR0 (IO BAR for legacy virtio).
+        const bar0_raw: u32 = @truncate(pciRead(found_bus, found_dev, found_func, 0x10, 4, token));
+        if ((bar0_raw & 1) != 1) {
+            lib.serialWrite("netd: BAR0 is MMIO, not IO — not legacy virtio, giving up\n");
+            while (true) lib.cpuRelax();
+        }
+        g_io_base = @truncate(bar0_raw & 0xFFFC);
+        lib.serialWrite("netd: IO base=");
+        printHex(g_io_base);
+        lib.serialWrite("\n");
+
+        // Reset device.
+        outb(g_io_base + VIRTIO_PCI_STATUS, 0);
+        outb(g_io_base + VIRTIO_PCI_STATUS, STATUS_ACKNOWLEDGE);
+        outb(g_io_base + VIRTIO_PCI_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+        lib.serialWrite("netd: stage reset\n");
+
+        // Negotiate features (accept none beyond basic).
+        lib.serialWrite("netd: stage features\n");
+        _ = inl(g_io_base + VIRTIO_PCI_HOST_FEATURES);
+        outl(g_io_base + VIRTIO_PCI_GUEST_FEATURES, 0);
+
+        // Allocate 16 contiguous DMA pages:
+        // rings(0-8), tx_scratch(9), tx_outbox(10), rx_scratch(11), rx_outbox(12), stack(13-14, top=15).
+        const dma_base_phys = lib.syscall(SYS_ALLOC_DMA, 16, 0, token);
+        if (dma_base_phys == 0) {
+            lib.serialWrite("netd: DMA alloc failed\n");
+            while (true) lib.cpuRelax();
+        }
+
+        g_rx_ring_phys = dma_base_phys + 0 * PAGE_SIZE;
+        g_tx_ring_phys = dma_base_phys + 3 * PAGE_SIZE;
+        g_rxbuf_phys = dma_base_phys + 6 * PAGE_SIZE;
+        g_txbuf_phys = dma_base_phys + 8 * PAGE_SIZE;
+        g_tx_dipc_scratch_phys = dma_base_phys + 9 * PAGE_SIZE;
+        g_tx_control_outbox_phys = dma_base_phys + 10 * PAGE_SIZE;
+        g_rx_dipc_scratch_phys = dma_base_phys + 11 * PAGE_SIZE;
+        g_rx_control_outbox_phys = dma_base_phys + 12 * PAGE_SIZE;
+        const rx_poller_stack_phys = dma_base_phys + 13 * PAGE_SIZE;
+        _ = rx_poller_stack_phys;
+
+        lib.serialWrite("netd: stage dma ok\n");
+
+        // Setup RX queue (queue 0).
+        outw(g_io_base + VIRTIO_PCI_QUEUE_SEL, 0);
+        _ = inw(g_io_base + VIRTIO_PCI_QUEUE_SIZE);
+        outl(g_io_base + VIRTIO_PCI_QUEUE_ADDR, @truncate(g_rx_ring_phys >> 12));
+        lib.serialWrite("netd: stage rx_queue\n");
+
+        // Setup TX queue (queue 1).
+        outw(g_io_base + VIRTIO_PCI_QUEUE_SEL, 1);
+        _ = inw(g_io_base + VIRTIO_PCI_QUEUE_SIZE);
+        outl(g_io_base + VIRTIO_PCI_QUEUE_ADDR, @truncate(g_tx_ring_phys >> 12));
+        lib.serialWrite("netd: stage tx_queue\n");
+
+        var hw_mac: [6]u8 = undefined;
+        const mac_lo = inl(g_io_base + VIRTIO_NET_MAC_OFFSET);
+        const mac_hi = inw(g_io_base + VIRTIO_NET_MAC_OFFSET + 4);
+        hw_mac[0] = @truncate(mac_lo);
+        hw_mac[1] = @truncate(mac_lo >> 8);
+        hw_mac[2] = @truncate(mac_lo >> 16);
+        hw_mac[3] = @truncate(mac_lo >> 24);
+        hw_mac[4] = @truncate(mac_hi);
+        hw_mac[5] = @truncate(mac_hi >> 8);
+        var valid_hw_mac = false;
+        for (hw_mac) |b| {
+            if (b != 0 and b != 0xFF) valid_hw_mac = true;
+        }
+        if (valid_hw_mac) {
+            g_our_mac = hw_mac;
+        } else {
+            seedSyntheticMac(token, &g_our_mac);
+        }
+        lib.serialWrite("netd: MAC=");
+        writeMacAddressLine(&g_our_mac);
+
+        // Derive link-local IPv6 address from MAC (EUI-64 per RFC 4291).
+        deriveLinkLocal(&g_our_mac, &g_our_ipv6);
+        lib.serialWrite("netd: link-local IPv6 assigned\n");
+
+        // Mark Virtio device live, THEN fill RX descriptors and notify queue.
+        outb(g_io_base + VIRTIO_PCI_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK);
+        lib.serialWrite("netd: stage driver_ok\n");
+        fillRxQueue();
+        g_nic_kind = .virtio_net;
     }
-    g_io_base = @truncate(bar0_raw & 0xFFFC);
-    lib.serialWrite("netd: IO base=");
-    printHex(g_io_base);
-    lib.serialWrite("\n");
-
-    // Reset device.
-    outb(g_io_base + VIRTIO_PCI_STATUS, 0);
-    outb(g_io_base + VIRTIO_PCI_STATUS, STATUS_ACKNOWLEDGE);
-    outb(g_io_base + VIRTIO_PCI_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-    lib.serialWrite("netd: stage reset\n");
-
-    // Negotiate features (accept none beyond basic).
-    lib.serialWrite("netd: stage features\n");
-    _ = inl(g_io_base + VIRTIO_PCI_HOST_FEATURES);
-    outl(g_io_base + VIRTIO_PCI_GUEST_FEATURES, 0);
-
-    // Allocate 16 contiguous DMA pages:
-    // rings(0-8), tx_scratch(9), tx_outbox(10), rx_scratch(11), rx_outbox(12), stack(13-14, top=15).
-    const dma_base_phys = lib.syscall(SYS_ALLOC_DMA, 16, 0, token);
-    if (dma_base_phys == 0) {
-        lib.serialWrite("netd: DMA alloc failed\n");
-        while (true) asm volatile ("pause");
-    }
-
-    g_rx_ring_phys = dma_base_phys + 0 * PAGE_SIZE;
-    g_tx_ring_phys = dma_base_phys + 3 * PAGE_SIZE;
-    g_rxbuf_phys = dma_base_phys + 6 * PAGE_SIZE;
-    g_txbuf_phys = dma_base_phys + 8 * PAGE_SIZE;
-    g_tx_dipc_scratch_phys = dma_base_phys + 9 * PAGE_SIZE;
-    g_tx_control_outbox_phys = dma_base_phys + 10 * PAGE_SIZE;
-    g_rx_dipc_scratch_phys = dma_base_phys + 11 * PAGE_SIZE;
-    g_rx_control_outbox_phys = dma_base_phys + 12 * PAGE_SIZE;
-    const rx_poller_stack_phys = dma_base_phys + 13 * PAGE_SIZE;
-    _ = rx_poller_stack_phys;
-
-    lib.serialWrite("netd: stage dma ok\n");
-
-    // Setup RX queue (queue 0).
-    outw(g_io_base + VIRTIO_PCI_QUEUE_SEL, 0);
-    _ = inw(g_io_base + VIRTIO_PCI_QUEUE_SIZE);
-    outl(g_io_base + VIRTIO_PCI_QUEUE_ADDR, @truncate(g_rx_ring_phys >> 12));
-    lib.serialWrite("netd: stage rx_queue\n");
-
-    // Setup TX queue (queue 1).
-    outw(g_io_base + VIRTIO_PCI_QUEUE_SEL, 1);
-    _ = inw(g_io_base + VIRTIO_PCI_QUEUE_SIZE);
-    outl(g_io_base + VIRTIO_PCI_QUEUE_ADDR, @truncate(g_tx_ring_phys >> 12));
-    lib.serialWrite("netd: stage tx_queue\n");
-
-    var hw_mac: [6]u8 = undefined;
-    const mac_lo = inl(g_io_base + VIRTIO_NET_MAC_OFFSET);
-    const mac_hi = inw(g_io_base + VIRTIO_NET_MAC_OFFSET + 4);
-    hw_mac[0] = @truncate(mac_lo);
-    hw_mac[1] = @truncate(mac_lo >> 8);
-    hw_mac[2] = @truncate(mac_lo >> 16);
-    hw_mac[3] = @truncate(mac_lo >> 24);
-    hw_mac[4] = @truncate(mac_hi);
-    hw_mac[5] = @truncate(mac_hi >> 8);
-    var valid_hw_mac = false;
-    for (hw_mac) |b| {
-        if (b != 0 and b != 0xFF) valid_hw_mac = true;
-    }
-    if (valid_hw_mac) {
-        g_our_mac = hw_mac;
-    } else {
-        seedSyntheticMac(token, &g_our_mac);
-    }
-    lib.serialWrite("netd: MAC=");
-    writeMacAddressLine(&g_our_mac);
-
-    // Derive link-local IPv6 address from MAC (EUI-64 per RFC 4291).
-    deriveLinkLocal(&g_our_mac, &g_our_ipv6);
-    lib.serialWrite("netd: link-local IPv6 assigned\n");
-
-    // Mark Virtio device live, THEN fill RX descriptors and notify queue.
-    outb(g_io_base + VIRTIO_PCI_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK);
-    lib.serialWrite("netd: stage driver_ok\n");
-    fillRxQueue();
 
     _ = lib.syscall(SYS_REGISTER, 0, @backingInt(lib.ReservedEndpoint.netd), token);
     lib.serialWrite("netd: registered\n");
@@ -2888,7 +3135,7 @@ pub export fn umain() noreturn {
         }
         if (!pollDipc(token)) {
             _ = lib.syscall(SYS_YIELD, 0, 0, token);
-            asm volatile ("pause");
+            lib.cpuRelax();
         }
     }
 }

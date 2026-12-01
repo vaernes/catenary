@@ -902,7 +902,7 @@ pub export fn umain() noreturn {
 
     // Allocate DMA pages
     const dma_phys = lib.syscall(SYS_ALLOC_DMA, DMA_NUM_PAGES, 0, token);
-    if (dma_phys == 0) while (true) asm volatile ("pause");
+    if (dma_phys == 0) while (true) lib.cpuRelax();
 
     if (lib.getFramebufferInfo(token)) |info| {
         if (info.width > 0) {
@@ -980,7 +980,7 @@ pub export fn umain() noreturn {
 
         last_poll += 1;
         _ = lib.syscall(SYS_YIELD, 0, 0, token);
-        asm volatile ("pause");
+        lib.cpuRelax();
     }
 }
 

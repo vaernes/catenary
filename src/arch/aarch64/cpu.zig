@@ -59,6 +59,27 @@ pub fn cli() void {
     asm volatile ("msr daifset, #2");
 }
 
+pub fn outb(_: u16, _: u8) void {}
+pub fn outw(_: u16, _: u16) void {}
+pub fn outl(_: u16, _: u32) void {}
+pub fn inb(_: u16) u8 {
+    return 0;
+}
+pub fn inw(_: u16) u16 {
+    return 0xFFFF;
+}
+pub fn inl(_: u16) u32 {
+    return 0xFFFF_FFFF;
+}
+
+pub fn rdtsc() u64 {
+    var cnt: u64 = 0;
+    asm volatile ("mrs %[cnt], cntvct_el0"
+        : [cnt] "=r" (cnt),
+    );
+    return cnt;
+}
+
 pub fn setupExceptions() void {
     const Exceptions = struct {
         extern var exception_vector_table: anyopaque;

@@ -7,12 +7,9 @@ const router = @import("router.zig");
 const node_config = @import("node_config.zig");
 
 fn serialWrite(s: []const u8) void {
+    const cpu = @import("../arch.zig").cpu;
     for (s) |c| {
-        asm volatile ("outb %al, %dx"
-            :
-            : [al] "{al}" (c),
-              [dx] "{dx}" (@as(u16, 0x3F8)),
-        );
+        cpu.outb(0x3F8, c);
     }
 }
 

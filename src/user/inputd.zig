@@ -161,7 +161,7 @@ pub export fn umain() noreturn {
     const dipc_phys = lib.syscall(SYS_ALLOC_DMA, 1, 0, token);
     if (dipc_phys == 0) {
         lib.serialWrite("inputd: DMA alloc failed\n");
-        while (true) asm volatile ("pause");
+        while (true) lib.cpuRelax();
     }
 
     const node = lib.Ipv6Addr{ .bytes = bs.local_node };

@@ -51,8 +51,8 @@ pub fn putHistory(b: u8) void {
 ///   memory       — show PMM high watermark
 ///   halt         — halt the CPU (use with care: non-reversible)
 const builtin = @import("builtin");
-const cpu = @import("../arch/x86_64/cpu.zig");
-const smp = @import("../arch/x86_64/smp.zig");
+const cpu = @import("../arch.zig").cpu;
+const smp = @import("../arch.zig").smp;
 const service_registry = @import("../services/service_registry.zig");
 const pmm = @import("pmm.zig");
 const microvm_registry = @import("../vmm/microvm_registry.zig");
@@ -269,7 +269,7 @@ fn cmdHelp() void {
     write("  ps / services                 — list Ring-3 service daemons\r\n");
     write("  vmlist / vms                  — list MicroVMs and telemetry\r\n");
     write("  vm-create <name> [vcpu] [mb]  — provision & start a MicroVM\r\n");
-    write("  vm-create-full <profile>      — validate & start Full-VM (uefi-test, ubuntu-26.04, win11-26h2)\r\n");
+    write("  vm-create-full <profile>      — validate & start Full-VM (uefi-test, uefi-smp2, ubuntu-26.04, win11-26h2)\r\n");
     write("  vm-start <id>                 — start MicroVM by ID\r\n");
     write("  vm-reboot <id>                — warm reboot VM (preserving NVMe & EFI NVRAM)\r\n");
     write("  vm-snapshot <id> [label]      — capture crash-consistent VM snapshot\r\n");
@@ -424,7 +424,7 @@ fn emitCom1Kv(prefix: []const u8, val: []const u8) void {
 fn cmdVmCreateFull(args: []const u8) void {
     const profile_arg = trimSpaces(args);
     if (profile_arg.len == 0) {
-        write("\r\nUsage: vm-create-full <uefi-test|uefi-revoked|ubuntu-26.04|win11-26h2>\r\n");
+        write("\r\nUsage: vm-create-full <uefi-test|uefi-revoked|uefi-smp2|ubuntu-26.04|win11-26h2>\r\n");
         return;
     }
 
@@ -436,8 +436,13 @@ fn cmdVmCreateFull(args: []const u8) void {
         return;
     };
 
+    const req_vcpus: u32 = if (kind == .uefi_smp2) 2 else 1;
+    const online_cpus = smp.getCpuCount();
+
     // Pre-admission policy check uses an ephemeral trust store so no VM slots are polluted
-    uefi_firmware.validateFullVmAdmission(null, kind, .{}) catch |err| {
+    uefi_firmware.validateFullVmAdmission(null, kind, .{
+        .allocated_vcpus = @intCast(@min(@as(usize, req_vcpus), @max(online_cpus, 1))),
+    }) catch |err| {
         const reason = switch (err) {
             error.MissingInstallerMedia => "missing-installer-media",
             error.InsufficientVcpus => "insufficient-vcpus",
@@ -479,16 +484,15 @@ fn cmdVmCreateFull(args: []const u8) void {
     @memcpy(name_buf[0..label.len], label);
     const container_buf: [32]u8 = "uefi-ovmf".* ++ @as([23]u8, @splat(0));
 
-    const online_cpus = smp.getCpuCount();
     const target_core: u8 = if (online_cpus > 1) 1 else 0;
-    const id = microvm_registry.createWithAffinity(name_buf, container_buf, 16 * 256, 1, 0, 0, 0, 0, target_core) orelse {
+    const id = microvm_registry.createWithAffinity(name_buf, container_buf, 16 * 256, req_vcpus, 0, 0, 0, 0, target_core) orelse {
         write("\r\nError: MicroVM registry full.\r\n");
         return;
     };
 
     if (!builtin.is_test) {
         const build_options = @import("build_options");
-        if (build_options.vmm_active) {
+        if (comptime builtin.cpu.arch == .x86_64 and build_options.vmm_active) {
             const vmx = @import("../arch/x86_64/vmx.zig");
             if (microvm_registry.findMutable(id)) |inst| {
                 vmx.stageUefiFullVmForInstance(inst, false) catch {
@@ -757,7 +761,7 @@ fn cmdVmAction(args: []const u8, action: enum { start, stop, delete }, cmd_name:
         .delete => blk: {
             if (!builtin.is_test) {
                 const build_options = @import("build_options");
-                if (build_options.vmm_active) {
+                if (comptime builtin.cpu.arch == .x86_64 and build_options.vmm_active) {
                     const vmx = @import("../arch/x86_64/vmx.zig");
                     if (!vmx.reclaimInstanceById(id)) break :blk false;
                 }
@@ -1733,15 +1737,17 @@ fn cmdStatus() void {
     write("s\r\n");
 
     const MSR_EFER: u32 = 0xC000_0080;
-    var nxe_on = true;
-    var smep_on = true;
-    var smap_on = true;
+    var nxe_on = comptime builtin.cpu.arch == .x86_64;
+    var smep_on = comptime builtin.cpu.arch == .x86_64;
+    var smap_on = comptime builtin.cpu.arch == .x86_64;
     if (!builtin.is_test) {
-        const efer = cpu.rdmsr(MSR_EFER);
-        nxe_on = (efer & (1 << 11)) != 0;
-        const cr4 = cpu.readCr4();
-        smep_on = (cr4 & (1 << 20)) != 0;
-        smap_on = (cr4 & (1 << 21)) != 0;
+        if (comptime builtin.cpu.arch == .x86_64) {
+            const efer = cpu.rdmsr(MSR_EFER);
+            nxe_on = (efer & (1 << 11)) != 0;
+            const cr4 = cpu.readCr4();
+            smep_on = (cr4 & (1 << 20)) != 0;
+            smap_on = (cr4 & (1 << 21)) != 0;
+        }
     }
     write("NXE: ");
     write(if (nxe_on) "on" else "off");
@@ -1960,7 +1966,7 @@ pub fn dispatch(raw_cmd: []const u8) void {
     } else if (strEq(cmd, "halt")) {
         write("\r\nHalting CPU.\r\n");
         if (!builtin.is_test) {
-            while (true) asm volatile ("hlt");
+            while (true) @import("../arch.zig").cpu.halt();
         }
     } else if (cmd.len == 0) {
         // empty line — just re-prompt

@@ -40,7 +40,7 @@ const IO_WINDOW_VA: u64 = 0x0000_7E00_0000_0000;
 const PAGE_SIZE: u64 = 4096;
 
 fn spinPauseWithYield(counter: u32) void {
-    asm volatile ("pause");
+    lib.cpuRelax();
     // Yield every 256 pauses so storaged does not starve other services on single vCPU.
     if ((counter & 0xFF) == 0) {
         _ = lib.syscall(lib.SYS_YIELD, 0, 0, g_token);
@@ -749,14 +749,14 @@ fn ioWatchdogLoop() callconv(.c) noreturn {
         _ = lib.syscall(lib.SYS_YIELD, 0, 0, g_token);
         var i: usize = 0;
         while (i < 50) : (i += 1) {
-            asm volatile ("pause");
+            lib.cpuRelax();
         }
     }
 }
 
 pub export fn umain() noreturn {
     const bs_desc: *const BootstrapDescriptor = lib.ptrFrom(*const BootstrapDescriptor, USER_BOOTSTRAP_VADDR);
-    if (bs_desc.magic != 0x53565442) while (true) asm volatile ("hlt");
+    if (bs_desc.magic != 0x53565442) while (true) lib.cpuHalt();
     g_token = bs_desc.capability_token;
 
     lib.serialWrite("storaged: starting\n");
@@ -804,7 +804,7 @@ pub export fn umain() noreturn {
         const scratch_phys = lib.syscall(SYS_ALLOC_DMA, 1, 5, g_token);
         if (scratch_phys == 0) {
             lib.serialWrite("storaged: scratch alloc failed; idle\n");
-            while (true) asm volatile ("pause");
+            while (true) lib.cpuRelax();
         }
         g_dipc_scratch_phys = scratch_phys;
         lib.serialWrite("storaged: entering unavailable-device event loop\n");
@@ -812,7 +812,7 @@ pub export fn umain() noreturn {
             const page_phys = lib.syscall(SYS_RECV, 0, 0, g_token);
             if (page_phys == 0) {
                 _ = lib.syscall(lib.SYS_YIELD, 0, 0, g_token);
-                asm volatile ("pause");
+                lib.cpuRelax();
                 continue;
             }
             const recv_va = lib.syscall(SYS_MAP_RECV, page_phys, 0, g_token);
@@ -882,7 +882,7 @@ pub export fn umain() noreturn {
     // Map BAR0 (2 pages = 8 KB covers registers + doorbells for 2 queues).
     if (lib.syscall(SYS_MAP_IO, bar0_phys, 2, g_token) == 0) {
         lib.serialWrite("storaged: MAP_IO failed\n");
-        while (true) asm volatile ("pause");
+        while (true) lib.cpuRelax();
     }
 
     // ----- Allocate DMA for queue memory -----
@@ -898,7 +898,7 @@ pub export fn umain() noreturn {
         g_sw_dma_phys == 0)
     {
         lib.serialWrite("storaged: DMA alloc failed\n");
-        while (true) asm volatile ("pause");
+        while (true) lib.cpuRelax();
     }
 
     // ----- Disable + reset controller -----
@@ -923,7 +923,7 @@ pub export fn umain() noreturn {
     }
     if (nvmeR32(NVME_REG_CSTS) & NVME_CSTS_RDY == 0) {
         lib.serialWrite("storaged: controller did not become ready\n");
-        while (true) asm volatile ("pause");
+        while (true) lib.cpuRelax();
     }
     lib.serialWrite("storaged: controller ready\n");
 
@@ -958,13 +958,13 @@ pub export fn umain() noreturn {
     // ----- Create IO Completion Queue 1 -----
     if (cmdCreateIOCQ() != 0) {
         lib.serialWrite("storaged: create IOCQ failed\n");
-        while (true) asm volatile ("pause");
+        while (true) lib.cpuRelax();
     }
 
     // ----- Create IO Submission Queue 1 -----
     if (cmdCreateIOSQ() != 0) {
         lib.serialWrite("storaged: create IOSQ failed\n");
-        while (true) asm volatile ("pause");
+        while (true) lib.cpuRelax();
     }
     lib.serialWrite("storaged: IO queues ready\n");
 
@@ -995,7 +995,7 @@ pub export fn umain() noreturn {
         const page_phys = lib.syscall(SYS_RECV, 0, 0, g_token);
         if (page_phys == 0) {
             _ = lib.syscall(lib.SYS_YIELD, 0, 0, g_token);
-            asm volatile ("pause");
+            lib.cpuRelax();
             continue;
         }
 
