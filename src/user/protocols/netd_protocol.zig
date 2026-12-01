@@ -113,6 +113,15 @@ pub const Op = enum(u16) {
     /// Result for switch_rule_update. Payload: SwitchBindingsAckPayload
     /// (request_id, vmid, status, generation, resulting policy revision).
     switch_rule_ack = 26,
+
+    /// Encapsulate and transmit an authenticated guest overlay Ethernet frame.
+    overlay_encap_tx = 27,
+
+    /// Decapsulate and verify an authenticated guest overlay Ethernet frame.
+    overlay_decap_rx = 28,
+
+    /// Rotate session epoch / keys for an authenticated multi-node overlay peer.
+    overlay_rekey = 29,
 };
 
 /// Header prepended to every netd DIPC message (after the PageHeader).

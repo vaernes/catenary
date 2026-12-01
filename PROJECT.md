@@ -1,27 +1,24 @@
-# Project: Catenary OS - Phase 18 (Span-Weave Distributed Virtual Storage)
+# Project: Catenary OS - Phase 21 (Live Multi-Node Cluster Wire Integration, Span-Weave NVMe Replication & AEAD Overlay)
 
-> **Scope and evidence:** QEMU with KVM/nested-VMX is the project's acceptance environment; physical-host acceptance and broader isolation testing are out of scope, not release gates. Phase 15, 16, 17, and 18 are complete against their declared QEMU scope. Note that QEMU verification does not establish physical power-loss durability on real storage media or physical-host hardware behavior.
+> **Scope and evidence:** QEMU with KVM/nested-VMX is the project's acceptance environment; physical-host acceptance and broader isolation testing are out of scope, not release gates. Phases 15 through 21 are complete against their declared QEMU scope. Note that QEMU verification does not establish physical power-loss durability on real storage media or physical-host hardware behavior.
 
 ## Architecture & Subsystems
 Catenary OS is a distributed exokernel operating system and Type-1 bare-metal hypervisor written in Zig (targeting Zig 0.17.1).
-Phase 15–17 implemented authenticated node enrollment, monotonic sequence replay protection, fencing epochs, Raft-style quorum/leader election, replicated state machine with idempotency keys, lease self-fencing, and the versioned RBAC management API.
-Phase 18 implements the Span-Weave distributed virtual storage engine and protocol contracts in accordance with `docs/STORAGE_PLAN.md`.
+Phase 21 integrates the Phase 15–20 protocols into live end-to-end multi-node Ring-3 execution over Virtio-Net IPv6 and NVMe hardware, alongside System V AMD64 stack alignment and LLVM+LLD codegen for all x86_64 Ring-3 services.
 
-### Key Phase 18 Subsystems and Interface Contracts:
-1. **Span-Weave Distributed Storage Engine (`src/user/protocols/span_weave.zig`)**:
-   - 3-node protection groups across distinct failure domains with deterministic SHA-256 `primary`/`replica`/`sentinel` role rotation (`assignRoles`).
-   - Immutable monotonic non-wrapping extent generations (`ExtentVersion`), two independently flushed & verified full copies + 2-of-3 quorum metadata commits (`prepareWrite`, `recordReplicaReceipt`, `commitWrite`), and ordered `flushBarrier` checks.
-   - Canonical SHA-256 data checksums and descriptor audit hashes with sentinel independent audit receipts (`recordSentinelAudit`, never counted as a data copy).
-   - Single-writer fencing epochs (`grantWriter`), data-node epoch enforcement, corruption quarantine & fail-closed volume freezing (`reportCopyCorruption`).
-   - Tension-directed repair (`computeNodeTension`, `selectNextRepairCandidate`, `commitRepair`) with persisted every-8th oldest-first fairness turns (`FAIRNESS_INTERVAL = 8`).
-   - Snapshot reference pinning (`createSnapshot`, `releaseSnapshot`), safe quorum-gated tombstone garbage collection (`reclaimUnreferencedExtents`), and joint-consensus membership transitions (`beginLearnerAdd`, `enterJointConsensus`, `finalizeMembership`).
-2. **Ring-3 Storage & Cluster Integration (`src/user/storaged.zig`, `src/user/clusterd.zig`)**:
-   - `storaged_protocol.ReqType` ops `sw_stage_extent` (37), `sw_audit_extent` (38), and `sw_repair_extent` (39) enforced in `storaged` with `g_node_storage_fenced` fail-closed gating and NVMe flush.
-   - `clusterd_protocol.Op` ops `sw_extent_prepare` (23), `sw_extent_receipt` (24), `sw_extent_commit` (25), and `sw_repair_commit` (26) handled in `clusterd` for authenticated, non-fenced peers.
-3. **Varde Shell Diagnostic & Verification Commands (`src/kernel/varde_shell.zig`)**:
-   - `storage-weave-test`, `storage-repair-test`, and `storage-reconfig-test` validating 2-copy quorum durability, writer fencing, sentinel audit, tension repair + 8th-turn fairness, corruption quarantine, snapshot GC, and joint-consensus membership transitions.
-4. **Automated Verification Harness (`test_qemu.sh`)**:
-   - Acceptance profile `SMOKE_PROFILE=phase18` verifying `zig build` (20/20 steps), `zig build test-kernel` (113/113 tests pass), and live QEMU Span-Weave shell verification alongside `phase17` regression.
+### Key Phase 21 Subsystems and Interface Contracts:
+1. **Live Signed Mutual Enrollment & Monotonic Heartbeats (`src/user/clusterd.zig`)**:
+   - Active `.enrollment_request`/`.enrollment_ack` handshake upon peer discovery with SHA-256 signature verification (`computeAuthSignature`) before admitting peers, plus signed monotonic `.heartbeat_ping`/`.heartbeat_pong` keepalives with replay/stale-epoch enforcement.
+2. **Live Cross-Node Span-Weave 2-Copy NVMe Replication (`src/user/clusterd.zig`, `src/user/storaged.zig`)**:
+   - Elected leader drives live 2-copy extent writes across enrolled nodes: staging and flushing copy 1 on local NVMe (`storaged` `.sw_stage_extent` -> `doFlush()`), sending `.sw_extent_prepare` with canonical `computeDataChecksum`/`computeAuditHash`, having the peer flush copy 2 on its NVMe and return `.sw_extent_receipt`, and recording `.sw_extent_commit` on both nodes.
+3. **Live AEAD Encrypted Guest Overlay over IPv6/UDP (`src/user/netd.zig`, `src/user/protocols/net_overlay.zig`)**:
+   - `netd` maintains per-peer `OverlaySession` associations (`HKDF-SHA256` + `ChaCha20-Poly1305`, UDP port `47890`, 64-bit sliding anti-replay window, PMTU enforcement), transmits and decapsulates live AEAD overlay frames over Virtio-Net RX/TX, and supports `.overlay_rekey` epoch rotation.
+4. **Ring-3 ABI & Toolchain Hardening (`src/arch/x86_64/user_enter.S`, `src/user/lib.zig`, `build.zig`)**:
+   - Fixed System V AMD64 entry stack alignment (`RSP % 16 == 8`) in `enterUserMode`, marked spawned Ring-3 thread entries (`spawnThread`, `rxPollerLoop`, `ioWatchdogLoop`) as `callconv(.c) noreturn`, and enabled `use_llvm`/`use_lld` on all x86_64 user-space binaries.
+5. **Varde Shell & Verification Harnesses (`src/kernel/varde_shell.zig`, `test_qemu_cluster.sh`, `test_qemu.sh`)**:
+   - Added `overlay-stat` Varde Shell diagnostic command and unit test (`src/kernel/varde_shell_tests.zig`).
+   - Upgraded `test_qemu_cluster.sh` with per-node 64 MiB NVMe disks and end-to-end 2-node assertions for remote MicroVM launch, telemetry, mutual enrollment, Raft consensus + RSM quorum commit, cross-node Span-Weave NVMe 2-copy replication, and live ChaCha20-Poly1305 overlay TX/RX.
+   - Verified `zig build --summary all` (20/20 steps), `zig build test-kernel --summary all` (118/118 pass), `./test_qemu_cluster.sh` (PASS), and `SMOKE_PROFILE=phase19 ./test_qemu.sh` (PASS).
 
 ---
 

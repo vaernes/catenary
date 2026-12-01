@@ -99,6 +99,8 @@ pub fn build(b: *std.Build) void {
         user_exe.linkage = .static;
         user_exe.pie = false;
         if (arch == .x86_64) {
+            user_exe.use_llvm = true;
+            user_exe.use_lld = true;
             user_exe.entry = .{ .symbol_name = "_user_start" };
         }
 

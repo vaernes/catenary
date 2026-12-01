@@ -243,4 +243,19 @@ test "varde_shell: all 14 commands execute, format output, and emit exact COM1 m
     varde_shell.dispatch("storage-reconfig-test");
     try testing.expectEqualStrings("varde_shell: executed 'storage-reconfig-test'\n", getMilestone());
     try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Span-Weave corruption quarantine, snapshot GC & joint membership validated.") != null);
+
+    // 27. Phase 19 Authenticated overlay AEAD, anti-replay, stateful flows & convergence
+    varde_shell.dispatch("net-overlay-test");
+    try testing.expectEqualStrings("varde_shell: executed 'net-overlay-test'\n", getMilestone());
+    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Authenticated overlay AEAD, anti-replay, stateful flows & convergence validated.") != null);
+
+    // 28. Phase 20 Span-Weave at-rest AEAD, key rotation & verified backup restore
+    varde_shell.dispatch("storage-crypto-test");
+    try testing.expectEqualStrings("varde_shell: executed 'storage-crypto-test'\n", getMilestone());
+    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Span-Weave at-rest AEAD, key rotation & verified backup restore validated.") != null);
+
+    // 29. Phase 21 Overlay status command
+    varde_shell.dispatch("overlay-stat");
+    try testing.expectEqualStrings("varde_shell: executed 'overlay-stat'\n", getMilestone());
+    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Authenticated Guest Overlay Status:") != null);
 }

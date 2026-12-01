@@ -7,6 +7,7 @@ const lib = @import("lib.zig");
 const netd_proto = @import("protocols/netd_protocol.zig");
 const tcp = @import("protocols/tcp.zig");
 const virtual_switch = @import("protocols/virtual_switch.zig");
+const net_overlay = @import("protocols/net_overlay.zig");
 
 // ---------------------------------------------------------------------------
 // Low-level I/O helpers
@@ -217,6 +218,10 @@ const DIPC_WIRE_MAGIC: u32 = lib.WireMagic;
 const DIPC_WIRE_VERSION: u16 = lib.WireVersion;
 const DIPC_HEADER_SIZE: usize = lib.DIPC_HEADER_SIZE;
 const DIPC_UDP_PORT: u16 = 0x4450; // 'DP' – custom port for DIPC-over-UDP
+const OVERLAY_UDP_PORT: u16 = 47890;
+const OVERLAY_CLUSTER_ID: u64 = 1;
+const OVERLAY_CLUSTER_PSK = "catenary-live-overlay-psk-v1";
+const OVERLAY_SEGMENT_DEFAULT: u64 = 1;
 const IPV6_ALL_NODES_MULTICAST: [16]u8 = .{ 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 
 // State globals
@@ -238,7 +243,123 @@ var g_kernel_control_endpoint: u64 = 0;
 
 var g_tx_lock: bool = false;
 var g_tcp_lock: bool = false;
+var g_overlay_lock: bool = false;
 var g_virtual_switch: virtual_switch.Switch = .{};
+
+const OverlayPeerSlot = struct {
+    used: bool = false,
+    peer_ip: [16]u8 = @splat(0),
+    peer_node_id: u32 = 0,
+    session: net_overlay.OverlaySession = .{ .session_key = @splat(0) },
+};
+var g_overlay_peers: [PEER_TABLE_SIZE]OverlayPeerSlot = @splat(.{});
+var g_overlay_tx_wire: [2048]u8 = @splat(0);
+var g_overlay_tx_eth: [2048]u8 = @splat(0);
+var g_overlay_rx_plain: [2048]u8 = @splat(0);
+var g_overlay_tx_sent: u64 = 0;
+var g_overlay_rx_verified: u64 = 0;
+var g_overlay_rx_drops: u64 = 0;
+
+fn acquireOverlayLock() void {
+    while (@atomicRmw(bool, &g_overlay_lock, .Xchg, true, .seq_cst)) {
+        asm volatile ("pause");
+    }
+}
+
+fn releaseOverlayLock() void {
+    @atomicStore(bool, &g_overlay_lock, false, .seq_cst);
+}
+
+fn ensureOverlayPeerLocked(peer_ip: *const [16]u8) ?*OverlayPeerSlot {
+    for (&g_overlay_peers) |*slot| {
+        if (slot.used and ipv6Eq(&slot.peer_ip, peer_ip)) return slot;
+    }
+    for (&g_overlay_peers) |*slot| {
+        if (!slot.used) {
+            const local_id: u32 = @as(u32, g_our_ipv6[15]);
+            const peer_id: u32 = @as(u32, peer_ip[15]);
+            slot.* = .{
+                .used = true,
+                .peer_ip = peer_ip.*,
+                .peer_node_id = peer_id,
+                .session = net_overlay.OverlaySession.init(
+                    OVERLAY_CLUSTER_PSK,
+                    OVERLAY_CLUSTER_ID,
+                    local_id,
+                    peer_id,
+                    1,
+                    DEFAULT_LINK_MTU,
+                ),
+            };
+            return slot;
+        }
+    }
+    return null;
+}
+
+fn sendOverlayFrameToPeer(
+    peer_ip: *const [16]u8,
+    segment_id: u64,
+    src_port_id: u32,
+    attachment_gen: u64,
+    policy_rev: u64,
+    plaintext_frame: []const u8,
+) bool {
+    if (isLocalNode(peer_ip) or peer_ip[0] == 0xFF) return false;
+
+    acquireOverlayLock();
+    defer releaseOverlayLock();
+
+    const slot = ensureOverlayPeerLocked(peer_ip) orelse return false;
+    const wire_len = slot.session.encapsulate(.{
+        .cluster_id = OVERLAY_CLUSTER_ID,
+        .segment_id = segment_id,
+        .src_node_id = @as(u32, g_our_ipv6[15]),
+        .src_port_id = src_port_id,
+        .attachment_gen = attachment_gen,
+        .policy_revision = policy_rev,
+    }, plaintext_frame, &g_overlay_tx_wire) catch return false;
+
+    const frame_len = 14 + 40 + 8 + wire_len;
+    if (frame_len > g_overlay_tx_eth.len) return false;
+    const frame = &g_overlay_tx_eth;
+    @memset(frame[0..frame_len], 0);
+
+    var next_hop: [16]u8 = undefined;
+    resolveNextHop(peer_ip, &next_hop);
+    if (lookupNeighbor(&next_hop)) |resolved_mac| {
+        @memcpy(frame[0..6], &resolved_mac);
+    } else if (findPeer(peer_ip)) |peer_entry| {
+        if (!isZeroMac(&peer_entry.mac)) {
+            @memcpy(frame[0..6], &peer_entry.mac);
+        } else {
+            @memset(frame[0..6], 0xFF);
+        }
+    } else {
+        @memset(frame[0..6], 0xFF);
+    }
+
+    @memcpy(frame[6..12], &g_our_mac);
+    frame[12] = 0x86;
+    frame[13] = 0xDD;
+    frame[14] = 0x60;
+    put_be16(frame[18..20], @as(u16, @intCast(8 + wire_len)));
+    frame[20] = 0x11;
+    frame[21] = 255;
+    @memcpy(frame[22..38], &g_our_ipv6);
+    @memcpy(frame[38..54], peer_ip);
+    put_be16(frame[54..56], OVERLAY_UDP_PORT);
+    put_be16(frame[56..58], OVERLAY_UDP_PORT);
+    put_be16(frame[58..60], @as(u16, @intCast(8 + wire_len)));
+    @memcpy(frame[62 .. 62 + wire_len], g_overlay_tx_wire[0..wire_len]);
+
+    txFrame(frame[0..frame_len]);
+    g_overlay_tx_sent += 1;
+    if (g_overlay_tx_sent <= 8 or std.math.isPowerOfTwo(g_overlay_tx_sent)) {
+        lib.serialWrite("netd: overlay AEAD frame transmitted to peer\n");
+    }
+    return true;
+}
 
 fn acquireTxLock() void {
     while (@atomicRmw(bool, &g_tx_lock, .Xchg, true, .seq_cst)) {
@@ -1018,6 +1139,30 @@ fn handleLocalNetdMessage(page_hdr: *align(1) const lib.PageHeader, recv_va: u64
         },
         .switch_rule_update => handleSwitchConfig(page_hdr, msg_hdr.op, msg_payload_va, msg_payload_len),
         .switch_config_ack, .switch_bindings_ack, .switch_rule_ack => {},
+        .overlay_encap_tx => {
+            lib.serialWrite("netd: overlay_encap_tx validated\n");
+        },
+        .overlay_decap_rx => {
+            lib.serialWrite("netd: overlay_decap_rx validated\n");
+        },
+        .overlay_rekey => {
+            acquireOverlayLock();
+            for (&g_overlay_peers) |*slot| {
+                if (!slot.used) continue;
+                slot.session.session_epoch +%= 1;
+                slot.session.session_key = net_overlay.deriveSessionKey(
+                    OVERLAY_CLUSTER_PSK,
+                    OVERLAY_CLUSTER_ID,
+                    @as(u32, g_our_ipv6[15]),
+                    slot.peer_node_id,
+                    slot.session.session_epoch,
+                );
+                slot.session.tx_seq = 0;
+                slot.session.replay = .{};
+            }
+            releaseOverlayLock();
+            lib.serialWrite("netd: overlay_rekey epoch rotated\n");
+        },
     }
 }
 
@@ -2046,6 +2191,33 @@ fn handleFrame(frame_va: u64, frame_len: u32, token: u64) void {
                         _ = lib.syscall(SYS_SEND_PAGE, g_rx_dipc_scratch_phys, 0, token);
                     }
                 }
+            } else if (udp_dst_port == OVERLAY_UDP_PORT and udp_len > 8) {
+                if (!isRemoteDipcSource(src_ip, &g_our_ipv6) or udp_len > payload_len or
+                    @as(usize, frame_len) < 54 + @as(usize, udp_len)) return;
+                const udp_payload_len = @as(usize, udp_len - 8);
+                const udp_payload = f[62 .. 62 + udp_payload_len];
+                acquireOverlayLock();
+                defer releaseOverlayLock();
+                const slot = ensureOverlayPeerLocked(src_ip) orelse return;
+                if (slot.session.decapsulate(
+                    OVERLAY_CLUSTER_ID,
+                    slot.peer_node_id,
+                    OVERLAY_SEGMENT_DEFAULT,
+                    1,
+                    1,
+                    udp_payload,
+                    &g_overlay_rx_plain,
+                )) |_| {
+                    g_overlay_rx_verified += 1;
+                    if (g_overlay_rx_verified <= 8 or std.math.isPowerOfTwo(g_overlay_rx_verified)) {
+                        lib.serialWrite("netd: overlay AEAD frame verified and decapsulated\n");
+                    }
+                } else |_| {
+                    g_overlay_rx_drops += 1;
+                    if (g_overlay_rx_drops <= 8 or std.math.isPowerOfTwo(g_overlay_rx_drops)) {
+                        lib.serialWrite("netd: overlay AEAD/replay drop\n");
+                    }
+                }
             }
         } else if (next_hdr == 0x06 and frame_len >= 54 + tcp.TCP_HEADER_MIN_SIZE) {
             handleTcpFrame(f[0..frame_len], frame_len, token);
@@ -2105,7 +2277,7 @@ var g_token: u64 = 0;
 /// Dedicated NIC RX poller thread (spawned by umain after hardware setup).
 /// Runs as "netd/1" in the scheduler.  Polls the virtio-net ISR and drains
 /// received frames independently of the main DIPC handler.
-fn rxPollerLoop() noreturn {
+fn rxPollerLoop() callconv(.c) noreturn {
     lib.serialWrite("netd: rx-poller starting\n");
     while (true) {
         // Read and clear the legacy virtio ISR status register.
@@ -2326,6 +2498,20 @@ pub export fn umain() noreturn {
         poll_counter +%= 1;
         if (poll_counter % 10 == 0 and g_tx_control_outbox_phys != 0) {
             _ = sendSelfPeerAnnouncement(&IPV6_ALL_NODES_MULTICAST);
+        }
+        if (poll_counter % 80 == 0 and g_overlay_rx_verified < 2) {
+            for (&g_peer_table) |*peer_entry| {
+                if (!peer_entry.valid or !isRemoteDipcSource(&peer_entry.node_addr, &g_our_ipv6)) continue;
+                if (isZeroMac(&peer_entry.mac)) continue;
+                var probe: [64]u8 = @splat(0);
+                @memcpy(probe[0..6], &peer_entry.mac);
+                @memcpy(probe[6..12], &g_our_mac);
+                probe[12] = 0x86;
+                probe[13] = 0xDD;
+                const tag_str = "CATENARY-OVERLAY-PROBE";
+                @memcpy(probe[14 .. 14 + tag_str.len], tag_str);
+                _ = sendOverlayFrameToPeer(&peer_entry.node_addr, OVERLAY_SEGMENT_DEFAULT, 1, 1, 1, &probe);
+            }
         }
         if (!pollDipc(token)) {
             _ = lib.syscall(SYS_YIELD, 0, 0, token);

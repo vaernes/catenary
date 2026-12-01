@@ -287,6 +287,9 @@ fn cmdHelp() void {
     write("  storage-weave-test            — test Span-Weave 2-copy quorum & fencing\r\n");
     write("  storage-repair-test           — test Span-Weave tension repair & fairness\r\n");
     write("  storage-reconfig-test         — test Span-Weave quarantine, GC & joint membership\r\n");
+    write("  net-overlay-test              — test AEAD guest overlay, flows & convergence\r\n");
+    write("  storage-crypto-test           — test Span-Weave at-rest AEAD & backup restore\r\n");
+    write("  overlay-stat                  — authenticated guest overlay status\r\n");
     write("  net-stat                      — IPv6 & DIPC network status\r\n");
     write("  storage-stat                  — NVMe & Virtio-Blk status\r\n");
     write("  top                           — CPU thread utilization\r\n");
@@ -1461,6 +1464,227 @@ fn cmdStorageReconfigTest() void {
     emitCom1Line("varde_shell: Span-Weave corruption quarantine & joint membership validated\n");
 }
 
+fn cmdNetOverlayTest() void {
+    const ovl = @import("../user/protocols/net_overlay.zig");
+    const Static = struct {
+        var tx_sess: ovl.OverlaySession = undefined;
+        var rx_sess: ovl.OverlaySession = undefined;
+        var flows: ovl.FlowTable = .{};
+        var conv: ovl.PolicyConvergenceTracker = .{};
+        var wire: [2048]u8 = undefined;
+        var out_frame: [2048]u8 = undefined;
+    };
+
+    const psk = "catenary-phase19-overlay-psk";
+    Static.tx_sess = ovl.OverlaySession.init(psk, 100, 1, 2, 1, 1500);
+    Static.rx_sess = ovl.OverlaySession.init(psk, 100, 2, 1, 1, 1500);
+    Static.flows = .{};
+    Static.conv = .{};
+
+    var frame: [128]u8 = @splat(0x5A);
+    const params = ovl.EncapHeaderParams{
+        .cluster_id = 100,
+        .segment_id = 7,
+        .src_node_id = 1,
+        .src_port_id = 11,
+        .attachment_gen = 3,
+        .policy_revision = 5,
+    };
+    const wlen = Static.tx_sess.encapsulate(params, &frame, &Static.wire) catch {
+        write("\r\nError: overlay encapsulate failed.\r\n");
+        return;
+    };
+    const dec = Static.rx_sess.decapsulate(100, 1, 7, 11, 3, Static.wire[0..wlen], &Static.out_frame) catch {
+        write("\r\nError: overlay decapsulate failed.\r\n");
+        return;
+    };
+    if (dec.frame_len != frame.len or !strEq(&frame, Static.out_frame[0..dec.frame_len])) {
+        write("\r\nError: overlay plaintext mismatch.\r\n");
+        return;
+    }
+
+    // Replay must be rejected
+    if (Static.rx_sess.decapsulate(100, 1, 7, 11, 3, Static.wire[0..wlen], &Static.out_frame)) |_| {
+        write("\r\nError: overlay replay accepted.\r\n");
+        return;
+    } else |_| {}
+
+    // Tampered AEAD frame must fail authentication
+    var wire2: [2048]u8 = undefined;
+    const wlen2 = Static.tx_sess.encapsulate(params, &frame, &wire2) catch {
+        write("\r\nError: overlay encapsulate 2 failed.\r\n");
+        return;
+    };
+    wire2[@sizeOf(ovl.OverlayHeader) + 2] ^= 0xFF;
+    if (Static.rx_sess.decapsulate(100, 1, 7, 11, 3, wire2[0..wlen2], &Static.out_frame)) |_| {
+        write("\r\nError: tampered overlay accepted.\r\n");
+        return;
+    } else |_| {}
+
+    // Small PMTU fails closed
+    Static.tx_sess.underlay_pmtu = ovl.MIN_REQUIRED_UNDERLAY_PMTU - 1;
+    if (Static.tx_sess.encapsulate(params, &frame, &Static.wire)) |_| {
+        write("\r\nError: undersized PMTU accepted.\r\n");
+        return;
+    } else |_| {}
+
+    // Stateful flow + immediate revocation + fragment guard
+    const fwd = ovl.FlowKey{
+        .ip_version = 6,
+        .protocol = 17,
+        .src_ip = .{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .dst_ip = .{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
+        .src_port = 40000,
+        .dst_port = 8080,
+    };
+    Static.flows.insertFlow(fwd, 1, 10, 2, 20, 5) catch {
+        write("\r\nError: flow insert failed.\r\n");
+        return;
+    };
+    if (!Static.flows.matchReturnFlow(fwd.reversed(), 2, 20, 1, 10, 5) or
+        Static.flows.matchReturnFlow(fwd.reversed(), 2, 20, 1, 10, 6))
+    {
+        write("\r\nError: stateful flow revision guard failed.\r\n");
+        return;
+    }
+
+    var fg = ovl.FragmentGuard{};
+    if (fg.evaluate(.{ .ip_version = 6, .frag_offset = 0, .more_fragments = true, .payload_len = 128, .ext_header_count = 1, .overlapping = true }) != .drop_overlapping or
+        fg.evaluate(.{ .ip_version = 6, .frag_offset = 0, .more_fragments = false, .payload_len = 128, .ext_header_count = 6 }) != .drop_excessive_ext_headers)
+    {
+        write("\r\nError: fragment/extension header guard failed.\r\n");
+        return;
+    }
+
+    // Partition-aware convergence: committed != globally enforced until applied or fenced
+    Static.conv.commitRevision(7);
+    Static.conv.updateAttachment(1, 1, 7, false, true, true) catch return;
+    Static.conv.updateAttachment(2, 2, 6, false, false, true) catch return;
+    if (Static.conv.status() != .blocked_unreachable) {
+        write("\r\nError: unreachable attachment did not block global enforcement.\r\n");
+        return;
+    }
+    Static.conv.updateAttachment(2, 2, 6, true, false, false) catch return;
+    if (Static.conv.status() != .globally_enforced) {
+        write("\r\nError: fenced attachment did not allow global enforcement.\r\n");
+        return;
+    }
+
+    write("\r\nAuthenticated overlay AEAD, anti-replay, stateful flows & convergence validated.\r\n");
+    emitCom1Line("varde_shell: overlay AEAD, replay, flow & convergence validated\n");
+}
+
+fn cmdStorageCryptoTest() void {
+    const sw = @import("../user/protocols/span_weave.zig");
+    const swc = @import("../user/protocols/span_weave_crypto.zig");
+    const Static = struct {
+        var keyring: swc.VolumeKeyring = .{};
+        var archive: swc.BackupArchive = .{};
+        var live_cluster: sw.SpanWeaveCluster = .{};
+        var isolated_cluster: sw.SpanWeaveCluster = .{};
+        var out_buf: [swc.MAX_SEALED_PAYLOAD]u8 = undefined;
+    };
+
+    Static.keyring = .{};
+    const key_v1: [32]u8 = @splat(0x11);
+    const key_v2: [32]u8 = @splat(0x22);
+    Static.keyring.registerKey(1, 1, key_v1) catch {
+        write("\r\nError: registerKey v1 failed.\r\n");
+        return;
+    };
+
+    const pt1 = "span-weave-encrypted-gen1";
+    const s1 = swc.sealExtent(&Static.keyring, 10, 1, 1, 1, pt1) catch {
+        write("\r\nError: sealExtent v1 failed.\r\n");
+        return;
+    };
+
+    // Key rotation preserves v1 readability while sealing new writes with v2
+    Static.keyring.rotateKey(1, 2, key_v2) catch {
+        write("\r\nError: rotateKey v2 failed.\r\n");
+        return;
+    };
+    const pt2 = "span-weave-encrypted-gen2";
+    const s2 = swc.sealExtent(&Static.keyring, 10, 1, 2, 2, pt2) catch {
+        write("\r\nError: sealExtent v2 failed.\r\n");
+        return;
+    };
+
+    const dec1 = swc.unsealExtent(&Static.keyring, &s1, &Static.out_buf) catch {
+        write("\r\nError: unsealExtent v1 after rotation failed.\r\n");
+        return;
+    };
+    if (!strEq(pt1, dec1)) {
+        write("\r\nError: v1 plaintext mismatch.\r\n");
+        return;
+    }
+
+    // Export verified backup before key revocation
+    Static.archive = swc.exportVerifiedBackup(501, 10, 1, &.{ s1, s2 }) catch {
+        write("\r\nError: exportVerifiedBackup failed.\r\n");
+        return;
+    };
+    if (!swc.verifyBackupManifest(&Static.archive)) {
+        write("\r\nError: verifyBackupManifest failed.\r\n");
+        return;
+    }
+
+    // Cannot silently restore into live originating group (group_id == 10)
+    Static.live_cluster = sw.SpanWeaveCluster.init(10, .{
+        .{ .node_id = 1, .domain_id = 10, .online = true, .capacity_bytes = 64 * 1024 },
+        .{ .node_id = 2, .domain_id = 20, .online = true, .capacity_bytes = 64 * 1024 },
+        .{ .node_id = 3, .domain_id = 30, .online = true, .capacity_bytes = 64 * 1024 },
+    }) catch return;
+    if (swc.restoreIntoIsolatedGroup(&Static.archive, &Static.keyring, &Static.live_cluster, 1, 1, true)) |_| {
+        write("\r\nError: restore into live group succeeded.\r\n");
+        return;
+    } else |_| {}
+
+    // Isolated new group restores both extents with 2 durable copies
+    Static.isolated_cluster = sw.SpanWeaveCluster.init(99, .{
+        .{ .node_id = 11, .domain_id = 100, .online = true, .capacity_bytes = 64 * 1024 },
+        .{ .node_id = 12, .domain_id = 200, .online = true, .capacity_bytes = 64 * 1024 },
+        .{ .node_id = 13, .domain_id = 300, .online = true, .capacity_bytes = 64 * 1024 },
+    }) catch return;
+    const restored = swc.restoreIntoIsolatedGroup(&Static.archive, &Static.keyring, &Static.isolated_cluster, 2, 11, true) catch {
+        write("\r\nError: isolated group restore failed.\r\n");
+        return;
+    };
+    if (restored != 2 or Static.isolated_cluster.getHealthSummary().protected_extents != 2) {
+        write("\r\nError: isolated restore extent count mismatch.\r\n");
+        return;
+    }
+
+    // Revoking v1 zeroizes key and blocks v1 unsealing
+    Static.keyring.revokeKey(1, 1) catch return;
+    if (swc.unsealExtent(&Static.keyring, &s1, &Static.out_buf)) |_| {
+        write("\r\nError: unseal succeeded after key revocation.\r\n");
+        return;
+    } else |_| {}
+
+    write("\r\nSpan-Weave at-rest AEAD, key rotation & verified backup restore validated.\r\n");
+    emitCom1Line("varde_shell: Span-Weave at-rest AEAD, key rotation & backup restore validated\n");
+}
+
+fn cmdOverlayStat() void {
+    const ovl = @import("../user/protocols/net_overlay.zig");
+    write("\r\nAuthenticated Guest Overlay Status:\r\n");
+    write("  AEAD Cipher     : ChaCha20-Poly1305 (HKDF-SHA256 session keys)\r\n");
+    write("  Underlay Port   : IPv6/UDP 47890 (v");
+    writeDec(ovl.OVERLAY_VERSION);
+    write(")\r\n");
+    write("  Min Underlay MTU: ");
+    writeDec(ovl.MIN_REQUIRED_UNDERLAY_PMTU);
+    write(" bytes (1280B IPv6 guest payload)\r\n");
+    write("  Anti-Replay     : 64-bit sliding window (post-AEAD commit)\r\n");
+    write("  Flow Table      : ");
+    writeDec(ovl.MAX_FLOWS);
+    write(" bounded flows (rev- & gen-scoped)\r\n");
+    write("  IPv6 Ext Limit  : max ");
+    writeDec(ovl.MAX_EXT_HEADER_CHAIN);
+    write(" headers (overlap/tiny drop)\r\n");
+}
+
 fn cmdNetStat() void {
     const addr = node_config.getLocalNode();
     write("\r\nNetwork & DIPC Router Status:\r\n");
@@ -1710,6 +1934,15 @@ pub fn dispatch(raw_cmd: []const u8) void {
     } else if (strEq(cmd, "storage-reconfig-test")) {
         emitMilestone("storage-reconfig-test");
         cmdStorageReconfigTest();
+    } else if (strEq(cmd, "net-overlay-test")) {
+        emitMilestone("net-overlay-test");
+        cmdNetOverlayTest();
+    } else if (strEq(cmd, "storage-crypto-test")) {
+        emitMilestone("storage-crypto-test");
+        cmdStorageCryptoTest();
+    } else if (strEq(cmd, "overlay-stat")) {
+        emitMilestone("overlay-stat");
+        cmdOverlayStat();
     } else if (strEq(cmd, "net-stat")) {
         emitMilestone("net-stat");
         cmdNetStat();

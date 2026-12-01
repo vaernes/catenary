@@ -38,7 +38,9 @@ xorriso -as mkisofs -b limine-bios-cd.bin \
 
 ./limine/limine bios-install catenary.iso
 
-rm -f qemu_serial_A.log qemu_A.pid qemu_serial_B.log qemu_B.pid
+rm -f qemu_serial_A.log qemu_A.pid qemu_serial_B.log qemu_B.pid test_disk_A.img test_disk_B.img
+truncate -s 64M test_disk_A.img
+truncate -s 64M test_disk_B.img
 
 ACCEL="tcg"
 CPU="max,vmx=on"
@@ -62,7 +64,9 @@ GTK_PATH= stdbuf -o0 qemu-system-x86_64 \
     -pidfile qemu_A.pid \
     -no-reboot \
     -daemonize \
-    -netdev socket,id=net0,mcast=230.0.0.1:1234,localaddr=127.0.0.1 -device virtio-net-pci,disable-modern=on,netdev=net0,mac=52:54:00:12:34:56,addr=02.0
+    -netdev socket,id=net0,mcast=230.0.0.1:1234,localaddr=127.0.0.1 -device virtio-net-pci,disable-modern=on,netdev=net0,mac=52:54:00:12:34:56,addr=02.0 \
+    -device nvme,serial=catenaryA,drive=nvmA \
+    -drive file=test_disk_A.img,format=raw,if=none,id=nvmA
 
 sleep 1
 
@@ -78,12 +82,15 @@ GTK_PATH= stdbuf -o0 qemu-system-x86_64 \
     -pidfile qemu_B.pid \
     -no-reboot \
     -daemonize \
-    -netdev socket,id=net0,mcast=230.0.0.1:1234,localaddr=127.0.0.1 -device virtio-net-pci,disable-modern=on,netdev=net0,mac=52:54:00:12:34:57,addr=02.0
+    -netdev socket,id=net0,mcast=230.0.0.1:1234,localaddr=127.0.0.1 -device virtio-net-pci,disable-modern=on,netdev=net0,mac=52:54:00:12:34:57,addr=02.0 \
+    -device nvme,serial=catenaryB,drive=nvmB \
+    -drive file=test_disk_B.img,format=raw,if=none,id=nvmB
 
 cleanup() {
     if [ -f qemu_A.pid ]; then kill -9 "$(cat qemu_A.pid)" >/dev/null 2>&1 || true; fi
     if [ -f qemu_B.pid ]; then kill -9 "$(cat qemu_B.pid)" >/dev/null 2>&1 || true; fi
     if [ -n "${WATCHDOG_PID:-}" ]; then kill -9 "${WATCHDOG_PID}" >/dev/null 2>&1 || true; fi
+    rm -f test_disk_A.img test_disk_B.img
 }
 trap cleanup EXIT
 
@@ -97,38 +104,51 @@ milestone2="kernel_control: staged MicroVM launched via DIPC"
 
 ok=0
 for ((i=0; i<${TIMEOUT_SECS}; i++)); do
-    a_ok=0
-    b_ok=0
     telem_milestone="dashd: cluster telemetry received from remote node"
+    enroll_admit="clusterd: peer admitted and authenticated"
+    enroll_confirm="clusterd: enrollment handshake confirmed"
     consensus_milestone="clusterd: consensus quorum reached; elected leader"
     rsm_milestone="clusterd: replicated log entry committed by quorum"
+    sw_nvme_flush="storaged: Span-Weave extent staged and flushed"
+    sw_receipt="clusterd: Span-Weave durable replica receipt accepted"
+    sw_commit="clusterd: Span-Weave 2-copy quorum commit recorded"
+    ovl_tx="netd: overlay AEAD frame transmitted to peer"
+    ovl_rx="netd: overlay AEAD frame verified and decapsulated"
+
+    launch_ok=0
     if grep -Fq "$milestone1" qemu_serial_A.log 2>/dev/null && grep -Fq "$milestone2" qemu_serial_B.log 2>/dev/null; then
-        if grep -Fq "$telem_milestone" qemu_serial_A.log 2>/dev/null || grep -Fq "$telem_milestone" qemu_serial_B.log 2>/dev/null; then
-            if grep -Fq "$consensus_milestone" qemu_serial_A.log 2>/dev/null || grep -Fq "$consensus_milestone" qemu_serial_B.log 2>/dev/null; then
-                if grep -Fq "$rsm_milestone" qemu_serial_A.log 2>/dev/null || grep -Fq "$rsm_milestone" qemu_serial_B.log 2>/dev/null; then
-                    ok=1
-                    echo "[+] PASS: Node A requested remote launch, Node B launched staged MicroVM, cross-node telemetry, consensus leader election & replicated log quorum commit verified via DIPC."
-                    break
-                fi
-            fi
-        fi
+        launch_ok=1
+    elif grep -Fq "$milestone1" qemu_serial_B.log 2>/dev/null && grep -Fq "$milestone2" qemu_serial_A.log 2>/dev/null; then
+        launch_ok=1
     fi
-    if grep -Fq "$milestone1" qemu_serial_B.log 2>/dev/null && grep -Fq "$milestone2" qemu_serial_A.log 2>/dev/null; then
-        if grep -Fq "$telem_milestone" qemu_serial_A.log 2>/dev/null || grep -Fq "$telem_milestone" qemu_serial_B.log 2>/dev/null; then
-            if grep -Fq "$consensus_milestone" qemu_serial_A.log 2>/dev/null || grep -Fq "$consensus_milestone" qemu_serial_B.log 2>/dev/null; then
-                if grep -Fq "$rsm_milestone" qemu_serial_A.log 2>/dev/null || grep -Fq "$rsm_milestone" qemu_serial_B.log 2>/dev/null; then
-                    ok=1
-                    echo "[+] PASS: Node B requested remote launch, Node A launched staged MicroVM, cross-node telemetry, consensus leader election & replicated log quorum commit verified via DIPC."
-                    break
-                fi
-            fi
-        fi
+
+    if [ "$launch_ok" -eq 1 ] &&
+       { grep -Fq "$telem_milestone" qemu_serial_A.log 2>/dev/null || grep -Fq "$telem_milestone" qemu_serial_B.log 2>/dev/null; } &&
+       { grep -Fq "$enroll_admit" qemu_serial_A.log 2>/dev/null || grep -Fq "$enroll_admit" qemu_serial_B.log 2>/dev/null; } &&
+       { grep -Fq "$enroll_confirm" qemu_serial_A.log 2>/dev/null || grep -Fq "$enroll_confirm" qemu_serial_B.log 2>/dev/null; } &&
+       { grep -Fq "$consensus_milestone" qemu_serial_A.log 2>/dev/null || grep -Fq "$consensus_milestone" qemu_serial_B.log 2>/dev/null; } &&
+       { grep -Fq "$rsm_milestone" qemu_serial_A.log 2>/dev/null || grep -Fq "$rsm_milestone" qemu_serial_B.log 2>/dev/null; } &&
+       grep -Fq "$sw_nvme_flush" qemu_serial_A.log 2>/dev/null &&
+       grep -Fq "$sw_nvme_flush" qemu_serial_B.log 2>/dev/null &&
+       { grep -Fq "$sw_receipt" qemu_serial_A.log 2>/dev/null || grep -Fq "$sw_receipt" qemu_serial_B.log 2>/dev/null; } &&
+       grep -Fq "$sw_commit" qemu_serial_A.log 2>/dev/null &&
+       grep -Fq "$sw_commit" qemu_serial_B.log 2>/dev/null &&
+       { grep -Fq "$ovl_tx" qemu_serial_A.log 2>/dev/null || grep -Fq "$ovl_tx" qemu_serial_B.log 2>/dev/null; } &&
+       { grep -Fq "$ovl_rx" qemu_serial_A.log 2>/dev/null || grep -Fq "$ovl_rx" qemu_serial_B.log 2>/dev/null; }; then
+        ok=1
+        echo "[+] PASS: Live 2-node cluster verified (remote launch, telemetry, mutual enrollment, Raft consensus + RSM commit, cross-node Span-Weave 2-copy NVMe replication, and live ChaCha20-Poly1305 overlay)."
+        break
     fi
     sleep 1
 done
 
 if [ "$ok" -eq 0 ]; then
-    echo "[!] FAIL: Did not see remote MicroVM launch milestones."
+    echo "[!] FAIL: Did not see all live cluster milestones."
+    for m in "$telem_milestone" "$enroll_admit" "$enroll_confirm" "$consensus_milestone" "$rsm_milestone" "$sw_nvme_flush" "$sw_receipt" "$sw_commit" "$ovl_tx" "$ovl_rx"; do
+        a_has=$(grep -Fc "$m" qemu_serial_A.log 2>/dev/null || true)
+        b_has=$(grep -Fc "$m" qemu_serial_B.log 2>/dev/null || true)
+        echo "[!]   milestone '${m}': A=${a_has} B=${b_has}"
+    done
     echo "--- Node A tail ---"
     tail -n 30 qemu_serial_A.log || true
     echo "--- Node B tail ---"

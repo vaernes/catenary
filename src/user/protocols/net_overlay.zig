@@ -1,0 +1,719 @@
+const std = @import("std");
+
+const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
+
+/// Phase 19: Authenticated Multi-Node Guest Overlay, Stateful Flow Engine,
+/// Fragment/Extension-Header Guard & Partition-Aware Policy Convergence.
+///
+/// Implements the proposed design in `docs/VIRTUAL_NETWORK_PLAN.md`:
+/// - AEAD-protected guest Ethernet overlay (`ChaCha20Poly1305` + `HKDF-SHA256`)
+/// - 64-bit sliding anti-replay window (updated only after AEAD verification)
+/// - Path MTU enforcement supporting >= 1280-byte IPv6 guest payloads
+/// - Binding verification of `(cluster_id, src_node_id, segment_id, src_port_id, attachment_gen)`
+/// - Bounded stateful flow engine tied to attachment generations and policy revision
+/// - Fragment & IPv6 extension-header chain policy guards (overlapping/tiny/excessive)
+/// - Partition-aware policy convergence tracking ("committed is not globally enforced")
+pub const OVERLAY_MAGIC: u32 = 0x434F564C; // 'COVL'
+pub const OVERLAY_VERSION: u16 = 1;
+
+pub const MIN_IPV6_GUEST_MTU: u16 = 1280;
+pub const ETH_HEADER_LEN: u16 = 14;
+pub const UNDERLAY_IP6_UDP_OVERHEAD: u16 = 48; // 40B IPv6 + 8B UDP
+pub const AEAD_TAG_LEN: u16 = 16;
+pub const MAX_ETH_FRAME_LEN: usize = 1514;
+
+pub const OverlayHeader = extern struct {
+    magic: u32 = OVERLAY_MAGIC,
+    version: u16 = OVERLAY_VERSION,
+    flags: u16 = 0,
+    cluster_id: u64 = 0,
+    segment_id: u64 = 0,
+    src_node_id: u32 = 0,
+    src_port_id: u32 = 0,
+    attachment_gen: u64 = 0,
+    policy_revision: u64 = 0,
+    seq_num: u64 = 0,
+    payload_len: u16 = 0,
+    _pad: [6]u8 = @splat(0),
+};
+
+comptime {
+    std.debug.assert(@sizeOf(OverlayHeader) == 64);
+}
+
+pub const MIN_REQUIRED_UNDERLAY_PMTU: u16 =
+    MIN_IPV6_GUEST_MTU + ETH_HEADER_LEN + UNDERLAY_IP6_UDP_OVERHEAD + @sizeOf(OverlayHeader) + AEAD_TAG_LEN;
+
+pub const OverlayError = error{
+    SessionRevoked,
+    PathMtuTooSmall,
+    FrameTooLarge,
+    BufferTooSmall,
+    RekeyRequired,
+    InvalidPacket,
+    UnsupportedVersion,
+    BindingMismatch,
+    InvalidSequence,
+    ReplayDetected,
+    TooOldReplay,
+    AuthenticationFailed,
+    FlowTableFull,
+    ConvergenceTableFull,
+};
+
+pub const OverlayCounters = struct {
+    tx_ok: u64 = 0,
+    rx_ok: u64 = 0,
+    auth_failures: u64 = 0,
+    replay_drops: u64 = 0,
+    pmtu_drops: u64 = 0,
+    binding_drops: u64 = 0,
+    version_drops: u64 = 0,
+};
+
+/// 64-bit sliding anti-replay window.
+pub const ReplayWindow = struct {
+    highest_seq: u64 = 0,
+    bitmap: u64 = 0,
+    initialized: bool = false,
+
+    pub fn checkOnly(self: *const ReplayWindow, seq: u64) OverlayError!void {
+        if (seq == 0) return error.InvalidSequence;
+        if (!self.initialized) return;
+        if (seq > self.highest_seq) return;
+        const delta = self.highest_seq - seq;
+        if (delta >= 64) return error.TooOldReplay;
+        const bit: u64 = @as(u64, 1) << @intCast(delta);
+        if ((self.bitmap & bit) != 0) return error.ReplayDetected;
+    }
+
+    pub fn commit(self: *ReplayWindow, seq: u64) void {
+        if (!self.initialized) {
+            self.highest_seq = seq;
+            self.bitmap = 1;
+            self.initialized = true;
+            return;
+        }
+        if (seq > self.highest_seq) {
+            const shift = seq - self.highest_seq;
+            if (shift >= 64) {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << @intCast(shift)) | 1;
+            }
+            self.highest_seq = seq;
+        } else {
+            const delta = self.highest_seq - seq;
+            if (delta < 64) {
+                self.bitmap |= @as(u64, 1) << @intCast(delta);
+            }
+        }
+    }
+
+    pub fn checkAndUpdate(self: *ReplayWindow, seq: u64) OverlayError!void {
+        try self.checkOnly(seq);
+        self.commit(seq);
+    }
+};
+
+/// Derive a 32-byte symmetric overlay session key via HKDF-SHA256 bound to
+/// cluster ID, canonicalized peer node IDs, and session epoch.
+pub fn deriveSessionKey(
+    psk: []const u8,
+    cluster_id: u64,
+    local_node_id: u32,
+    peer_node_id: u32,
+    session_epoch: u64,
+) [32]u8 {
+    const prk = HkdfSha256.extract("CATENARY-OVERLAY-SALT-V1", psk);
+    const min_node = @min(local_node_id, peer_node_id);
+    const max_node = @max(local_node_id, peer_node_id);
+
+    var ctx: [20]u8 = undefined;
+    std.mem.writeInt(u64, ctx[0..8], cluster_id, .big);
+    std.mem.writeInt(u32, ctx[8..12], min_node, .big);
+    std.mem.writeInt(u32, ctx[12..16], max_node, .big);
+    std.mem.writeInt(u32, ctx[16..20], @truncate(session_epoch), .big);
+
+    var key: [32]u8 = undefined;
+    HkdfSha256.expand(&key, &ctx, prk);
+    return key;
+}
+
+fn buildNonce(session_epoch: u64, seq: u64) [12]u8 {
+    var nonce: [12]u8 = undefined;
+    std.mem.writeInt(u32, nonce[0..4], @truncate(session_epoch), .big);
+    std.mem.writeInt(u64, nonce[4..12], seq, .big);
+    return nonce;
+}
+
+pub const EncapHeaderParams = struct {
+    cluster_id: u64,
+    segment_id: u64,
+    src_node_id: u32,
+    src_port_id: u32,
+    attachment_gen: u64,
+    policy_revision: u64,
+    flags: u16 = 0,
+};
+
+pub const DecapResult = struct {
+    header: OverlayHeader,
+    frame_len: usize,
+};
+
+pub const OverlaySession = struct {
+    session_key: [32]u8,
+    session_epoch: u64 = 1,
+    tx_seq: u64 = 0,
+    replay: ReplayWindow = .{},
+    underlay_pmtu: u16 = 1500,
+    revoked: bool = false,
+    counters: OverlayCounters = .{},
+
+    pub fn init(
+        psk: []const u8,
+        cluster_id: u64,
+        local_node_id: u32,
+        peer_node_id: u32,
+        session_epoch: u64,
+        underlay_pmtu: u16,
+    ) OverlaySession {
+        return .{
+            .session_key = deriveSessionKey(psk, cluster_id, local_node_id, peer_node_id, session_epoch),
+            .session_epoch = session_epoch,
+            .underlay_pmtu = underlay_pmtu,
+        };
+    }
+
+    pub fn encapsulate(
+        self: *OverlaySession,
+        params: EncapHeaderParams,
+        plaintext_frame: []const u8,
+        out_buf: []u8,
+    ) OverlayError!usize {
+        if (self.revoked) return error.SessionRevoked;
+        if (self.underlay_pmtu < MIN_REQUIRED_UNDERLAY_PMTU) {
+            self.counters.pmtu_drops += 1;
+            return error.PathMtuTooSmall;
+        }
+        if (plaintext_frame.len == 0 or plaintext_frame.len > MAX_ETH_FRAME_LEN) {
+            return error.FrameTooLarge;
+        }
+        if (self.tx_seq == std.math.maxInt(u64)) return error.RekeyRequired;
+
+        const total_len = @sizeOf(OverlayHeader) + plaintext_frame.len + AEAD_TAG_LEN;
+        if (total_len + UNDERLAY_IP6_UDP_OVERHEAD > self.underlay_pmtu) {
+            self.counters.pmtu_drops += 1;
+            return error.PathMtuTooSmall;
+        }
+        if (out_buf.len < total_len) return error.BufferTooSmall;
+
+        self.tx_seq += 1;
+        const hdr = OverlayHeader{
+            .magic = OVERLAY_MAGIC,
+            .version = OVERLAY_VERSION,
+            .flags = params.flags,
+            .cluster_id = params.cluster_id,
+            .segment_id = params.segment_id,
+            .src_node_id = params.src_node_id,
+            .src_port_id = params.src_port_id,
+            .attachment_gen = params.attachment_gen,
+            .policy_revision = params.policy_revision,
+            .seq_num = self.tx_seq,
+            .payload_len = @intCast(plaintext_frame.len),
+        };
+
+        const hdr_bytes = std.mem.asBytes(&hdr);
+        @memcpy(out_buf[0..@sizeOf(OverlayHeader)], hdr_bytes);
+
+        const ct_slice = out_buf[@sizeOf(OverlayHeader) .. @sizeOf(OverlayHeader) + plaintext_frame.len];
+        var tag: [AEAD_TAG_LEN]u8 = undefined;
+        const nonce = buildNonce(self.session_epoch, hdr.seq_num);
+        ChaCha20Poly1305.encrypt(ct_slice, &tag, plaintext_frame, hdr_bytes, nonce, self.session_key);
+        @memcpy(out_buf[@sizeOf(OverlayHeader) + plaintext_frame.len .. total_len], &tag);
+
+        self.counters.tx_ok += 1;
+        return total_len;
+    }
+
+    pub fn decapsulate(
+        self: *OverlaySession,
+        expected_cluster_id: u64,
+        expected_src_node: u32,
+        expected_segment: u64,
+        expected_port: u32,
+        expected_gen: u64,
+        packet: []const u8,
+        out_frame: []u8,
+    ) OverlayError!DecapResult {
+        if (self.revoked) return error.SessionRevoked;
+        if (packet.len < @sizeOf(OverlayHeader) + AEAD_TAG_LEN + 1) {
+            return error.InvalidPacket;
+        }
+
+        const hdr_bytes = packet[0..@sizeOf(OverlayHeader)];
+        var hdr: OverlayHeader = undefined;
+        @memcpy(std.mem.asBytes(&hdr), hdr_bytes);
+
+        if (hdr.magic != OVERLAY_MAGIC) return error.InvalidPacket;
+        if (hdr.version != OVERLAY_VERSION) {
+            self.counters.version_drops += 1;
+            return error.UnsupportedVersion;
+        }
+
+        const payload_len: usize = hdr.payload_len;
+        if (payload_len == 0 or payload_len > MAX_ETH_FRAME_LEN or
+            packet.len != @sizeOf(OverlayHeader) + payload_len + AEAD_TAG_LEN)
+        {
+            return error.InvalidPacket;
+        }
+        if (out_frame.len < payload_len) return error.BufferTooSmall;
+
+        if (hdr.cluster_id != expected_cluster_id or
+            hdr.src_node_id != expected_src_node or
+            hdr.segment_id != expected_segment or
+            hdr.src_port_id != expected_port or
+            hdr.attachment_gen != expected_gen)
+        {
+            self.counters.binding_drops += 1;
+            return error.BindingMismatch;
+        }
+
+        self.replay.checkOnly(hdr.seq_num) catch |err| {
+            self.counters.replay_drops += 1;
+            return err;
+        };
+
+        const ct_slice = packet[@sizeOf(OverlayHeader) .. @sizeOf(OverlayHeader) + payload_len];
+        var tag: [AEAD_TAG_LEN]u8 = undefined;
+        @memcpy(&tag, packet[@sizeOf(OverlayHeader) + payload_len ..]);
+
+        const nonce = buildNonce(self.session_epoch, hdr.seq_num);
+        ChaCha20Poly1305.decrypt(out_frame[0..payload_len], ct_slice, tag, hdr_bytes, nonce, self.session_key) catch {
+            self.counters.auth_failures += 1;
+            return error.AuthenticationFailed;
+        };
+
+        // Advance replay window only after AEAD tag verification succeeds.
+        self.replay.commit(hdr.seq_num);
+        self.counters.rx_ok += 1;
+        return .{ .header = hdr, .frame_len = payload_len };
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Bounded Stateful Flow Engine
+// ---------------------------------------------------------------------------
+
+pub const MAX_FLOWS: usize = 64;
+
+pub const FlowKey = struct {
+    ip_version: u8 = 0,
+    protocol: u8 = 0,
+    src_ip: [16]u8 = @splat(0),
+    dst_ip: [16]u8 = @splat(0),
+    src_port: u16 = 0,
+    dst_port: u16 = 0,
+
+    pub fn reversed(self: FlowKey) FlowKey {
+        return .{
+            .ip_version = self.ip_version,
+            .protocol = self.protocol,
+            .src_ip = self.dst_ip,
+            .dst_ip = self.src_ip,
+            .src_port = self.dst_port,
+            .dst_port = self.src_port,
+        };
+    }
+
+    pub fn eql(a: FlowKey, b: FlowKey) bool {
+        return a.ip_version == b.ip_version and
+            a.protocol == b.protocol and
+            a.src_port == b.src_port and
+            a.dst_port == b.dst_port and
+            std.mem.eql(u8, &a.src_ip, &b.src_ip) and
+            std.mem.eql(u8, &a.dst_ip, &b.dst_ip);
+    }
+};
+
+pub const FlowEntry = struct {
+    active: bool = false,
+    key: FlowKey = .{},
+    src_port_id: u32 = 0,
+    src_gen: u64 = 0,
+    dst_port_id: u32 = 0,
+    dst_gen: u64 = 0,
+    policy_revision: u64 = 0,
+};
+
+pub const FlowTable = struct {
+    entries: [MAX_FLOWS]FlowEntry = @splat(.{}),
+
+    pub fn insertFlow(
+        self: *FlowTable,
+        key: FlowKey,
+        src_port_id: u32,
+        src_gen: u64,
+        dst_port_id: u32,
+        dst_gen: u64,
+        policy_revision: u64,
+    ) OverlayError!void {
+        for (&self.entries) |*e| {
+            if (e.active and e.key.eql(key) and e.src_port_id == src_port_id and e.dst_port_id == dst_port_id) {
+                e.* = .{
+                    .active = true,
+                    .key = key,
+                    .src_port_id = src_port_id,
+                    .src_gen = src_gen,
+                    .dst_port_id = dst_port_id,
+                    .dst_gen = dst_gen,
+                    .policy_revision = policy_revision,
+                };
+                return;
+            }
+        }
+        for (&self.entries) |*e| {
+            if (!e.active) {
+                e.* = .{
+                    .active = true,
+                    .key = key,
+                    .src_port_id = src_port_id,
+                    .src_gen = src_gen,
+                    .dst_port_id = dst_port_id,
+                    .dst_gen = dst_gen,
+                    .policy_revision = policy_revision,
+                };
+                return;
+            }
+        }
+        return error.FlowTableFull;
+    }
+
+    /// Match stateful return traffic ONLY if the reversed 5-tuple, both attachment
+    /// generations, and active policy revision all match.
+    pub fn matchReturnFlow(
+        self: *const FlowTable,
+        reply_key: FlowKey,
+        reply_src_port_id: u32,
+        reply_src_gen: u64,
+        reply_dst_port_id: u32,
+        reply_dst_gen: u64,
+        active_policy_rev: u64,
+    ) bool {
+        const expected_fwd = reply_key.reversed();
+        for (&self.entries) |*e| {
+            if (!e.active) continue;
+            if (e.key.eql(expected_fwd) and
+                e.dst_port_id == reply_src_port_id and
+                e.dst_gen == reply_src_gen and
+                e.src_port_id == reply_dst_port_id and
+                e.src_gen == reply_dst_gen and
+                e.policy_revision == active_policy_rev)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn revokePortFlows(self: *FlowTable, port_id: u32) usize {
+        var count: usize = 0;
+        for (&self.entries) |*e| {
+            if (e.active and (e.src_port_id == port_id or e.dst_port_id == port_id)) {
+                e.active = false;
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    pub fn revokeBelowRevision(self: *FlowTable, min_rev: u64) usize {
+        var count: usize = 0;
+        for (&self.entries) |*e| {
+            if (e.active and e.policy_revision < min_rev) {
+                e.active = false;
+                count += 1;
+            }
+        }
+        return count;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Fragment & IPv6 Extension-Header Policy Guard
+// ---------------------------------------------------------------------------
+
+pub const MAX_EXT_HEADER_CHAIN: u8 = 4;
+pub const MIN_INITIAL_FRAG_LEN: u16 = 64;
+
+pub const FragmentMeta = struct {
+    ip_version: u8,
+    frag_offset: u16,
+    more_fragments: bool,
+    payload_len: u16,
+    ext_header_count: u8,
+    overlapping: bool = false,
+};
+
+pub const FragmentDecision = enum(u8) {
+    allow = 0,
+    drop_overlapping = 1,
+    drop_excessive_ext_headers = 2,
+    drop_tiny_fragment = 3,
+    drop_ambiguous_non_initial = 4,
+};
+
+pub const FragmentGuard = struct {
+    allowed: u64 = 0,
+    dropped_overlapping: u64 = 0,
+    dropped_ext_chain: u64 = 0,
+    dropped_tiny: u64 = 0,
+    dropped_non_initial: u64 = 0,
+
+    pub fn evaluate(self: *FragmentGuard, meta: FragmentMeta) FragmentDecision {
+        if (meta.overlapping) {
+            self.dropped_overlapping += 1;
+            return .drop_overlapping;
+        }
+        if (meta.ip_version == 6 and meta.ext_header_count > MAX_EXT_HEADER_CHAIN) {
+            self.dropped_ext_chain += 1;
+            return .drop_excessive_ext_headers;
+        }
+        if (meta.frag_offset > 0) {
+            self.dropped_non_initial += 1;
+            return .drop_ambiguous_non_initial;
+        }
+        if (meta.more_fragments and meta.payload_len < MIN_INITIAL_FRAG_LEN) {
+            self.dropped_tiny += 1;
+            return .drop_tiny_fragment;
+        }
+        // Unfragmented packets and valid IPv6 atomic fragments (offset == 0, !more_fragments, bounded ext chain) pass.
+        self.allowed += 1;
+        return .allow;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Partition-Aware Policy Convergence Tracker
+// ---------------------------------------------------------------------------
+
+pub const MAX_CONVERGENCE_ATTACHMENTS: usize = 16;
+
+pub const EnforcementState = enum(u8) {
+    idle = 0,
+    reconciling = 1,
+    globally_enforced = 2,
+    blocked_unreachable = 3,
+    stale_lease = 4,
+};
+
+pub const AttachmentConvergence = struct {
+    active: bool = false,
+    port_id: u32 = 0,
+    node_id: u32 = 0,
+    applied_revision: u64 = 0,
+    fenced: bool = false,
+    reachable: bool = true,
+    lease_valid: bool = true,
+};
+
+pub const PolicyConvergenceTracker = struct {
+    desired_revision: u64 = 0,
+    committed_revision: u64 = 0,
+    attachments: [MAX_CONVERGENCE_ATTACHMENTS]AttachmentConvergence = @splat(.{}),
+
+    pub fn setDesiredRevision(self: *PolicyConvergenceTracker, rev: u64) void {
+        if (rev > self.desired_revision) self.desired_revision = rev;
+    }
+
+    pub fn commitRevision(self: *PolicyConvergenceTracker, rev: u64) void {
+        if (rev > self.desired_revision) self.desired_revision = rev;
+        if (rev > self.committed_revision) self.committed_revision = rev;
+    }
+
+    pub fn updateAttachment(
+        self: *PolicyConvergenceTracker,
+        port_id: u32,
+        node_id: u32,
+        applied_revision: u64,
+        fenced: bool,
+        reachable: bool,
+        lease_valid: bool,
+    ) OverlayError!void {
+        for (&self.attachments) |*a| {
+            if (a.active and a.port_id == port_id) {
+                a.* = .{
+                    .active = true,
+                    .port_id = port_id,
+                    .node_id = node_id,
+                    .applied_revision = applied_revision,
+                    .fenced = fenced,
+                    .reachable = reachable,
+                    .lease_valid = lease_valid,
+                };
+                return;
+            }
+        }
+        for (&self.attachments) |*a| {
+            if (!a.active) {
+                a.* = .{
+                    .active = true,
+                    .port_id = port_id,
+                    .node_id = node_id,
+                    .applied_revision = applied_revision,
+                    .fenced = fenced,
+                    .reachable = reachable,
+                    .lease_valid = lease_valid,
+                };
+                return;
+            }
+        }
+        return error.ConvergenceTableFull;
+    }
+
+    /// Evaluate enforcement status. "Committed is not globally enforced": returns
+    /// `.globally_enforced` only when every attachment has applied >= committed_revision or is fenced.
+    pub fn status(self: *const PolicyConvergenceTracker) EnforcementState {
+        var any_active = false;
+        var has_reconciling = false;
+
+        for (&self.attachments) |*a| {
+            if (!a.active) continue;
+            any_active = true;
+            if (a.fenced or a.applied_revision >= self.committed_revision) continue;
+            if (!a.reachable) return .blocked_unreachable;
+            if (!a.lease_valid) return .stale_lease;
+            has_reconciling = true;
+        }
+        if (!any_active) return .idle;
+        return if (has_reconciling) .reconciling else .globally_enforced;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+test "net_overlay: AEAD encrypt/decrypt, tamper, anti-replay, binding, and PMTU enforcement" {
+    const t = std.testing;
+    const psk = "catenary-overlay-test-psk-01";
+    var tx_sess = OverlaySession.init(psk, 100, 1, 2, 1, 1500);
+    var rx_sess = OverlaySession.init(psk, 100, 2, 1, 1, 1500);
+
+    var frame: [128]u8 = @splat(0x5A);
+    var wire: [2048]u8 = undefined;
+    var out_frame: [2048]u8 = undefined;
+
+    const params = EncapHeaderParams{
+        .cluster_id = 100,
+        .segment_id = 7,
+        .src_node_id = 1,
+        .src_port_id = 11,
+        .attachment_gen = 3,
+        .policy_revision = 5,
+    };
+    const wire_len = try tx_sess.encapsulate(params, &frame, &wire);
+    const dec = try rx_sess.decapsulate(100, 1, 7, 11, 3, wire[0..wire_len], &out_frame);
+    try t.expectEqual(frame.len, dec.frame_len);
+    try t.expectEqualSlices(u8, &frame, out_frame[0..dec.frame_len]);
+
+    // Replay of identical packet rejected
+    try t.expectError(error.ReplayDetected, rx_sess.decapsulate(100, 1, 7, 11, 3, wire[0..wire_len], &out_frame));
+
+    // Tampered ciphertext rejected without advancing replay window
+    var wire2: [2048]u8 = undefined;
+    const wire2_len = try tx_sess.encapsulate(params, &frame, &wire2);
+    wire2[@sizeOf(OverlayHeader) + 4] ^= 0xFF;
+    try t.expectError(error.AuthenticationFailed, rx_sess.decapsulate(100, 1, 7, 11, 3, wire2[0..wire2_len], &out_frame));
+    wire2[@sizeOf(OverlayHeader) + 4] ^= 0xFF;
+    // Original packet 2 still succeeds because failed auth did not poison replay window!
+    _ = try rx_sess.decapsulate(100, 1, 7, 11, 3, wire2[0..wire2_len], &out_frame);
+
+    // Forged segment/port/generation binding rejected
+    var wire3: [2048]u8 = undefined;
+    const wire3_len = try tx_sess.encapsulate(params, &frame, &wire3);
+    try t.expectError(error.BindingMismatch, rx_sess.decapsulate(100, 1, 99, 11, 3, wire3[0..wire3_len], &out_frame));
+    try t.expectError(error.BindingMismatch, rx_sess.decapsulate(100, 1, 7, 11, 4, wire3[0..wire3_len], &out_frame));
+
+    // PMTU below MIN_REQUIRED_UNDERLAY_PMTU fails closed
+    tx_sess.underlay_pmtu = MIN_REQUIRED_UNDERLAY_PMTU - 1;
+    try t.expectError(error.PathMtuTooSmall, tx_sess.encapsulate(params, &frame, &wire));
+}
+
+test "net_overlay: stateful flow matching, generation/policy revocation, and fragment guards" {
+    const t = std.testing;
+    var flows = FlowTable{};
+    const fwd = FlowKey{
+        .ip_version = 6,
+        .protocol = 17,
+        .src_ip = .{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .dst_ip = .{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
+        .src_port = 40000,
+        .dst_port = 8080,
+    };
+    try flows.insertFlow(fwd, 1, 10, 2, 20, 5);
+    try t.expect(flows.matchReturnFlow(fwd.reversed(), 2, 20, 1, 10, 5));
+    // Stale generation or changed policy revision blocks return traffic immediately
+    try t.expect(!flows.matchReturnFlow(fwd.reversed(), 2, 21, 1, 10, 5));
+    try t.expect(!flows.matchReturnFlow(fwd.reversed(), 2, 20, 1, 10, 6));
+    try t.expectEqual(@as(usize, 1), flows.revokeBelowRevision(6));
+    try t.expect(!flows.matchReturnFlow(fwd.reversed(), 2, 20, 1, 10, 5));
+
+    // Fragment & IPv6 extension-header chain checks
+    var fg = FragmentGuard{};
+    try t.expectEqual(FragmentDecision.allow, fg.evaluate(.{
+        .ip_version = 6,
+        .frag_offset = 0,
+        .more_fragments = false,
+        .payload_len = 128,
+        .ext_header_count = 2,
+    }));
+    try t.expectEqual(FragmentDecision.drop_overlapping, fg.evaluate(.{
+        .ip_version = 6,
+        .frag_offset = 0,
+        .more_fragments = true,
+        .payload_len = 128,
+        .ext_header_count = 1,
+        .overlapping = true,
+    }));
+    try t.expectEqual(FragmentDecision.drop_excessive_ext_headers, fg.evaluate(.{
+        .ip_version = 6,
+        .frag_offset = 0,
+        .more_fragments = false,
+        .payload_len = 128,
+        .ext_header_count = 6,
+    }));
+    try t.expectEqual(FragmentDecision.drop_tiny_fragment, fg.evaluate(.{
+        .ip_version = 4,
+        .frag_offset = 0,
+        .more_fragments = true,
+        .payload_len = 24,
+        .ext_header_count = 0,
+    }));
+    try t.expectEqual(FragmentDecision.drop_ambiguous_non_initial, fg.evaluate(.{
+        .ip_version = 4,
+        .frag_offset = 64,
+        .more_fragments = false,
+        .payload_len = 128,
+        .ext_header_count = 0,
+    }));
+}
+
+test "net_overlay: partition-aware policy convergence requires apply or verified fence" {
+    const t = std.testing;
+    var conv = PolicyConvergenceTracker{};
+    conv.commitRevision(7);
+    try conv.updateAttachment(1, 1, 7, false, true, true);
+    try conv.updateAttachment(2, 2, 6, false, true, true);
+    try t.expectEqual(EnforcementState.reconciling, conv.status());
+
+    // Node 2 partitions before applying revision 7 -> blocked_unreachable, NOT globally_enforced
+    try conv.updateAttachment(2, 2, 6, false, false, true);
+    try t.expectEqual(EnforcementState.blocked_unreachable, conv.status());
+
+    // Verifiably fencing node 2 satisfies global enforcement
+    try conv.updateAttachment(2, 2, 6, true, false, false);
+    try t.expectEqual(EnforcementState.globally_enforced, conv.status());
+}

@@ -16,8 +16,9 @@ enterUserMode:
     # Sync I/O port for milestones
     movw $0x3F8, %dx
 
-    # Align stack to 16 bytes for user mode entry
+    # Align stack to 16 bytes and subtract 8 (SysV AMD64 ABI: RSP % 16 == 8 on function entry)
     andq $-16, %rsi
+    subq $8, %rsi
 
     # Set data segment registers to User Data (RPL 3)
     movw %r8w, %ax

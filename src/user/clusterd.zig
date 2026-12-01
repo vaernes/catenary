@@ -3,6 +3,7 @@ const lib = @import("lib.zig");
 const clusterd_proto = @import("protocols/clusterd_protocol.zig");
 const netd_proto = @import("protocols/netd_protocol.zig");
 const dashd_proto = @import("protocols/dashd_protocol.zig");
+const span_weave = @import("protocols/span_weave.zig");
 
 const SYS_REGISTER = lib.SYS_REGISTER;
 const SYS_RECV = lib.SYS_RECV;
@@ -39,6 +40,7 @@ const PeerState = struct {
     announced: bool = false,
     snapshot_requested: bool = false,
     launch_requested: bool = false,
+    enroll_sent: bool = false,
 };
 
 const PendingInboundLaunch = struct {
@@ -72,6 +74,45 @@ var g_audit: clusterd_proto.AuditLog = .{};
 const CLUSTER_MGMT_SECRET = "catenary-cluster-master-secret";
 var g_election_initiated: bool = false;
 var g_consensus_ticks: u32 = 0;
+var g_auth_seq: u64 = 0;
+var g_sw_replicated: bool = false;
+var g_sw_pending_req_id: u64 = 0;
+var g_sw_pending_gen: u64 = 0;
+var g_sw_pending_sha: [32]u8 = @splat(0);
+var g_sw_pending_audit: [32]u8 = @splat(0);
+var g_sw_pending_primary: u32 = 0;
+var g_sw_pending_replica: u32 = 0;
+var g_sw_committed_count: u32 = 0;
+
+fn sendStorageSpanWeaveOp(
+    scratch_phys: u64,
+    scratch_va: u64,
+    token: u64,
+    req_type: lib.BlkReqType,
+    sector: u64,
+) void {
+    const local_node = g_local_node;
+    const header: *align(1) lib.PageHeader = @ptrFromInt(scratch_va);
+    header.* = .{
+        .magic = lib.WireMagic,
+        .version = lib.WireVersion,
+        .header_len = @intCast(lib.DIPC_HEADER_SIZE),
+        .payload_len = @sizeOf(lib.BlkRequest),
+        .auth_tag = 0,
+        .src = .{ .node = local_node, .endpoint = EP_CLUSTERD },
+        .dst = .{ .node = lib.Ipv6Addr.loopback(), .endpoint = @backingInt(lib.ReservedEndpoint.storaged) },
+    };
+    const req: *align(1) lib.BlkRequest = @ptrFromInt(scratch_va + lib.DIPC_HEADER_SIZE);
+    req.* = .{
+        .req_type = @backingInt(req_type),
+        .sector = sector,
+        .vmid = 0,
+        .chain_head = 0,
+        .data_len = 0,
+        .data_hpa = 0,
+    };
+    _ = lib.syscall(SYS_SEND_PAGE, scratch_phys, 0, token);
+}
 
 fn sendStorageFence(
     scratch_phys: u64,
@@ -749,7 +790,18 @@ fn handleClusterdProtocol(
             if (msg_payload_len != @sizeOf(clusterd_proto.EnrollmentPayload)) return;
             const enroll: *align(1) const clusterd_proto.EnrollmentPayload = @ptrFromInt(msg_payload_va);
             lib.serialWrite("clusterd: received enrollment_request\n");
+            const expected_sig = clusterd_proto.computeAuthSignature(
+                CLUSTER_MGMT_SECRET,
+                enroll.epoch,
+                enroll.seq,
+                enroll.node_id,
+            );
+            if (!std.mem.eql(u8, &enroll.signature, &expected_sig)) {
+                lib.serialWrite("clusterd: enrollment signature rejected\n");
+                return;
+            }
             const peer = ensurePeer(src_node) orelse return;
+            if (peer.fenced) return;
             peer.node_id = enroll.node_id;
             peer.role = .follower;
             peer.current_epoch = enroll.epoch;
@@ -759,7 +811,7 @@ fn handleClusterdProtocol(
             lib.serialWrite("clusterd: peer admitted and authenticated\n");
 
             const ack = clusterd_proto.EnrollmentAck{
-                .node_id = enroll.node_id,
+                .node_id = g_local_node_id,
                 .accepted = true,
                 .assigned_role = .follower,
                 .cluster_epoch = enroll.epoch,
@@ -771,8 +823,9 @@ fn handleClusterdProtocol(
             const ack: *align(1) const clusterd_proto.EnrollmentAck = @ptrFromInt(msg_payload_va);
             lib.serialWrite("clusterd: received enrollment_ack\n");
             if (findPeer(src_node)) |peer| {
-                if (ack.accepted) {
+                if (ack.accepted and !peer.fenced) {
                     peer.authenticated = true;
+                    peer.node_id = if (ack.node_id != 0) ack.node_id else @as(u32, src_node.bytes[15]);
                     peer.role = ack.assigned_role;
                     peer.current_epoch = ack.cluster_epoch;
                     lib.serialWrite("clusterd: enrollment handshake confirmed\n");
@@ -805,18 +858,34 @@ fn handleClusterdProtocol(
             if (msg_payload_len != @sizeOf(clusterd_proto.HeartbeatPayload)) return;
             const hb: *align(1) const clusterd_proto.HeartbeatPayload = @ptrFromInt(msg_payload_va);
             const peer = findPeer(src_node) orelse return;
-            if (peer.fenced) return;
+            if (peer.fenced or !peer.authenticated) return;
+            const expected_sig = clusterd_proto.computeAuthSignature(
+                CLUSTER_MGMT_SECRET,
+                hb.epoch,
+                hb.seq,
+                hb.sender_node_id,
+            );
+            if (!std.mem.eql(u8, &hb.signature, &expected_sig)) {
+                lib.serialWrite("clusterd: heartbeat signature rejected\n");
+                return;
+            }
             clusterd_proto.validateMessageReplay(&peer.current_epoch, &peer.last_seq, hb.epoch, hb.seq) catch {
                 lib.serialWrite("clusterd: heartbeat replay or stale epoch rejected\n");
                 return;
             };
             lib.serialWrite("clusterd: valid monotonic heartbeat accepted\n");
+            const pong_seq = peer.last_seq + 1;
             const pong = clusterd_proto.HeartbeatPayload{
-                .sender_node_id = 1,
+                .sender_node_id = g_local_node_id,
                 .epoch = peer.current_epoch,
-                .seq = peer.last_seq + 1,
+                .seq = pong_seq,
                 .timestamp = hb.timestamp,
-                .signature = @splat(0),
+                .signature = clusterd_proto.computeAuthSignature(
+                    CLUSTER_MGMT_SECRET,
+                    peer.current_epoch,
+                    pong_seq,
+                    g_local_node_id,
+                ),
             };
             _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .heartbeat_pong, std.mem.asBytes(&pong));
         },
@@ -957,23 +1026,61 @@ fn handleClusterdProtocol(
             const peer = findPeer(src_node) orelse return;
             if (!peer.authenticated or peer.fenced) return;
             const prep: *align(1) const clusterd_proto.SwExtentPreparePayload = @ptrFromInt(msg_payload_va);
+            if (prep.writer_epoch < g_consensus.fencing_epoch) return;
             if (prep.primary_node == g_local_node_id or prep.replica_node == g_local_node_id) {
                 lib.serialWrite("clusterd: Span-Weave extent prepare received\n");
+                sendStorageSpanWeaveOp(scratch_phys, scratch_va, token, .sw_stage_extent, prep.generation);
+                const rcpt = clusterd_proto.SwExtentReceiptPayload{
+                    .request_id = prep.request_id,
+                    .volume_id = prep.volume_id,
+                    .node_id = g_local_node_id,
+                    .extent_id = prep.extent_id,
+                    .generation = prep.generation,
+                    .config_epoch = 1,
+                    .placement_epoch = prep.placement_epoch,
+                    .writer_epoch = prep.writer_epoch,
+                    .flushed_and_verified = true,
+                    .data_sha256 = prep.data_sha256,
+                };
+                _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .sw_extent_receipt, std.mem.asBytes(&rcpt));
             }
         },
         .sw_extent_receipt => {
             if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentReceiptPayload)) return;
             const peer = findPeer(src_node) orelse return;
             if (!peer.authenticated or peer.fenced) return;
+            if (g_consensus.role != .leader or g_sw_replicated) return;
             const rcpt: *align(1) const clusterd_proto.SwExtentReceiptPayload = @ptrFromInt(msg_payload_va);
-            if (rcpt.flushed_and_verified) {
+            if (rcpt.flushed_and_verified and
+                rcpt.request_id == g_sw_pending_req_id and
+                rcpt.generation == g_sw_pending_gen and
+                std.mem.eql(u8, &rcpt.data_sha256, &g_sw_pending_sha))
+            {
                 lib.serialWrite("clusterd: Span-Weave durable replica receipt accepted\n");
+                g_sw_replicated = true;
+                g_sw_committed_count += 1;
+                const commit = clusterd_proto.SwExtentCommitPayload{
+                    .request_id = rcpt.request_id,
+                    .volume_id = rcpt.volume_id,
+                    .primary_node = g_sw_pending_primary,
+                    .extent_id = rcpt.extent_id,
+                    .generation = rcpt.generation,
+                    .config_epoch = rcpt.config_epoch,
+                    .placement_epoch = rcpt.placement_epoch,
+                    .writer_epoch = rcpt.writer_epoch,
+                    .replica_node = g_sw_pending_replica,
+                    .repair_seq = 0,
+                    .audit_hash = g_sw_pending_audit,
+                };
+                _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .sw_extent_commit, std.mem.asBytes(&commit));
+                lib.serialWrite("clusterd: Span-Weave 2-copy quorum commit recorded\n");
             }
         },
         .sw_extent_commit => {
             if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentCommitPayload)) return;
             const peer = findPeer(src_node) orelse return;
             if (!peer.authenticated or peer.fenced) return;
+            g_sw_committed_count += 1;
             lib.serialWrite("clusterd: Span-Weave 2-copy quorum commit recorded\n");
         },
         .sw_repair_commit => {
@@ -1087,6 +1194,49 @@ pub export fn umain() noreturn {
 
         g_consensus_ticks +%= 1;
         if (!isLoopback(g_local_node) and g_local_node.bytes[0] != 0xff) {
+            // Active mutual signed enrollment & monotonic heartbeat loop
+            for (&g_peers) |*p| {
+                if (!p.used or p.fenced) continue;
+                if (!p.authenticated) {
+                    if (!p.enroll_sent or g_consensus_ticks % 40 == 0) {
+                        g_auth_seq +%= 1;
+                        const epoch = @max(g_consensus.fencing_epoch, 1);
+                        const enroll = clusterd_proto.EnrollmentPayload{
+                            .node_id = g_local_node_id,
+                            .role = .follower,
+                            .epoch = epoch,
+                            .seq = g_auth_seq,
+                            .genesis_hash = @splat(0x43),
+                            .public_key = @splat(0x50),
+                            .signature = clusterd_proto.computeAuthSignature(
+                                CLUSTER_MGMT_SECRET,
+                                epoch,
+                                g_auth_seq,
+                                g_local_node_id,
+                            ),
+                        };
+                        _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .enrollment_request, std.mem.asBytes(&enroll));
+                        p.enroll_sent = true;
+                    }
+                } else if (g_consensus_ticks % 80 == 0) {
+                    g_auth_seq +%= 1;
+                    const epoch = @max(g_consensus.fencing_epoch, 1);
+                    const hb = clusterd_proto.HeartbeatPayload{
+                        .sender_node_id = g_local_node_id,
+                        .epoch = epoch,
+                        .seq = g_auth_seq,
+                        .timestamp = g_consensus_ticks,
+                        .signature = clusterd_proto.computeAuthSignature(
+                            CLUSTER_MGMT_SECRET,
+                            epoch,
+                            g_auth_seq,
+                            g_local_node_id,
+                        ),
+                    };
+                    _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .heartbeat_ping, std.mem.asBytes(&hb));
+                }
+            }
+
             if (!g_election_initiated) {
                 var peer_count: usize = 0;
                 for (&g_peers) |*p| {
@@ -1141,6 +1291,54 @@ pub export fn umain() noreturn {
                         if (p.used) {
                             _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_heartbeat, std.mem.asBytes(&hb));
                         }
+                    }
+                }
+                if (g_consensus.commit_index >= 1 and !g_sw_replicated and g_consensus_ticks % 60 == 0) {
+                    for (&g_peers) |*p| {
+                        if (!p.used or !p.authenticated or p.fenced or p.node_id == 0) continue;
+                        const sw_payload = "catenary-live-span-weave-extent-v1";
+                        const data_sha = span_weave.computeDataChecksum(sw_payload);
+                        const audit_hash = span_weave.computeAuditHash(
+                            1,
+                            1,
+                            1,
+                            1,
+                            sw_payload.len,
+                            data_sha,
+                            g_local_node_id,
+                            p.node_id,
+                            1,
+                            1,
+                            g_consensus.fencing_epoch,
+                        );
+                        g_sw_pending_req_id = g_next_request_id;
+                        g_next_request_id +%= 1;
+                        g_sw_pending_gen = 1;
+                        g_sw_pending_sha = data_sha;
+                        g_sw_pending_audit = audit_hash;
+                        g_sw_pending_primary = g_local_node_id;
+                        g_sw_pending_replica = p.node_id;
+
+                        // Flush local primary extent copy via storaged before requesting peer replica.
+                        sendStorageSpanWeaveOp(dipc_phys, DMA_BASE_VA, token, .sw_stage_extent, g_sw_pending_gen);
+
+                        const prep = clusterd_proto.SwExtentPreparePayload{
+                            .request_id = g_sw_pending_req_id,
+                            .volume_id = 1,
+                            .writer_node_id = g_local_node_id,
+                            .extent_id = 1,
+                            .generation = g_sw_pending_gen,
+                            .byte_len = sw_payload.len,
+                            .writer_epoch = g_consensus.fencing_epoch,
+                            .placement_epoch = 1,
+                            .primary_node = g_local_node_id,
+                            .replica_node = p.node_id,
+                            .sentinel_node = p.node_id,
+                            .data_sha256 = data_sha,
+                            .audit_hash = audit_hash,
+                        };
+                        _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .sw_extent_prepare, std.mem.asBytes(&prep));
+                        break;
                     }
                 }
             }

@@ -175,7 +175,7 @@ pub fn serialWrite(s: []const u8) void {
 /// `stack_top` is the exclusive top of the thread's stack (16-byte aligned).
 /// `token` is the caller's capability token.
 /// Returns the kernel thread ID on success, 0xFFFFFFFF on failure.
-pub fn spawnThread(entry_fn: *const fn () noreturn, stack_top: u64, token: u64) u64 {
+pub fn spawnThread(entry_fn: *const fn () callconv(.c) noreturn, stack_top: u64, token: u64) u64 {
     return syscall(SYS_SPAWN_THREAD, @intFromPtr(entry_fn), stack_top, token);
 }
 

@@ -640,7 +640,7 @@ fn queryCurrentNode(bs: *const lib.BootstrapDescriptor, token: u64, scratch_phys
 /// Background I/O watchdog thread (spawned by umain after NVMe init).
 /// Runs as "storaged/1" in the scheduler.  Emits a periodic heartbeat so
 /// operators can confirm the storage service is alive during long I/O drains.
-fn ioWatchdogLoop() noreturn {
+fn ioWatchdogLoop() callconv(.c) noreturn {
     lib.serialWrite("storaged: io-watchdog starting\n");
     var tick: u32 = 0;
     while (true) {
