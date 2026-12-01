@@ -146,6 +146,42 @@ pub fn computeChecksum(
     return @as(u16, @truncate(~sum));
 }
 
+fn finishInternetChecksum(initial_sum: u32, data: []const u8) u16 {
+    var sum: u32 = initial_sum;
+    var i: usize = 0;
+    while (i + 1 < data.len) : (i += 2) {
+        sum += (@as(u32, data[i]) << 8) | data[i + 1];
+    }
+    if (i < data.len) {
+        sum += @as(u32, data[i]) << 8;
+    }
+    while ((sum >> 16) != 0) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return @as(u16, @truncate(~sum));
+}
+
+/// Compute 16-bit one's complement IPv4 header checksum.
+pub fn computeIpv4HeaderChecksum(hdr: []const u8) u16 {
+    return finishInternetChecksum(0, hdr);
+}
+
+/// Compute 16-bit one's complement TCP checksum over IPv4 pseudo-header + TCP segment.
+pub fn computeTcpChecksumV4(
+    src_ip: *const [4]u8,
+    dst_ip: *const [4]u8,
+    tcp_segment: []const u8,
+) u16 {
+    var sum: u32 = 0;
+    sum += (@as(u32, src_ip[0]) << 8) | src_ip[1];
+    sum += (@as(u32, src_ip[2]) << 8) | src_ip[3];
+    sum += (@as(u32, dst_ip[0]) << 8) | dst_ip[1];
+    sum += (@as(u32, dst_ip[2]) << 8) | dst_ip[3];
+    sum += TCP_PROTOCOL_NUMBER;
+    sum += @as(u32, @intCast(tcp_segment.len));
+    return finishInternetChecksum(sum, tcp_segment);
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -167,6 +203,29 @@ test "TCP Header layout and accessors" {
 
     hdr.setSrcPort(8080);
     try std.testing.expectEqual(@as(u16, 8080), hdr.getSrcPort());
+
+    // IPv4 header checksum & IPv4 TCP checksum sanity check
+    var ipv4_hdr = [_]u8{
+        0x45, 0x00, 0x00, 0x28, 0x00, 0x01, 0x40, 0x00,
+        0x40, 0x06, 0x00, 0x00, 10,   0,    2,    15,
+        10,   0,    2,    2,
+    };
+    const ip_sum = computeIpv4HeaderChecksum(&ipv4_hdr);
+    ipv4_hdr[10] = @intCast(ip_sum >> 8);
+    ipv4_hdr[11] = @intCast(ip_sum & 0xFF);
+    try std.testing.expectEqual(@as(u16, 0), computeIpv4HeaderChecksum(&ipv4_hdr));
+
+    var seg: [20]u8 = @splat(0);
+    seg[0] = 0x1F;
+    seg[1] = 0x90; // 8080
+    seg[2] = 0xC0;
+    seg[3] = 0x01;
+    seg[12] = 0x50;
+    seg[13] = Flags.SYN | Flags.ACK;
+    const tcp_v4_sum = computeTcpChecksumV4(&.{ 10, 0, 2, 15 }, &.{ 10, 0, 2, 2 }, &seg);
+    seg[16] = @intCast(tcp_v4_sum >> 8);
+    seg[17] = @intCast(tcp_v4_sum & 0xFF);
+    try std.testing.expectEqual(@as(u16, 0), computeTcpChecksumV4(&.{ 10, 0, 2, 15 }, &.{ 10, 0, 2, 2 }, &seg));
 
     hdr.setDstPort(443);
     try std.testing.expectEqual(@as(u16, 443), hdr.getDstPort());

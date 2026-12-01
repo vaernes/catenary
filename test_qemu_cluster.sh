@@ -18,6 +18,7 @@ zig build ${ZIG_BUILD_ARGS}
 echo "[+] Preparing ISO..."
 mkdir -p iso_root/boot
 mkdir -p iso_root/modules
+mkdir -p iso_root/EFI/BOOT
 cp zig-out/bin/kernel.elf iso_root/boot/
 cp zig-out/bin/netd iso_root/modules/netd.elf
 cp zig-out/bin/storaged iso_root/modules/storaged.elf
@@ -27,8 +28,10 @@ cp zig-out/bin/clusterd iso_root/modules/clusterd.elf
 cp zig-out/bin/inputd iso_root/modules/inputd.elf
 cp zig-out/bin/windowd iso_root/modules/windowd.elf
 cp zig-out/bin/configd iso_root/modules/configd.elf
-cp limine.conf iso_root/
+KERNEL_SHA256=$(sha256sum zig-out/bin/kernel.elf | awk '{print $1}')
+sed "/kernel_path:/a\\    cmdline: golden_hash=${KERNEL_SHA256}" limine.conf > iso_root/limine.conf
 cp limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin iso_root/
+cp limine/BOOTX64.EFI iso_root/EFI/BOOT/BOOTX64.EFI
 
 xorriso -as mkisofs -b limine-bios-cd.bin \
     -no-emul-boot -boot-load-size 4 -boot-info-table \

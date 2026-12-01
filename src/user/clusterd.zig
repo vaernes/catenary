@@ -39,6 +39,7 @@ const PeerState = struct {
     role: clusterd_proto.NodeRole = .unassigned,
     current_epoch: u64 = 0,
     last_seq: u64 = 0,
+    last_seen_tick: u32 = 0,
     fenced: bool = false,
     authenticated: bool = false,
     has_resources: bool = false,
@@ -74,13 +75,16 @@ var g_consensus: clusterd_proto.ConsensusState = .{
     .cluster_size = 3,
 };
 var g_rsm: clusterd_proto.ReplicatedStateMachine = .{};
-var g_lease: clusterd_proto.LeaseState = .{ .lease_duration_ticks = 1200 };
+var g_lease: clusterd_proto.LeaseState = .{ .lease_duration_ticks = 600 };
 var g_fences: clusterd_proto.FenceTable = .{};
 var g_audit: clusterd_proto.AuditLog = .{};
 var g_mgmt_key: [32]u8 = @splat(0);
 var g_enroll_key: [32]u8 = @splat(0);
+var g_mgmt_transport_key: [32]u8 = @splat(0);
 var g_election_initiated: bool = false;
 var g_consensus_ticks: u32 = 0;
+var g_follower_silent_ticks: u32 = 0;
+var g_candidate_ticks: u32 = 0;
 var g_auth_seq: u64 = 0;
 var g_sw_replicated: bool = false;
 var g_sw_pending_req_id: u64 = 0;
@@ -91,9 +95,15 @@ var g_sw_pending_primary: u32 = 0;
 var g_sw_pending_replica: u32 = 0;
 var g_sw_committed_count: u32 = 0;
 var g_sw_committed_gen: u64 = 0;
+var g_sw_last_primary: u32 = 0;
+var g_sw_last_replica: u32 = 0;
 var g_sw_last_commit: clusterd_proto.SwExtentCommitPayload = std.mem.zeroes(clusterd_proto.SwExtentCommitPayload);
 var g_sw_last_commit_target: lib.Ipv6Addr = .{ .bytes = @splat(0) };
 var g_sw_commit_resends: u8 = 0;
+var g_sw_repair_initiated: bool = false;
+var g_sw_repair_completed: bool = false;
+var g_sw_repair_commit: clusterd_proto.SwExtentCommitPayload = std.mem.zeroes(clusterd_proto.SwExtentCommitPayload);
+var g_sw_repair_resends: u8 = 0;
 var g_cluster_initialized: bool = false;
 var g_key_epoch: u32 = 1;
 var g_mgmt_ops_dirty: bool = false;
@@ -128,6 +138,80 @@ var g_http_probe_verified: bool = false;
 var g_http_probe_ticks: u32 = 0;
 var g_http_resp_buf: [2048]u8 = @splat(0);
 var g_http_tx_buf: [900]u8 = @splat(0);
+var g_http_enc_last_seq: u64 = 0;
+var g_http_rx_sock_id: u32 = 0;
+var g_http_rx_buf: [2048]u8 = @splat(0);
+var g_http_rx_len: usize = 0;
+
+fn parseHttpContentLength(hdrs: []const u8) usize {
+    var lines = std.mem.splitScalar(u8, hdrs, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r\n");
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            return std.fmt.parseInt(usize, val, 10) catch 0;
+        }
+    }
+    return 0;
+}
+
+fn dispatchParsedHttpMgmt(
+    bs: *const BootstrapDescriptor,
+    scratch_phys: u64,
+    scratch_va: u64,
+    token: u64,
+    parsed: http_mgmt.ParsedHttpRequest,
+    out_buf: []u8,
+) []const u8 {
+    if (!parsed.valid) {
+        return http_mgmt.formatError(out_buf, 400, "Bad Request", "malformed_http");
+    } else if (parsed.route == .dashboard_html) {
+        return http_mgmt.formatDashboardHtml(out_buf);
+    } else if (parsed.route == .not_found) {
+        return http_mgmt.formatError(out_buf, 404, "Not Found", "unknown_route");
+    }
+
+    const tok = parsed.auth_token orelse {
+        lib.serialWrite("clusterd: HTTP management unauthorized rejected\n");
+        return http_mgmt.formatError(out_buf, 401, "Unauthorized", "missing_or_invalid_token");
+    };
+
+    const action: clusterd_proto.MgmtAction = switch (parsed.route) {
+        .api_status => .get_cluster_status,
+        .api_nodes => .list_nodes,
+        .api_audit => .get_audit_log,
+        .api_cluster_init => .init_cluster,
+        .api_node_admit => .admit_node,
+        .api_node_fence => .fence_node,
+        .api_key_rotate => .rotate_key,
+        .api_vm_create => .create_vm,
+        else => .get_cluster_status,
+    };
+
+    const mreq = clusterd_proto.MgmtRequest{
+        .action = action,
+        .token = tok,
+        .idempotency = .{
+            .caller_id = tok.actor_id,
+            .client_seq = parsed.idempotency_seq,
+            .body_hash = (@as(u64, @intFromEnum(action)) << 32) ^ parsed.target_node_id ^ parsed.idempotency_seq,
+        },
+        .target_node_id = parsed.target_node_id,
+        .vm_id = parsed.vm_id,
+    };
+
+    const mresp = executeMgmtRequest(bs, scratch_phys, scratch_va, token, &mreq);
+    if ((parsed.route == .api_status or parsed.route == .api_nodes or parsed.route == .api_audit) and mresp.status == .ok) {
+        const snap = buildMgmtSnapshotReply(.ok);
+        return http_mgmt.formatStatusJson(out_buf, &snap);
+    }
+    if (mresp.status == .unauthorized or mresp.status == .forbidden) {
+        lib.serialWrite("clusterd: HTTP management unauthorized rejected\n");
+    }
+    return http_mgmt.formatMgmtResponseJson(out_buf, &mresp);
+}
 
 fn currentMgmtSeq() u64 {
     return @as(u64, g_consensus_ticks / 1000);
@@ -248,6 +332,7 @@ fn ensurePeer(node: lib.Ipv6Addr) ?*PeerState {
             peer.* = .{
                 .used = true,
                 .node = node,
+                .last_seen_tick = g_consensus_ticks,
             };
             return peer;
         }
@@ -260,6 +345,46 @@ fn findPeer(node: lib.Ipv6Addr) ?*PeerState {
         if (peer.used and ipv6Eq(peer.node, node)) return peer;
     }
     return null;
+}
+
+fn isNodeIdHealthy(node_id: u32) bool {
+    if (node_id == 0) return false;
+    if (node_id == g_local_node_id) {
+        return !g_lease.self_fenced and g_consensus.role != .quarantined;
+    }
+    for (&g_peers) |*peer| {
+        if (peer.used and peer.node_id == node_id) {
+            if (!peer.authenticated or peer.fenced) return false;
+            return (g_consensus_ticks -| peer.last_seen_tick) < 350;
+        }
+    }
+    return false;
+}
+
+fn fenceStalePeersAtEpoch(epoch: u64) void {
+    for (&g_peers) |*p| {
+        if (!p.used or p.node_id == 0) continue;
+        if ((g_consensus_ticks -| p.last_seen_tick) > 240 or g_fences.isNodeFenced(p.node_id)) {
+            if (!p.fenced) {
+                p.fenced = true;
+                p.role = .fenced;
+            }
+            g_fences.fenceNode(p.node_id, epoch, true);
+        }
+    }
+}
+
+fn broadcastClusterdAllPeers(
+    scratch_phys: u64,
+    scratch_va: u64,
+    token: u64,
+    op: clusterd_proto.Op,
+    payload: []const u8,
+) void {
+    for (&g_peers) |*p| {
+        if (!p.used or !p.authenticated or p.fenced) continue;
+        _ = sendClusterdMessage(scratch_phys, scratch_va, token, p.node, op, payload);
+    }
 }
 
 fn peerCanHost(peer: *const PeerState, mem_pages: u32, vcpus: u32) bool {
@@ -702,56 +827,26 @@ fn handleHttpManagementRequest(
     const parsed = http_mgmt.parseRequest(raw);
     var resp_bytes: []const u8 = "";
 
-    if (!parsed.valid) {
-        resp_bytes = http_mgmt.formatError(&g_http_resp_buf, 400, "Bad Request", "malformed_http");
-    } else if (parsed.route == .dashboard_html) {
-        resp_bytes = http_mgmt.formatDashboardHtml(&g_http_resp_buf);
-    } else if (parsed.route == .not_found) {
-        resp_bytes = http_mgmt.formatError(&g_http_resp_buf, 404, "Not Found", "unknown_route");
-    } else {
-        const tok = parsed.auth_token orelse {
-            lib.serialWrite("clusterd: HTTP management unauthorized rejected\n");
-            resp_bytes = http_mgmt.formatError(&g_http_resp_buf, 401, "Unauthorized", "missing_or_invalid_token");
-            sendTcpDataChunked(scratch_phys, scratch_va, token, socket_id, resp_bytes);
-            const close_req = netd_proto.TcpClosePayload{ .socket_id = socket_id };
-            _ = sendNetdMessage(scratch_phys, scratch_va, token, .tcp_close, std.mem.asBytes(&close_req));
-            return;
-        };
-
-        const action: clusterd_proto.MgmtAction = switch (parsed.route) {
-            .api_status => .get_cluster_status,
-            .api_nodes => .list_nodes,
-            .api_audit => .get_audit_log,
-            .api_cluster_init => .init_cluster,
-            .api_node_admit => .admit_node,
-            .api_node_fence => .fence_node,
-            .api_key_rotate => .rotate_key,
-            .api_vm_create => .create_vm,
-            else => .get_cluster_status,
-        };
-
-        const mreq = clusterd_proto.MgmtRequest{
-            .action = action,
-            .token = tok,
-            .idempotency = .{
-                .caller_id = tok.actor_id,
-                .client_seq = parsed.idempotency_seq,
-                .body_hash = (@as(u64, @intFromEnum(action)) << 32) ^ parsed.target_node_id ^ parsed.idempotency_seq,
-            },
-            .target_node_id = parsed.target_node_id,
-            .vm_id = parsed.vm_id,
-        };
-
-        const mresp = executeMgmtRequest(bs, scratch_phys, scratch_va, token, &mreq);
-        if ((parsed.route == .api_status or parsed.route == .api_nodes or parsed.route == .api_audit) and mresp.status == .ok) {
-            const snap = buildMgmtSnapshotReply(.ok);
-            resp_bytes = http_mgmt.formatStatusJson(&g_http_resp_buf, &snap);
-        } else {
-            if (mresp.status == .unauthorized or mresp.status == .forbidden) {
-                lib.serialWrite("clusterd: HTTP management unauthorized rejected\n");
+    if (parsed.valid and parsed.route == .api_encrypted) {
+        const body = http_mgmt.extractBody(raw);
+        var inner_plain: [512]u8 = undefined;
+        if (http_mgmt.decryptEnvelope(&g_mgmt_transport_key, body, &g_http_enc_last_seq, &inner_plain)) |dec| {
+            lib.serialWrite("clusterd: encrypted HTTP management request verified\n");
+            const inner_parsed = http_mgmt.parseRequest(dec.plaintext);
+            var inner_http_buf: [1536]u8 = undefined;
+            const inner_http = dispatchParsedHttpMgmt(bs, scratch_phys, scratch_va, token, inner_parsed, &inner_http_buf);
+            const plain_json = http_mgmt.extractBody(inner_http);
+            if (plain_json.len > 0 and plain_json.len <= 512) {
+                resp_bytes = http_mgmt.formatEncryptedResponseJson(&g_http_resp_buf, &g_mgmt_transport_key, dec.seq, &dec.nonce, plain_json);
+            } else {
+                resp_bytes = http_mgmt.formatError(&g_http_resp_buf, 500, "Internal Server Error", "encrypted_response_overflow");
             }
-            resp_bytes = http_mgmt.formatMgmtResponseJson(&g_http_resp_buf, &mresp);
+        } else {
+            lib.serialWrite("clusterd: encrypted HTTP management replay/auth rejected\n");
+            resp_bytes = http_mgmt.formatError(&g_http_resp_buf, 403, "Forbidden", "encrypted_auth_or_replay_rejected");
         }
+    } else {
+        resp_bytes = dispatchParsedHttpMgmt(bs, scratch_phys, scratch_va, token, parsed, &g_http_resp_buf);
     }
 
     if (resp_bytes.len > 0) {
@@ -844,7 +939,37 @@ fn handleNetdProtocol(
                 return;
             }
 
-            handleHttpManagementRequest(bs, scratch_phys, scratch_va, token, trecv.socket_id, data);
+            if (g_http_rx_sock_id != trecv.socket_id) {
+                g_http_rx_sock_id = trecv.socket_id;
+                g_http_rx_len = 0;
+            }
+            const copy_len = @min(data.len, g_http_rx_buf.len - g_http_rx_len);
+            if (copy_len > 0) {
+                @memcpy(g_http_rx_buf[g_http_rx_len..][0..copy_len], data[0..copy_len]);
+                g_http_rx_len += copy_len;
+            }
+            const acc = g_http_rx_buf[0..g_http_rx_len];
+            if (std.mem.indexOf(u8, acc, "\r\n\r\n")) |hdr_end| {
+                const need_body = parseHttpContentLength(acc[0..hdr_end]);
+                const have_body = acc.len - (hdr_end + 4);
+                if (have_body >= need_body) {
+                    handleHttpManagementRequest(bs, scratch_phys, scratch_va, token, trecv.socket_id, acc);
+                    g_http_rx_sock_id = 0;
+                    g_http_rx_len = 0;
+                }
+            } else if (std.mem.indexOf(u8, acc, "\n\n")) |hdr_end| {
+                const need_body = parseHttpContentLength(acc[0..hdr_end]);
+                const have_body = acc.len - (hdr_end + 2);
+                if (have_body >= need_body) {
+                    handleHttpManagementRequest(bs, scratch_phys, scratch_va, token, trecv.socket_id, acc);
+                    g_http_rx_sock_id = 0;
+                    g_http_rx_len = 0;
+                }
+            } else if (g_http_rx_len >= g_http_rx_buf.len) {
+                handleHttpManagementRequest(bs, scratch_phys, scratch_va, token, trecv.socket_id, acc);
+                g_http_rx_sock_id = 0;
+                g_http_rx_len = 0;
+            }
         },
         .peer_snapshot_reply => {
             if (msg_payload_len != @sizeOf(netd_proto.PeerSnapshotReply)) return;
@@ -1267,6 +1392,7 @@ fn handleClusterdProtocol(
             peer.role = .follower;
             peer.current_epoch = enroll.epoch;
             peer.last_seq = enroll.seq;
+            peer.last_seen_tick = g_consensus_ticks;
             peer.authenticated = true;
             peer.fenced = false;
             lib.serialWrite("clusterd: peer admitted and authenticated\n");
@@ -1278,6 +1404,9 @@ fn handleClusterdProtocol(
                 .cluster_epoch = enroll.epoch,
             };
             _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .enrollment_ack, std.mem.asBytes(&ack));
+            if (g_consensus.role == .leader and g_sw_replicated and g_sw_last_commit.generation > 0) {
+                _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .sw_extent_commit, std.mem.asBytes(&g_sw_last_commit));
+            }
         },
         .enrollment_ack => {
             if (msg_payload_len != @sizeOf(clusterd_proto.EnrollmentAck)) return;
@@ -1289,6 +1418,7 @@ fn handleClusterdProtocol(
                     peer.node_id = if (ack.node_id != 0) ack.node_id else @as(u32, src_node.bytes[15]);
                     peer.role = ack.assigned_role;
                     peer.current_epoch = ack.cluster_epoch;
+                    peer.last_seen_tick = g_consensus_ticks;
                     lib.serialWrite("clusterd: enrollment handshake confirmed\n");
                 }
             }
@@ -1334,6 +1464,7 @@ fn handleClusterdProtocol(
                 lib.serialWrite("clusterd: heartbeat replay or stale epoch rejected\n");
                 return;
             };
+            peer.last_seen_tick = g_consensus_ticks;
             lib.serialWrite("clusterd: valid monotonic heartbeat accepted\n");
             const pong_seq = peer.last_seq + 1;
             const pong = clusterd_proto.HeartbeatPayload{
@@ -1350,13 +1481,22 @@ fn handleClusterdProtocol(
             };
             _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .heartbeat_pong, std.mem.asBytes(&pong));
         },
-        .heartbeat_pong => {},
+        .heartbeat_pong => {
+            if (findPeer(src_node)) |peer| {
+                if (!peer.fenced) peer.last_seen_tick = g_consensus_ticks;
+            }
+        },
         .consensus_request_vote => {
             if (msg_payload_len != @sizeOf(clusterd_proto.RequestVotePayload)) return;
             const req: *align(1) const clusterd_proto.RequestVotePayload = @ptrFromInt(msg_payload_va);
+            if (findPeer(src_node)) |p| {
+                if (p.fenced and g_fences.isNodeFenced(p.node_id)) return;
+                p.last_seen_tick = g_consensus_ticks;
+            }
             lib.serialWrite("clusterd: received consensus_request_vote\n");
             const granted = g_consensus.handleVoteRequest(req, g_local_node_id);
             if (granted) {
+                g_follower_silent_ticks = 0;
                 lib.serialWrite("clusterd: vote granted to candidate\n");
             } else {
                 lib.serialWrite("clusterd: vote rejected\n");
@@ -1372,10 +1512,20 @@ fn handleClusterdProtocol(
         .consensus_request_vote_reply => {
             if (msg_payload_len != @sizeOf(clusterd_proto.RequestVoteReplyPayload)) return;
             const reply: *align(1) const clusterd_proto.RequestVoteReplyPayload = @ptrFromInt(msg_payload_va);
+            if (findPeer(src_node)) |p| {
+                if (p.fenced and g_fences.isNodeFenced(p.node_id)) return;
+                p.last_seen_tick = g_consensus_ticks;
+            }
             lib.serialWrite("clusterd: received consensus_request_vote_reply\n");
             if (g_consensus.handleVoteReply(reply)) {
                 lib.serialWrite("clusterd: consensus quorum reached; elected leader\n");
                 g_lease.onQuorumAck();
+                g_follower_silent_ticks = 0;
+                g_candidate_ticks = 0;
+                if (g_consensus.fencing_epoch > 1) {
+                    fenceStalePeersAtEpoch(g_consensus.fencing_epoch);
+                    lib.serialWrite("clusterd: stale leader fenced at new epoch\n");
+                }
                 // Immediately broadcast initial leader heartbeat to synchronize epoch
                 const hb = clusterd_proto.ConsensusHeartbeatPayload{
                     .term = g_consensus.current_term,
@@ -1386,7 +1536,7 @@ fn handleClusterdProtocol(
                     .signature = @splat(0),
                 };
                 for (&g_peers) |*p| {
-                    if (p.used) {
+                    if (p.used and !p.fenced) {
                         _ = sendClusterdMessage(scratch_phys, scratch_va, token, p.node, .consensus_heartbeat, std.mem.asBytes(&hb));
                     }
                 }
@@ -1412,7 +1562,7 @@ fn handleClusterdProtocol(
                         .signature = @splat(0),
                     };
                     for (&g_peers) |*p| {
-                        if (p.used) {
+                        if (p.used and !p.fenced) {
                             _ = sendClusterdMessage(scratch_phys, scratch_va, token, p.node, .append_entries, std.mem.asBytes(&ae));
                         }
                     }
@@ -1422,8 +1572,12 @@ fn handleClusterdProtocol(
         .consensus_heartbeat => {
             if (msg_payload_len != @sizeOf(clusterd_proto.ConsensusHeartbeatPayload)) return;
             const hb: *align(1) const clusterd_proto.ConsensusHeartbeatPayload = @ptrFromInt(msg_payload_va);
+            if (g_fences.isNodeFenced(hb.leader_node_id) and hb.fencing_epoch < g_consensus.fencing_epoch) return;
             if (g_consensus.handleHeartbeat(hb)) {
                 g_lease.onHeartbeatReceived();
+                g_follower_silent_ticks = 0;
+                g_candidate_ticks = 0;
+                if (findPeer(src_node)) |p| p.last_seen_tick = g_consensus_ticks;
                 if (hb.commit_index > g_consensus.commit_index) {
                     g_consensus.commit_index = hb.commit_index;
                 }
@@ -1440,13 +1594,19 @@ fn handleClusterdProtocol(
         },
         .consensus_heartbeat_reply => {
             if (msg_payload_len != @sizeOf(clusterd_proto.ConsensusHeartbeatReplyPayload)) return;
+            if (findPeer(src_node)) |p| {
+                if (p.fenced) return;
+                p.last_seen_tick = g_consensus_ticks;
+            }
             g_lease.onQuorumAck();
             lib.serialWrite("clusterd: leader heartbeat acknowledged by peer\n");
         },
         .append_entries => {
             if (msg_payload_len != @sizeOf(clusterd_proto.AppendEntriesPayload)) return;
             const ae: *align(1) const clusterd_proto.AppendEntriesPayload = @ptrFromInt(msg_payload_va);
+            if (findPeer(src_node)) |p| p.last_seen_tick = g_consensus_ticks;
             g_lease.onHeartbeatReceived();
+            g_follower_silent_ticks = 0;
             const ok = g_rsm.handleAppendEntries(&g_consensus, ae);
             if (g_rsm.commit_index > g_consensus.commit_index) {
                 g_consensus.commit_index = g_rsm.commit_index;
@@ -1463,6 +1623,7 @@ fn handleClusterdProtocol(
         .append_entries_reply => {
             if (msg_payload_len != @sizeOf(clusterd_proto.AppendEntriesReplyPayload)) return;
             const reply: *align(1) const clusterd_proto.AppendEntriesReplyPayload = @ptrFromInt(msg_payload_va);
+            if (findPeer(src_node)) |p| p.last_seen_tick = g_consensus_ticks;
             g_lease.onQuorumAck();
             if (g_rsm.handleAppendEntriesReply(&g_consensus, reply)) {
                 g_consensus.commit_index = g_rsm.commit_index;
@@ -1512,11 +1673,13 @@ fn handleClusterdProtocol(
             if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentPreparePayload)) return;
             const peer = findPeer(src_node) orelse return;
             if (!peer.authenticated or peer.fenced) return;
+            peer.last_seen_tick = g_consensus_ticks;
             const prep: *align(1) const clusterd_proto.SwExtentPreparePayload = @ptrFromInt(msg_payload_va);
             if (prep.writer_epoch < g_consensus.fencing_epoch) return;
             if (prep.primary_node == g_local_node_id or prep.replica_node == g_local_node_id) {
                 lib.serialWrite("clusterd: Span-Weave extent prepare received\n");
-                sendStorageSpanWeaveOp(scratch_phys, scratch_va, token, .sw_stage_extent, prep.generation);
+                const blk_op: lib.BlkReqType = if (prep.generation > 1) .sw_repair_extent else .sw_stage_extent;
+                sendStorageSpanWeaveOp(scratch_phys, scratch_va, token, blk_op, prep.generation);
                 const rcpt = clusterd_proto.SwExtentReceiptPayload{
                     .request_id = prep.request_id,
                     .volume_id = prep.volume_id,
@@ -1536,7 +1699,10 @@ fn handleClusterdProtocol(
             if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentReceiptPayload)) return;
             const peer = findPeer(src_node) orelse return;
             if (!peer.authenticated or peer.fenced) return;
-            if (g_consensus.role != .leader or g_sw_replicated) return;
+            peer.last_seen_tick = g_consensus_ticks;
+            if (g_consensus.role != .leader) return;
+            const is_repair_rcpt = g_sw_repair_initiated and !g_sw_repair_completed;
+            if (g_sw_replicated and !is_repair_rcpt) return;
             const rcpt: *align(1) const clusterd_proto.SwExtentReceiptPayload = @ptrFromInt(msg_payload_va);
             if (rcpt.flushed_and_verified and
                 rcpt.request_id == g_sw_pending_req_id and
@@ -1544,9 +1710,10 @@ fn handleClusterdProtocol(
                 std.mem.eql(u8, &rcpt.data_sha256, &g_sw_pending_sha))
             {
                 lib.serialWrite("clusterd: Span-Weave durable replica receipt accepted\n");
-                g_sw_replicated = true;
                 g_sw_committed_count += 1;
                 g_sw_committed_gen = rcpt.generation;
+                g_sw_last_primary = g_sw_pending_primary;
+                g_sw_last_replica = g_sw_pending_replica;
                 const commit = clusterd_proto.SwExtentCommitPayload{
                     .request_id = rcpt.request_id,
                     .volume_id = rcpt.volume_id,
@@ -1557,14 +1724,23 @@ fn handleClusterdProtocol(
                     .placement_epoch = rcpt.placement_epoch,
                     .writer_epoch = rcpt.writer_epoch,
                     .replica_node = g_sw_pending_replica,
-                    .repair_seq = 0,
+                    .repair_seq = if (is_repair_rcpt) @as(u32, 1) else 0,
                     .audit_hash = g_sw_pending_audit,
                 };
-                g_sw_last_commit = commit;
-                g_sw_last_commit_target = src_node;
-                g_sw_commit_resends = 0;
-                _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .sw_extent_commit, std.mem.asBytes(&commit));
-                lib.serialWrite("clusterd: Span-Weave 2-copy quorum commit recorded\n");
+                if (is_repair_rcpt) {
+                    g_sw_repair_completed = true;
+                    g_sw_repair_commit = commit;
+                    g_sw_repair_resends = 0;
+                    broadcastClusterdAllPeers(scratch_phys, scratch_va, token, .sw_repair_commit, std.mem.asBytes(&commit));
+                    lib.serialWrite("clusterd: Span-Weave repair placement commit recorded\n");
+                } else {
+                    g_sw_replicated = true;
+                    g_sw_last_commit = commit;
+                    g_sw_last_commit_target = src_node;
+                    g_sw_commit_resends = 0;
+                    broadcastClusterdAllPeers(scratch_phys, scratch_va, token, .sw_extent_commit, std.mem.asBytes(&commit));
+                    lib.serialWrite("clusterd: Span-Weave 2-copy quorum commit recorded\n");
+                }
                 g_mgmt_ops_dirty = true;
             }
         },
@@ -1572,16 +1748,31 @@ fn handleClusterdProtocol(
             if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentCommitPayload)) return;
             const peer = findPeer(src_node) orelse return;
             if (!peer.authenticated or peer.fenced) return;
+            peer.last_seen_tick = g_consensus_ticks;
             const commit: *align(1) const clusterd_proto.SwExtentCommitPayload = @ptrFromInt(msg_payload_va);
             if (commit.generation <= g_sw_committed_gen) return;
             g_sw_committed_gen = commit.generation;
             g_sw_committed_count += 1;
+            g_sw_replicated = true;
+            g_sw_last_primary = commit.primary_node;
+            g_sw_last_replica = commit.replica_node;
+            g_sw_last_commit = commit.*;
             lib.serialWrite("clusterd: Span-Weave 2-copy quorum commit recorded\n");
         },
         .sw_repair_commit => {
             if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentCommitPayload)) return;
             const peer = findPeer(src_node) orelse return;
             if (!peer.authenticated or peer.fenced) return;
+            peer.last_seen_tick = g_consensus_ticks;
+            const commit: *align(1) const clusterd_proto.SwExtentCommitPayload = @ptrFromInt(msg_payload_va);
+            if (commit.generation <= g_sw_committed_gen) return;
+            g_sw_committed_gen = commit.generation;
+            g_sw_committed_count += 1;
+            g_sw_replicated = true;
+            g_sw_last_primary = commit.primary_node;
+            g_sw_last_replica = commit.replica_node;
+            g_sw_repair_completed = true;
+            g_sw_repair_commit = commit.*;
             lib.serialWrite("clusterd: Span-Weave repair placement commit recorded\n");
         },
     }
@@ -1921,6 +2112,7 @@ pub export fn umain() noreturn {
     const token = bs.capability_token;
     g_mgmt_key = cluster_keys.deriveMgmtKey(build_options.cluster_secret);
     g_enroll_key = cluster_keys.deriveEnrollmentKey(build_options.cluster_secret);
+    g_mgmt_transport_key = cluster_keys.deriveMgmtTransportKey(build_options.cluster_secret);
 
     lib.serialWrite("clusterd: starting\n");
     _ = lib.syscall(SYS_REGISTER, 0, EP_CLUSTERD, token);
@@ -1966,6 +2158,9 @@ pub export fn umain() noreturn {
                 _ = sendNetdMessage(dipc_phys, DMA_BASE_VA, token, .peer_snapshot_request, std.mem.asBytes(&req));
                 // Also advance the local-launch fallback timer each tick.
                 maybeRequestRemoteLaunch(bs, dipc_phys, DMA_BASE_VA, token);
+            } else if (poll_ticks % 40 == 0) {
+                const req = netd_proto.PeerSnapshotRequest{};
+                _ = sendNetdMessage(dipc_phys, DMA_BASE_VA, token, .peer_snapshot_request, std.mem.asBytes(&req));
             }
         }
 
@@ -2051,17 +2246,65 @@ pub export fn umain() noreturn {
                 }
             }
 
-            if (g_consensus.role == .candidate and g_consensus_ticks % 100 == 0) {
-                const req = clusterd_proto.RequestVotePayload{
-                    .term = g_consensus.current_term,
-                    .candidate_node_id = g_local_node_id,
-                    .last_log_term = 0,
-                    .last_log_index = 0,
-                    .signature = @splat(0),
-                };
-                for (&g_peers) |*p| {
-                    if (p.used) {
-                        _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_request_vote, std.mem.asBytes(&req));
+            if (g_consensus.role == .candidate) {
+                g_candidate_ticks +%= 1;
+                const retry_timeout: u32 = 320 + ((g_local_node_id % 7) * 60);
+                if (g_candidate_ticks >= retry_timeout) {
+                    g_candidate_ticks = 0;
+                    g_consensus.startElection(g_local_node_id);
+                    const req = clusterd_proto.RequestVotePayload{
+                        .term = g_consensus.current_term,
+                        .candidate_node_id = g_local_node_id,
+                        .last_log_term = 0,
+                        .last_log_index = 0,
+                        .signature = @splat(0),
+                    };
+                    for (&g_peers) |*p| {
+                        if (p.used and !p.fenced) {
+                            _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_request_vote, std.mem.asBytes(&req));
+                        }
+                    }
+                } else if (g_consensus_ticks % 100 == 0) {
+                    const req = clusterd_proto.RequestVotePayload{
+                        .term = g_consensus.current_term,
+                        .candidate_node_id = g_local_node_id,
+                        .last_log_term = 0,
+                        .last_log_index = 0,
+                        .signature = @splat(0),
+                    };
+                    for (&g_peers) |*p| {
+                        if (p.used and !p.fenced) {
+                            _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_request_vote, std.mem.asBytes(&req));
+                        }
+                    }
+                }
+            } else if (g_consensus.role == .follower and g_consensus.leader_node_id != null) {
+                g_follower_silent_ticks +%= 1;
+                const failover_timeout: u32 = 260 + ((g_local_node_id % 7) * 70);
+                if (g_follower_silent_ticks >= failover_timeout) {
+                    const old_leader = g_consensus.leader_node_id.?;
+                    for (&g_peers) |*p| {
+                        if (p.used and p.node_id == old_leader) {
+                            p.fenced = true;
+                            p.role = .fenced;
+                        }
+                    }
+                    g_fences.fenceNode(old_leader, g_consensus.fencing_epoch + 1, true);
+                    lib.serialWrite("clusterd: leader timeout; initiating failover election\n");
+                    g_follower_silent_ticks = 0;
+                    g_candidate_ticks = 0;
+                    g_consensus.startElection(g_local_node_id);
+                    const req = clusterd_proto.RequestVotePayload{
+                        .term = g_consensus.current_term,
+                        .candidate_node_id = g_local_node_id,
+                        .last_log_term = 0,
+                        .last_log_index = 0,
+                        .signature = @splat(0),
+                    };
+                    for (&g_peers) |*p| {
+                        if (p.used and !p.fenced) {
+                            _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_request_vote, std.mem.asBytes(&req));
+                        }
                     }
                 }
             } else if (g_consensus.role == .leader) {
@@ -2080,12 +2323,12 @@ pub export fn umain() noreturn {
                         .signature = @splat(0),
                     };
                     for (&g_peers) |*p| {
-                        if (p.used) {
+                        if (p.used and !p.fenced) {
                             _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_heartbeat, std.mem.asBytes(&hb));
                         }
                     }
                 }
-                if (g_consensus.commit_index >= 1 and !g_sw_replicated and g_consensus_ticks % 60 == 0) {
+                if (g_consensus.commit_index >= 1 and !g_sw_replicated and g_sw_committed_count == 0 and g_consensus_ticks % 60 == 0) {
                     for (&g_peers) |*p| {
                         if (!p.used or !p.authenticated or p.fenced or p.node_id == 0) continue;
                         const sw_payload = "catenary-live-span-weave-extent-v1";
@@ -2132,9 +2375,68 @@ pub export fn umain() noreturn {
                         _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .sw_extent_prepare, std.mem.asBytes(&prep));
                         break;
                     }
-                } else if (g_sw_replicated and g_sw_commit_resends < 5 and g_consensus_ticks % 60 == 0) {
+                } else if (g_sw_committed_count > 0 and !g_sw_repair_completed and g_sw_last_primary != 0 and g_sw_last_replica != 0 and
+                    (!isNodeIdHealthy(g_sw_last_primary) or !isNodeIdHealthy(g_sw_last_replica)) and g_consensus_ticks % 60 == 0)
+                {
+                    if (!isNodeIdHealthy(g_sw_last_primary)) g_fences.fenceNode(g_sw_last_primary, g_consensus.fencing_epoch, true);
+                    if (!isNodeIdHealthy(g_sw_last_replica)) g_fences.fenceNode(g_sw_last_replica, g_consensus.fencing_epoch, true);
+                    for (&g_peers) |*p| {
+                        if (!p.used or !p.authenticated or p.fenced or p.node_id == 0) continue;
+                        if (!isNodeIdHealthy(p.node_id) or p.node_id == g_local_node_id) continue;
+                        if (!g_sw_repair_initiated) {
+                            lib.serialWrite("clusterd: Span-Weave degraded replica detected; initiating tension-directed repair\n");
+                        }
+                        const repair_gen = g_sw_committed_gen + 1;
+                        const sw_payload = "catenary-live-span-weave-repair-v2";
+                        const data_sha = span_weave.computeDataChecksum(sw_payload);
+                        const audit_hash = span_weave.computeAuditHash(
+                            1,
+                            1,
+                            1,
+                            repair_gen,
+                            sw_payload.len,
+                            data_sha,
+                            g_local_node_id,
+                            p.node_id,
+                            1,
+                            2,
+                            g_consensus.fencing_epoch,
+                        );
+                        g_sw_repair_initiated = true;
+                        g_sw_pending_req_id = g_next_request_id;
+                        g_next_request_id +%= 1;
+                        g_sw_pending_gen = repair_gen;
+                        g_sw_pending_sha = data_sha;
+                        g_sw_pending_audit = audit_hash;
+                        g_sw_pending_primary = g_local_node_id;
+                        g_sw_pending_replica = p.node_id;
+
+                        sendStorageSpanWeaveOp(dipc_phys, DMA_BASE_VA, token, .sw_repair_extent, repair_gen);
+
+                        const prep = clusterd_proto.SwExtentPreparePayload{
+                            .request_id = g_sw_pending_req_id,
+                            .volume_id = 1,
+                            .writer_node_id = g_local_node_id,
+                            .extent_id = 1,
+                            .generation = repair_gen,
+                            .byte_len = sw_payload.len,
+                            .writer_epoch = g_consensus.fencing_epoch,
+                            .placement_epoch = 2,
+                            .primary_node = g_local_node_id,
+                            .replica_node = p.node_id,
+                            .sentinel_node = p.node_id,
+                            .data_sha256 = data_sha,
+                            .audit_hash = audit_hash,
+                        };
+                        _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .sw_extent_prepare, std.mem.asBytes(&prep));
+                        break;
+                    }
+                } else if (g_sw_repair_completed and g_sw_repair_resends < 5 and g_consensus_ticks % 60 == 0) {
+                    g_sw_repair_resends += 1;
+                    broadcastClusterdAllPeers(dipc_phys, DMA_BASE_VA, token, .sw_repair_commit, std.mem.asBytes(&g_sw_repair_commit));
+                } else if (g_sw_replicated and g_sw_last_commit.generation > 0 and g_sw_commit_resends < 5 and g_consensus_ticks % 60 == 0) {
                     g_sw_commit_resends += 1;
-                    _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, g_sw_last_commit_target, .sw_extent_commit, std.mem.asBytes(&g_sw_last_commit));
+                    broadcastClusterdAllPeers(dipc_phys, DMA_BASE_VA, token, .sw_extent_commit, std.mem.asBytes(&g_sw_last_commit));
                 }
             }
 

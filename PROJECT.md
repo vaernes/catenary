@@ -1,10 +1,19 @@
-# Project: Catenary OS - Phases 22–26 (Cluster Management Front Ends, Cross-Node Overlay Switching, Durable NVMe Journal & Secure Boot Hardening)
+# Project: Catenary OS - Phases 27–29 (3-Node Failover & AEAD Span-Weave Repair, Host IPv4/Encrypted Management API & OVMF UEFI Full Secure Boot)
 
-> **Scope and evidence:** QEMU with KVM/nested-VMX is the project's acceptance environment; physical-host acceptance and broader isolation testing are out of scope, not release gates. Phases 15 through 26 are complete against their declared QEMU/KVM scope. External third-party guest OS installation ISOs (such as Ubuntu or Windows) remain user-supplied and are not bundled with this repository. Note that QEMU verification does not establish physical power-loss durability on real storage media or physical-host hardware behavior.
+> **Scope and evidence:** QEMU with KVM/nested-VMX is the project's acceptance environment; physical-host acceptance and broader isolation testing are out of scope, not release gates. Phases 15 through 29 are complete against their declared QEMU/KVM scope. External third-party guest OS installation ISOs (such as Ubuntu or Windows) remain user-supplied and are not bundled with this repository. Note that QEMU verification does not establish physical power-loss durability on real storage media or physical-host hardware behavior.
 
 ## Architecture & Subsystems
 Catenary OS is a distributed exokernel operating system and Type-1 bare-metal hypervisor written in Zig (targeting Zig 0.17.1).
-Phases 22–26 complete the production control-plane, networking, persistence, HTTP management, and security-hardening layers on top of the Phase 21 live multi-node baseline:
+Phases 27–29 extend the Phases 22–26 cluster management, overlay, journal, and Secure Boot foundation to live 3-node fault injection, host-accessible IPv4/AEAD API management, and OVMF UEFI boot:
+
+### Key Phase 27–29 Subsystems and Interface Contracts:
+1. **Live 3-Node Fault Tolerance, Fencing & AEAD Span-Weave Repair — Phase 27 (`src/user/storaged.zig`, `src/user/clusterd.zig`, `src/user/protocols/clusterd_protocol.zig`, `src/user/protocols/cluster_keys.zig`, `src/user/protocols/partition_metadata.zig`, `test_qemu_cluster_3node.sh`)**:
+   - Wired `ChaCha20-Poly1305` AEAD encryption (`span_weave_crypto.sealExtent`/`unsealExtent` + HKDF `deriveStorageKey`) into live `storaged` NVMe Span-Weave writes (`SPAN_WEAVE_EXTENT_LBA_BASE = 3072..4095`) with NVMe readback verification on every stage and repair.
+   - Hardened `ConsensusState` voter deduplication (`voted_peers`) and added follower election timeouts, stale-leader fencing (`fenceStalePeersAtEpoch`), tension-directed Span-Weave replica healing (`.sw_repair_extent` / `.sw_repair_commit`), and 1-of-3 minority lease expiry / storage quarantine (`test_qemu_cluster_3node.sh`).
+2. **Host-Accessible HTTP Management API, IPv4/ARP Stack & Encrypted Envelope — Phase 28 (`src/user/netd.zig`, `src/user/protocols/tcp.zig`, `src/user/protocols/http_mgmt.zig`, `src/user/clusterd.zig`, `test_qemu.sh`)**:
+   - Added `deriveMgmtTransportKey`, IPv4 header + IPv4 TCP checksums, ARP responder (`10.0.2.15`), unified IPv4/IPv6 TCP state machine in `netd`, multi-segment HTTP RX accumulation in `clusterd`, interactive HTML console (`GET /`), and replay-protected `ChaCha20-Poly1305` envelope endpoint (`POST /api/encrypted`), verified from the host via QEMU `hostfwd=tcp:127.0.0.1:18080-10.0.2.15:8080` (`SMOKE_PROFILE=phase28`).
+3. **Real OVMF UEFI ISO Boot & Full Kernel-to-Service Secure Boot — Phase 29 (`src/main.zig`, `test_qemu.sh`, `test_qemu_cluster.sh`, `test_qemu_cluster_3node.sh`)**:
+   - Packaged Limine `BOOTX64.EFI` into `/EFI/BOOT/BOOTX64.EFI` on `catenary.iso`, injected `golden_hash=$(sha256sum zig-out/bin/kernel.elf)` into the ISO `limine.conf`, verified raw ELF kernel SHA-256 measurement (`measureKernelFile` + `golden_hash=` / `-Dproduction` fail-closed gate) in `src/main.zig`, and validated full OVMF UEFI boot (`OVMF_CODE_4M.fd` + `OVMF_VARS_4M.fd`) with `8/8` verified Ring-3 services and guest boot (`SMOKE_PROFILE=phase29`).
 
 ### Key Phase 22–26 Subsystems and Interface Contracts:
 1. **Common Native Cluster Setup & Management Front End — Phase 22 (`src/user/windowd.zig`, `src/user/clusterd.zig`, `src/user/protocols/clusterd_protocol.zig`)**:

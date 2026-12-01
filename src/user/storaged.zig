@@ -2,9 +2,12 @@
 ///
 /// Syscall ABI: rax=op, rbx=arg0, rdx=arg1, r8=token.
 const std = @import("std");
+const build_options = @import("build_options");
 const lib = @import("lib.zig");
 const partition_metadata = @import("protocols/partition_metadata.zig");
 const storage_protocol = @import("protocols/storaged_protocol.zig");
+const cluster_keys = @import("protocols/cluster_keys.zig");
+const span_weave_crypto = @import("protocols/span_weave_crypto.zig");
 
 // ---------------------------------------------------------------------------
 // Low-level serial + lib.syscall interface (same convention as netd.zig)
@@ -361,6 +364,7 @@ const IO_SQ_VA: u64 = DMA_BASE_VA + 2 * PAGE_SIZE;
 const IO_CQ_VA: u64 = DMA_BASE_VA + 3 * PAGE_SIZE;
 const DATA_BUF_VA: u64 = DMA_BASE_VA + 4 * PAGE_SIZE;
 const DIPC_SCRATCH_VA: u64 = DMA_BASE_VA + 5 * PAGE_SIZE;
+const SW_DMA_VA: u64 = DMA_BASE_VA + 6 * PAGE_SIZE;
 
 var g_token: u64 = 0;
 var g_adm_sq_phys: u64 = 0;
@@ -369,6 +373,69 @@ var g_io_sq_phys: u64 = 0;
 var g_io_cq_phys: u64 = 0;
 var g_data_buf_phys: u64 = 0;
 var g_dipc_scratch_phys: u64 = 0;
+var g_sw_dma_phys: u64 = 0;
+var g_sw_keyring: span_weave_crypto.VolumeKeyring = .{};
+
+const SW_SECTOR_MAGIC: [4]u8 = .{ 'C', 'S', 'W', '1' };
+
+fn sealAndPersistSpanWeaveExtent(generation: u64, is_repair: bool) bool {
+    if (!g_controller_identified or g_sw_dma_phys == 0) return false;
+
+    var plain_buf: [64]u8 = undefined;
+    const prefix = if (is_repair) "catenary-sw-repair-v1:" else "catenary-sw-extent-v1:";
+    @memcpy(plain_buf[0..prefix.len], prefix);
+    std.mem.writeInt(u64, plain_buf[prefix.len..][0..8], generation, .little);
+    const plain = plain_buf[0 .. prefix.len + 8];
+
+    const sealed = span_weave_crypto.sealExtent(&g_sw_keyring, 1, 1, 1, generation, plain) catch return false;
+    if (sealed.ciphertext_len > 256) return false;
+
+    const sector_buf: [*]u8 = lib.ptrFrom([*]u8, SW_DMA_VA);
+    @memset(sector_buf[0..PAGE_SIZE], 0);
+    // 512-byte on-disk header + AEAD payload:
+    // [0..4]   magic "CSW1"
+    // [4..8]   key_version (u32 le)
+    // [8..16]  generation (u64 le)
+    // [16..18] ciphertext_len (u16 le)
+    // [18..34] Poly1305 tag (16 bytes)
+    // [34..66] sealed_sha256 (32 bytes)
+    // [66..66+len] ciphertext
+    @memcpy(sector_buf[0..4], &SW_SECTOR_MAGIC);
+    std.mem.writeInt(u32, sector_buf[4..8], sealed.key_version, .little);
+    std.mem.writeInt(u64, sector_buf[8..16], sealed.generation, .little);
+    std.mem.writeInt(u16, sector_buf[16..18], sealed.ciphertext_len, .little);
+    @memcpy(sector_buf[18..34], &sealed.tag);
+    @memcpy(sector_buf[34..66], &sealed.sealed_sha256);
+    @memcpy(sector_buf[66..][0..sealed.ciphertext_len], sealed.ciphertext[0..sealed.ciphertext_len]);
+
+    const lba = partition_metadata.SPAN_WEAVE_EXTENT_LBA_BASE + (generation % 64);
+    if (doWrite(lba, 1, g_sw_dma_phys) != 0) return false;
+    if (doFlush() != 0) return false;
+
+    // Read back from NVMe and verify ChaCha20-Poly1305 tag + SHA-256 digest before ACK.
+    @memset(sector_buf[0..512], 0);
+    if (doRead(lba, 1, g_sw_dma_phys) != 0) return false;
+    if (!std.mem.eql(u8, sector_buf[0..4], &SW_SECTOR_MAGIC)) return false;
+
+    const ct_len = std.mem.readInt(u16, sector_buf[16..18], .little);
+    if (ct_len != plain.len or ct_len > 256) return false;
+
+    var verify_sealed = span_weave_crypto.SealedExtent{
+        .group_id = 1,
+        .volume_id = 1,
+        .key_version = std.mem.readInt(u32, sector_buf[4..8], .little),
+        .extent_id = 1,
+        .generation = std.mem.readInt(u64, sector_buf[8..16], .little),
+        .ciphertext_len = ct_len,
+    };
+    @memcpy(&verify_sealed.tag, sector_buf[18..34]);
+    @memcpy(&verify_sealed.sealed_sha256, sector_buf[34..66]);
+    @memcpy(verify_sealed.ciphertext[0..ct_len], sector_buf[66..][0..ct_len]);
+
+    var dec_buf: [64]u8 = undefined;
+    const recovered = span_weave_crypto.unsealExtent(&g_sw_keyring, &verify_sealed, &dec_buf) catch return false;
+    return std.mem.eql(u8, recovered, plain);
+}
 
 var g_adm_sq_tail: u16 = 0;
 var g_adm_cq_head: u16 = 0;
@@ -825,8 +892,10 @@ pub export fn umain() noreturn {
     g_io_cq_phys = lib.syscall(SYS_ALLOC_DMA, 1, 3, g_token);
     g_data_buf_phys = lib.syscall(SYS_ALLOC_DMA, 1, 4, g_token);
     g_dipc_scratch_phys = lib.syscall(SYS_ALLOC_DMA, 1, 5, g_token);
+    g_sw_dma_phys = lib.syscall(SYS_ALLOC_DMA, 1, 6, g_token);
     if (g_adm_sq_phys == 0 or g_adm_cq_phys == 0 or g_io_sq_phys == 0 or
-        g_io_cq_phys == 0 or g_data_buf_phys == 0 or g_dipc_scratch_phys == 0)
+        g_io_cq_phys == 0 or g_data_buf_phys == 0 or g_dipc_scratch_phys == 0 or
+        g_sw_dma_phys == 0)
     {
         lib.serialWrite("storaged: DMA alloc failed\n");
         while (true) asm volatile ("pause");
@@ -915,6 +984,9 @@ pub export fn umain() noreturn {
         lib.serialWrite("storaged: io-watchdog stack alloc failed\n");
     }
 
+    const sw_key = cluster_keys.deriveStorageKey(build_options.cluster_secret);
+    g_sw_keyring.registerKey(1, 1, sw_key) catch {};
+
     lib.serialWrite("storaged: entering event loop\n");
 
     // ----- Main event loop -----
@@ -979,7 +1051,8 @@ pub export fn umain() noreturn {
                 } else if (req_type == BLK_SW_STAGE_EXTENT) {
                     if (g_node_storage_fenced) {
                         lib.serialWrite("storaged: Span-Weave stage rejected (storage fenced)\n");
-                    } else if (doFlush() == 0) {
+                    } else if (sealAndPersistSpanWeaveExtent(if (sector == 0) 1 else sector, false)) {
+                        lib.serialWrite("storaged: Span-Weave extent sealed (AEAD) and flushed\n");
                         lib.serialWrite("storaged: Span-Weave extent staged and flushed\n");
                     } else {
                         lib.serialWrite("storaged: Span-Weave stage flush failed\n");
@@ -993,7 +1066,8 @@ pub export fn umain() noreturn {
                 } else if (req_type == BLK_SW_REPAIR_EXTENT) {
                     if (g_node_storage_fenced) {
                         lib.serialWrite("storaged: Span-Weave repair rejected (storage fenced)\n");
-                    } else if (doFlush() == 0) {
+                    } else if (sealAndPersistSpanWeaveExtent(if (sector == 0) 2 else sector, true)) {
+                        lib.serialWrite("storaged: Span-Weave extent repair sealed (AEAD) and flushed\n");
                         lib.serialWrite("storaged: Span-Weave extent repair flushed\n");
                     } else {
                         lib.serialWrite("storaged: Span-Weave repair flush failed\n");

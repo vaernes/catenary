@@ -22,12 +22,16 @@ CORRUPT_METADATA=0
 CORRUPT_JOURNAL=0
 JOURNAL_RECOVERY=0
 JOURNAL_HEADER_PRESENT=0
+USE_UEFI=0
+OVMF_VARS_TMP=""
+QEMU_UEFI_ARGS=()
 
 DEFAULT_ZIG_BUILD_ARGS="-Dserial_syscall_keepalive=false"
 DEFAULT_CORE_PATTERNS=""
 DEFAULT_VMX_EPT_PATTERNS=""
 DEFAULT_VMX_LINUX_PATTERNS=""
 NVME_DEVICE_ARGS=()
+QEMU_NETDEV_ARGS="-netdev user,id=net0"
 
 case "${SMOKE_PROFILE}" in
     default)
@@ -184,6 +188,28 @@ case "${SMOKE_PROFILE}" in
         DEFAULT_VMX_EPT_PATTERNS=""
         DEFAULT_VMX_LINUX_PATTERNS=""
         ;;
+    phase28)
+        if [ "${SMP:-2}" -lt 2 ]; then
+            SMP=2
+        fi
+        DEFAULT_TIMEOUT_SECS=150
+        DEFAULT_ZIG_BUILD_ARGS="-Dserial_syscall_keepalive=false -Dvmm_active=true -Dvmm_launch_linux=false -Dcluster_secret=catenary-prod-acceptance-key-2026"
+        QEMU_NETDEV_ARGS="-netdev user,id=net0,hostfwd=tcp:127.0.0.1:18080-10.0.2.15:8080"
+        DEFAULT_CORE_PATTERNS="booting...;smp: AP core;selftest: PASS paging.canonical;Timer initialized.;clusterd: HTTP management API listening on TCP 8080;clusterd: HTTP management request served;clusterd: cluster genesis initialized via ManagementPlane;clusterd: encrypted HTTP management request verified;clusterd: encrypted HTTP management replay/auth rejected"
+        DEFAULT_VMX_EPT_PATTERNS=""
+        DEFAULT_VMX_LINUX_PATTERNS=""
+        ;;
+    phase29)
+        if [ "${SMP:-2}" -lt 2 ]; then
+            SMP=2
+        fi
+        USE_UEFI=1
+        DEFAULT_TIMEOUT_SECS=180
+        DEFAULT_ZIG_BUILD_ARGS="-Dserial_syscall_keepalive=false -Dvmm_active=true -Dvmm_launch_linux=true -Dproduction=true -Dcluster_secret=catenary-prod-acceptance-key-2026"
+        DEFAULT_CORE_PATTERNS="booting...;SECURE BOOT: Integrity verified. Kernel trusted.;smp: AP core;selftest: PASS paging.canonical;Timer initialized.;inputd: registered at endpoint 8;windowd: registered at endpoint 9;clusterd: requesting local MicroVM launch"
+        DEFAULT_VMX_EPT_PATTERNS="VMX: initialized EPT root for VM 1"
+        DEFAULT_VMX_LINUX_PATTERNS="VMX: launching VM 1 on core 0;Linux version;Catenary OS Guest Init: SUCCESS"
+        ;;
     no-nvme)
         NVME_DEVICE_ARGS=()
         DEFAULT_CORE_PATTERNS="booting...;selftest: PASS paging.canonical;Timer initialized.;storaged: no NVMe found; block requests will fail;containerd: block I/O FAILED"
@@ -230,6 +256,9 @@ cleanup_temporary_disk() {
     if [ "${NVME_DISK_TEMP}" -eq 1 ]; then
         rm -f "${NVME_DISK_IMAGE}"
     fi
+    if [ -n "${OVMF_VARS_TMP}" ]; then
+        rm -f "${OVMF_VARS_TMP}"
+    fi
 }
 trap cleanup_temporary_disk EXIT
 
@@ -252,6 +281,7 @@ zig build ${ZIG_BUILD_ARGS}
 echo "[+] Preparing ISO..."
 mkdir -p iso_root/boot
 mkdir -p iso_root/modules
+mkdir -p iso_root/EFI/BOOT
 cp zig-out/bin/kernel.elf iso_root/boot/
 cp zig-out/bin/netd iso_root/modules/netd.elf
 cp zig-out/bin/storaged iso_root/modules/storaged.elf
@@ -261,8 +291,10 @@ cp zig-out/bin/clusterd iso_root/modules/clusterd.elf
 cp zig-out/bin/inputd iso_root/modules/inputd.elf
 cp zig-out/bin/windowd iso_root/modules/windowd.elf
 cp zig-out/bin/configd iso_root/modules/configd.elf
-cp limine.conf iso_root/
+KERNEL_SHA256=$(sha256sum zig-out/bin/kernel.elf | awk '{print $1}')
+sed "/kernel_path:/a\\    cmdline: golden_hash=${KERNEL_SHA256}" limine.conf > iso_root/limine.conf
 cp limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin iso_root/
+cp limine/BOOTX64.EFI iso_root/EFI/BOOT/BOOTX64.EFI
 
 xorriso -as mkisofs -b limine-bios-cd.bin \
     -no-emul-boot -boot-load-size 4 -boot-info-table \
@@ -325,12 +357,29 @@ with open(sys.argv[1], "r+b") as disk:
 PY
 fi
 
-echo "[+] Starting QEMU (accel=${ACCEL}, timeout=${TIMEOUT_SECS}s)..."
+if [ "${USE_UEFI}" -eq 1 ]; then
+    OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.fd"
+    OVMF_VARS="/usr/share/OVMF/OVMF_VARS_4M.fd"
+    if [ ! -f "${OVMF_CODE}" ] || [ ! -f "${OVMF_VARS}" ]; then
+        echo "[!] OVMF firmware not found under /usr/share/OVMF"
+        exit 2
+    fi
+    OVMF_VARS_TMP=$(mktemp /tmp/catenary-ovmf-vars.XXXXXX)
+    cp "${OVMF_VARS}" "${OVMF_VARS_TMP}"
+    QEMU_UEFI_ARGS=(
+        -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}"
+        -drive "if=pflash,format=raw,file=${OVMF_VARS_TMP}"
+    )
+    echo "[+] Starting QEMU under OVMF UEFI (accel=${ACCEL}, timeout=${TIMEOUT_SECS}s)..."
+else
+    echo "[+] Starting QEMU (accel=${ACCEL}, timeout=${TIMEOUT_SECS}s)..."
+fi
 # GTK_PATH= is required to prevent snap-related crashes in some environments
 GTK_PATH= qemu-system-x86_64 \
     -M q35 -m 1G \
     -cpu "${CPU}" -accel "${ACCEL}" \
     -smp "${SMP:-2}" \
+    "${QEMU_UEFI_ARGS[@]}" \
     -cdrom catenary.iso -boot d \
     -chardev file,id=s0,path=qemu_serial.log \
     -serial chardev:s0 \
@@ -339,7 +388,7 @@ GTK_PATH= qemu-system-x86_64 \
     -pidfile qemu.pid \
     -no-reboot \
     -daemonize \
-    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,romfile= \
+    ${QEMU_NETDEV_ARGS} -device virtio-net-pci,netdev=net0,romfile= \
     "${NVME_DEVICE_ARGS[@]}"
 
 cleanup() {
@@ -1047,6 +1096,111 @@ s.close()
 '
 }
 
+run_phase28_http_probe() {
+    python3 - <<'PY'
+import hashlib
+import hmac
+import json
+import os
+import struct
+import time
+import urllib.error
+import urllib.request
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+SECRET = os.environ.get("CATENARY_CLUSTER_SECRET", "catenary-prod-acceptance-key-2026").encode()
+SALT = b"catenary-os-cluster-kdf-salt-v1"
+PRK = hmac.new(SALT, SECRET, hashlib.sha256).digest()
+
+def hkdf_key(info: bytes) -> bytes:
+    return hmac.new(PRK, info + b"\x01", hashlib.sha256).digest()
+
+MGMT_KEY = hkdf_key(b"catenary-mgmt-auth-v1")
+TRANSPORT_KEY = hkdf_key(b"catenary-mgmt-transport-v1")
+
+def make_token(actor_id: int, role_id: int, epoch: int, expiry: int) -> str:
+    h = hashlib.sha256()
+    h.update(b"CATENARY-MGMT-TOKEN-V1")
+    h.update(MGMT_KEY)
+    h.update(struct.pack("<IBQQ", actor_id, role_id, epoch, expiry))
+    return f"{actor_id}:{role_id}:{epoch}:{expiry}:{h.hexdigest()}"
+
+def http_req(method: str, path: str, headers=None, body: bytes = None):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:18080{path}",
+        data=body,
+        headers=headers or {},
+        method=method,
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return resp.status, resp.read().decode("utf-8", errors="replace")
+
+# 1. GET / HTML dashboard (with brief ARP/listen warmup retry)
+for attempt in range(15):
+    try:
+        st, html = http_req("GET", "/")
+        assert st == 200 and "Catenary OS Cluster Console" in html, f"unexpected html: {st}"
+        print("[+] HTTP GET / dashboard verified (200 OK)")
+        break
+    except Exception as exc:
+        if attempt == 14:
+            raise SystemExit(f"Phase 28 GET / failed: {exc}")
+        time.sleep(0.5)
+
+# 2. GET /api/v1/status with signed viewer token (epoch=0 before genesis init)
+viewer_tok = make_token(10, 1, 0, 999999)
+st, status_raw = http_req("GET", "/api/v1/status", {"X-Catenary-Token": viewer_tok})
+status_obj = json.loads(status_raw)
+assert st == 200 and status_obj["status"] == "ok", f"status probe failed: {status_raw}"
+print(f"[+] HTTP GET /api/v1/status verified: {status_raw.strip()}")
+
+# 3. POST /api/v1/cluster/init with signed cluster_admin token
+admin0_tok = make_token(1, 3, 0, 999999)
+st, init_raw = http_req("POST", "/api/v1/cluster/init", {
+    "X-Catenary-Token": admin0_tok,
+    "X-Target-Node": "1",
+    "X-Idempotency-Seq": "1",
+}, b"{}")
+init_obj = json.loads(init_raw)
+assert st == 200 and init_obj["status"] == "ok", f"init probe failed: {init_raw}"
+print(f"[+] HTTP POST /api/v1/cluster/init verified: {init_raw.strip()}")
+
+# 4. POST /api/encrypted (ChaCha20-Poly1305 authenticated encrypted request + response)
+admin1_tok = make_token(1, 3, 1, 999999)
+inner_http = (
+    f"GET /api/v1/status HTTP/1.1\r\n"
+    f"Host: catenary\r\n"
+    f"X-Catenary-Token: {admin1_tok}\r\n\r\n"
+).encode()
+seq = 1
+nonce = bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+aad_req = b"CATENARY-MGMT-ENC-V1" + struct.pack("<Q", seq)
+ct_and_tag = ChaCha20Poly1305(TRANSPORT_KEY).encrypt(nonce, inner_http, aad_req)
+ct, tag = ct_and_tag[:-16], ct_and_tag[-16:]
+envelope = f"{struct.pack('>Q', seq).hex()}:{nonce.hex()}:{tag.hex()}:{ct.hex()}".encode()
+
+st, enc_raw = http_req("POST", "/api/encrypted", {"Content-Type": "text/plain"}, envelope)
+assert st == 200, f"encrypted status={st}"
+enc_obj = json.loads(enc_raw)
+resp_nh, resp_th, resp_ch = enc_obj["encrypted"].split(":")
+resp_nonce = bytes.fromhex(resp_nh)
+resp_ct_tag = bytes.fromhex(resp_ch) + bytes.fromhex(resp_th)
+aad_rsp = b"CATENARY-MGMT-RSP-V1" + struct.pack("<Q", enc_obj["seq"])
+plain_json = ChaCha20Poly1305(TRANSPORT_KEY).decrypt(resp_nonce, resp_ct_tag, aad_rsp).decode()
+dec_status = json.loads(plain_json)
+assert dec_status["status"] == "ok" and dec_status["initialized"] is True, f"decrypted mismatch: {plain_json}"
+print(f"[+] HTTP POST /api/encrypted verified (decrypted): {plain_json.strip()}")
+
+# 5. Replay same encrypted seq=1 -> must be rejected with 403
+try:
+    http_req("POST", "/api/encrypted", {"Content-Type": "text/plain"}, envelope)
+    raise SystemExit("Replay of seq=1 unexpectedly succeeded!")
+except urllib.error.HTTPError as err:
+    assert err.code == 403, f"expected 403 on replay, got {err.code}"
+    print("[+] HTTP POST /api/encrypted replay rejected (403 Forbidden)")
+PY
+}
+
 echo "[+] Waiting for all milestones (timeout ${TIMEOUT_SECS}s)..."
 ok=0
 required_patterns=()
@@ -1165,6 +1319,13 @@ for ((i=0; i<${TIMEOUT_SECS}; i++)); do
                 ui_keys_injected=1
             fi
         fi
+        if [ "${SMOKE_PROFILE}" = "phase28" ] && [ "${ui_keys_injected}" -eq 0 ]; then
+            if pattern_seen "clusterd: HTTP management API listening on TCP 8080"; then
+                echo "[+] Probing live host->guest IPv4 HTTP & ChaCha20-Poly1305 API on http://127.0.0.1:18080..."
+                run_phase28_http_probe
+                ui_keys_injected=1
+            fi
+        fi
         all_found=1
         for p in "${required_patterns[@]}"; do
             if [ -z "${p}" ]; then
@@ -1244,6 +1405,18 @@ if [ "${ok}" -eq 1 ]; then
             echo "[!] SMOKE FAIL: Phase 24 Boot 2 did not recover NVMe cluster journal"
             exit 1
         fi
+    fi
+    if [ "${SMOKE_PROFILE}" = "phase29" ]; then
+        sb_count=$(grep -Fc "SECURE BOOT: Service verified" qemu_serial.log 2>/dev/null || true)
+        if [ "${sb_count}" -ne 8 ]; then
+            echo "[!] SMOKE FAIL: Phase 29 expected 8 verified Ring-3 services, saw ${sb_count}"
+            exit 1
+        fi
+        if grep -Eq "SECURE BOOT WARNING: No golden hash|Permissive mode active|SECURITY WARNING: default cluster secret" qemu_serial.log; then
+            echo "[!] SMOKE FAIL: Phase 29 permissive/default security warning observed"
+            exit 1
+        fi
+        echo "[+] Phase 29 UEFI full kernel + 8/8 service Secure Boot verified cleanly."
     fi
     if [ "${CORRUPT_METADATA}" -eq 1 ] &&
         grep -Eq "containerd: (smoke block WRITE SUCCESS!|partition header write requested)" qemu_serial.log; then

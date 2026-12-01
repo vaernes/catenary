@@ -19,6 +19,7 @@ pub const HttpRoute = enum {
     api_node_fence,
     api_key_rotate,
     api_vm_create,
+    api_encrypted,
     not_found,
 };
 
@@ -138,6 +139,8 @@ pub fn parseRequest(raw: []const u8) ParsedHttpRequest {
             .api_key_rotate
         else if (std.mem.eql(u8, path, "/api/v1/vms"))
             .api_vm_create
+        else if (std.mem.eql(u8, path, "/api/encrypted"))
+            .api_encrypted
         else
             .not_found,
         .OTHER => .not_found,
@@ -294,20 +297,168 @@ pub fn formatDashboardHtml(buf: []u8) []const u8 {
     const html =
         "<!doctype html><html><head><meta charset=utf-8><title>Catenary OS Cluster Console</title>" ++
         "<style>body{font-family:monospace;background:#161b22;color:#e6edf3;padding:20px}" ++
-        "button{margin:4px;padding:6px 12px}pre{background:#0d1117;padding:12px}</style></head>" ++
+        "button{margin:4px;padding:6px 12px;background:#e2725b;color:#fff;border:0;cursor:pointer}" ++
+        "pre{background:#0d1117;padding:12px;border:1px solid #30363d}</style></head>" ++
         "<body><h2>Catenary OS Cluster Console</h2>" ++
         "<div>Token:<input id=t size=56 placeholder='actor:role:epoch:expiry:hex'></div>" ++
         "<div><button onclick=\"req('GET','/api/v1/status')\">Refresh</button>" ++
+        "<button onclick=\"req('GET','/api/v1/nodes')\">Nodes</button>" ++
+        "<button onclick=\"req('GET','/api/v1/audit')\">Audit</button>" ++
         "<button onclick=\"req('POST','/api/v1/cluster/init')\">Genesis Init</button>" ++
         "<button onclick=\"req('POST','/api/v1/keys/rotate')\">Rotate Key</button>" ++
         "<button onclick=\"req('POST','/api/v1/nodes/fence')\">Fence Node</button></div>" ++
-        "<pre id=o>Ready.</pre><script>async function req(m,u){" ++
+        "<pre id=o>Ready (port 8080, AEAD + RBAC enabled).</pre><script>async function req(m,u){" ++
         "const r=await fetch(u,{method:m,headers:{'X-Catenary-Token':document.getElementById('t').value}});" ++
         "document.getElementById('o').textContent=r.status+'\\n'+await r.text();}</script></body></html>\n";
     return std.fmt.bufPrint(
         buf,
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
         .{ html.len, html },
+    ) catch "";
+}
+
+const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+pub fn extractBody(raw: []const u8) []const u8 {
+    if (std.mem.indexOf(u8, raw, "\r\n\r\n")) |idx| {
+        return raw[idx + 4 ..];
+    }
+    if (std.mem.indexOf(u8, raw, "\n\n")) |idx| {
+        return raw[idx + 2 ..];
+    }
+    return "";
+}
+
+fn encodeHex(dst: []u8, src: []const u8) ?[]const u8 {
+    if (dst.len < src.len * 2) return null;
+    const hex = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        dst[i * 2] = hex[b >> 4];
+        dst[i * 2 + 1] = hex[b & 0x0F];
+    }
+    return dst[0 .. src.len * 2];
+}
+
+fn decodeHex(dst: []u8, src: []const u8) bool {
+    if ((src.len % 2) != 0 or dst.len < src.len / 2) return false;
+    for (0..src.len / 2) |i| {
+        const hi = hexNibble(src[i * 2]) orelse return false;
+        const lo = hexNibble(src[i * 2 + 1]) orelse return false;
+        dst[i] = (hi << 4) | lo;
+    }
+    return true;
+}
+
+fn computeEnvelopeAad(prefix: []const u8, seq: u64) [28]u8 {
+    var aad: [28]u8 = undefined;
+    @memcpy(aad[0..20], prefix[0..20]);
+    std.mem.writeInt(u64, aad[20..28], seq, .little);
+    return aad;
+}
+
+/// Format an authenticated ChaCha20-Poly1305 request envelope:
+/// `<16-hex-seq>:<24-hex-nonce>:<32-hex-tag>:<hex-ciphertext>`
+pub fn encryptEnvelope(
+    buf: []u8,
+    key: *const [32]u8,
+    seq: u64,
+    nonce: *const [12]u8,
+    plaintext: []const u8,
+) ?[]const u8 {
+    if (plaintext.len == 0 or plaintext.len > 512) return null;
+    var ct: [512]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    const aad = computeEnvelopeAad("CATENARY-MGMT-ENC-V1", seq);
+    ChaCha20Poly1305.encrypt(ct[0..plaintext.len], &tag, plaintext, &aad, nonce.*, key.*);
+
+    var seq_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &seq_bytes, seq, .big);
+    var seq_hex: [16]u8 = undefined;
+    var nonce_hex: [24]u8 = undefined;
+    var tag_hex: [32]u8 = undefined;
+    var ct_hex: [1024]u8 = undefined;
+    const sh = encodeHex(&seq_hex, &seq_bytes) orelse return null;
+    const nh = encodeHex(&nonce_hex, nonce) orelse return null;
+    const th = encodeHex(&tag_hex, &tag) orelse return null;
+    const ch = encodeHex(&ct_hex, ct[0..plaintext.len]) orelse return null;
+    return std.fmt.bufPrint(buf, "{s}:{s}:{s}:{s}", .{ sh, nh, th, ch }) catch null;
+}
+
+pub const DecryptedEnvelope = struct {
+    seq: u64,
+    nonce: [12]u8,
+    plaintext: []const u8,
+};
+
+pub fn decryptEnvelope(
+    key: *const [32]u8,
+    body_raw: []const u8,
+    last_seq: *u64,
+    out_plain: []u8,
+) ?DecryptedEnvelope {
+    const trimmed = trimAscii(body_raw);
+    var parts = std.mem.splitScalar(u8, trimmed, ':');
+    const seq_hex = parts.next() orelse return null;
+    const nonce_hex = parts.next() orelse return null;
+    const tag_hex = parts.next() orelse return null;
+    const ct_hex = parts.next() orelse return null;
+    if (parts.next() != null) return null;
+    if (seq_hex.len != 16 or nonce_hex.len != 24 or tag_hex.len != 32) return null;
+    if (ct_hex.len == 0 or (ct_hex.len % 2) != 0 or ct_hex.len / 2 > out_plain.len or ct_hex.len / 2 > 512) return null;
+
+    var seq_bytes: [8]u8 = undefined;
+    if (!decodeHex(&seq_bytes, seq_hex)) return null;
+    const seq = std.mem.readInt(u64, &seq_bytes, .big);
+    if (seq <= last_seq.*) return null;
+
+    var nonce: [12]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    var ct: [512]u8 = undefined;
+    const pt_len = ct_hex.len / 2;
+    if (!decodeHex(&nonce, nonce_hex)) return null;
+    if (!decodeHex(&tag, tag_hex)) return null;
+    if (!decodeHex(ct[0..pt_len], ct_hex)) return null;
+
+    const aad = computeEnvelopeAad("CATENARY-MGMT-ENC-V1", seq);
+    ChaCha20Poly1305.decrypt(out_plain[0..pt_len], ct[0..pt_len], tag, &aad, nonce, key.*) catch return null;
+    last_seq.* = seq;
+    return .{
+        .seq = seq,
+        .nonce = nonce,
+        .plaintext = out_plain[0..pt_len],
+    };
+}
+
+pub fn formatEncryptedResponseJson(
+    buf: []u8,
+    key: *const [32]u8,
+    seq: u64,
+    req_nonce: *const [12]u8,
+    plain_json: []const u8,
+) []const u8 {
+    if (plain_json.len == 0 or plain_json.len > 512) return "";
+    var resp_nonce = req_nonce.*;
+    resp_nonce[0] ^= 0x80;
+    var ct: [512]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    const aad = computeEnvelopeAad("CATENARY-MGMT-RSP-V1", seq);
+    ChaCha20Poly1305.encrypt(ct[0..plain_json.len], &tag, plain_json, &aad, resp_nonce, key.*);
+
+    var nh_buf: [24]u8 = undefined;
+    var th_buf: [32]u8 = undefined;
+    var ch_buf: [1024]u8 = undefined;
+    const nh = encodeHex(&nh_buf, &resp_nonce) orelse return "";
+    const th = encodeHex(&th_buf, &tag) orelse return "";
+    const ch = encodeHex(&ch_buf, ct[0..plain_json.len]) orelse return "";
+
+    var body_buf: [1280]u8 = undefined;
+    const body = std.fmt.bufPrint(&body_buf, "{{\"seq\":{d},\"encrypted\":\"{s}:{s}:{s}\"}}\n", .{
+        seq, nh, th, ch,
+    }) catch return "";
+    return std.fmt.bufPrint(
+        buf,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ body.len, body },
     ) catch "";
 }
 
@@ -403,4 +554,29 @@ test "http_mgmt: parses GET/POST routes, X-Catenary-Token, and formats JSON/HTML
     };
     const mgmt_json = formatMgmtResponseJson(&resp_buf, &mgmt_resp);
     try t.expect(std.mem.startsWith(u8, mgmt_json, "HTTP/1.1 403 Forbidden\r\n"));
+
+    // Encrypted HTTP management envelope round-trip, tamper rejection & anti-replay
+    const tkey: [32]u8 = @splat(0x5A);
+    const nonce: [12]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var env_buf: [512]u8 = undefined;
+    const inner_cmd = "GET /api/v1/status HTTP/1.1\r\nX-Catenary-Token: " ++ "1:3:2:5000:";
+    _ = inner_cmd;
+    var cmd_buf: [256]u8 = undefined;
+    const full_cmd = try std.fmt.bufPrint(&cmd_buf, "GET /api/v1/status HTTP/1.1\r\nX-Catenary-Token: {s}\r\n\r\n", .{tok_str});
+    const env = encryptEnvelope(&env_buf, &tkey, 1, &nonce, full_cmd).?;
+
+    var last_seq: u64 = 0;
+    var plain_out: [256]u8 = undefined;
+    const dec = decryptEnvelope(&tkey, env, &last_seq, &plain_out).?;
+    try t.expectEqual(@as(u64, 1), dec.seq);
+    try t.expectEqualSlices(u8, full_cmd, dec.plaintext);
+    try t.expectEqual(@as(u64, 1), last_seq);
+
+    // Replay with same seq=1 must fail
+    try t.expect(decryptEnvelope(&tkey, env, &last_seq, &plain_out) == null);
+
+    // Encrypted response helper produces 200 JSON with encrypted payload
+    const enc_resp = formatEncryptedResponseJson(&resp_buf, &tkey, 1, &dec.nonce, "{\"status\":\"ok\"}\n");
+    try t.expect(std.mem.startsWith(u8, enc_resp, "HTTP/1.1 200 OK\r\n"));
+    try t.expect(std.mem.indexOf(u8, enc_resp, "\"encrypted\":\"") != null);
 }

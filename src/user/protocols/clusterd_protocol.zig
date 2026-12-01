@@ -396,6 +396,8 @@ pub const ConsensusState = struct {
     leader_node_id: ?u32 = null,
     cluster_size: u32 = 3,
     votes_granted: u32 = 0,
+    voted_peers: [8]u32 = @splat(0),
+    voted_peer_count: u8 = 0,
     commit_index: u32 = 0,
     fencing_epoch: u64 = 0,
     timer_ticks: u32 = 0,
@@ -413,6 +415,9 @@ pub const ConsensusState = struct {
         self.current_term += 1;
         self.voted_for = local_id;
         self.votes_granted = 1; // self vote
+        self.voted_peers = @splat(0);
+        self.voted_peers[0] = local_id;
+        self.voted_peer_count = 1;
         self.leader_node_id = null;
         self.timer_ticks = 0;
     }
@@ -423,9 +428,18 @@ pub const ConsensusState = struct {
             self.role = .follower;
             self.voted_for = null;
             self.votes_granted = 0;
+            self.voted_peer_count = 0;
             return false;
         }
         if (self.role == .candidate and reply.term == self.current_term and reply.vote_granted) {
+            const seen_count: usize = @min(@as(usize, self.voted_peer_count), self.voted_peers.len);
+            for (self.voted_peers[0..seen_count]) |vp| {
+                if (vp == reply.voter_node_id) return false;
+            }
+            if (self.voted_peer_count < self.voted_peers.len) {
+                self.voted_peers[self.voted_peer_count] = reply.voter_node_id;
+                self.voted_peer_count += 1;
+            }
             self.votes_granted += 1;
             if (self.hasQuorum()) {
                 self.role = .leader;
@@ -1546,5 +1560,34 @@ test "clusterd_protocol: phase22 cluster setup actions, RBAC, single-node genesi
         .target_node_id = 2,
     }, secret, 5);
     try std_test.expectEqual(MgmtStatus.ok, remove_resp.status);
+}
+
+test "clusterd_protocol: consensus voter deduplication prevents duplicate vote quorum" {
+    const std_test = @import("std").testing;
+    var c = ConsensusState{ .cluster_size = 3 };
+    c.startElection(86);
+    try std_test.expectEqual(@as(u32, 1), c.votes_granted);
+
+    // Self-vote replayed over network must not count twice
+    const self_dup = RequestVoteReplyPayload{
+        .term = c.current_term,
+        .voter_node_id = 86,
+        .vote_granted = true,
+        .signature = @splat(0),
+    };
+    try std_test.expect(!c.handleVoteReply(&self_dup));
+    try std_test.expectEqual(@as(u32, 1), c.votes_granted);
+    try std_test.expectEqual(ConsensusRole.candidate, c.role);
+
+    // Distinct voter 87 grants quorum (2 of 3)
+    const v87 = RequestVoteReplyPayload{
+        .term = c.current_term,
+        .voter_node_id = 87,
+        .vote_granted = true,
+        .signature = @splat(0),
+    };
+    try std_test.expect(c.handleVoteReply(&v87));
+    try std_test.expectEqual(ConsensusRole.leader, c.role);
+    try std_test.expectEqual(@as(u32, 2), c.votes_granted);
 }
 

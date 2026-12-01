@@ -132,6 +132,25 @@ fn measureKernel(hhdm_offset: u64, phys_base: u64, size: u64) [32]u8 {
     return out;
 }
 
+fn measureKernelFile(addr: [*]const u8, size: u64) [32]u8 {
+    var out: [32]u8 = undefined;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(addr[0..size]);
+    hash.final(&out);
+    return out;
+}
+
+fn extractGoldenHashFromCmdline(cmdline_raw: [*:0]const u8) ?[]const u8 {
+    const cmdline = std.mem.span(cmdline_raw);
+    const key = "golden_hash=";
+    const idx = std.mem.indexOf(u8, cmdline, key) orelse return null;
+    const rest = cmdline[idx + key.len ..];
+    var len: usize = 0;
+    while (len < rest.len and rest[len] != ' ' and rest[len] != '\t' and rest[len] != '\r' and rest[len] != '\n') : (len += 1) {}
+    if (len != 64) return null;
+    return rest[0..64];
+}
+
 fn bootLog(s: []const u8) void {
     serialWrite(s);
     if (comptime builtin.cpu.arch == .x86_64) {
@@ -330,8 +349,15 @@ pub export fn _kernel_main() callconv(.c) noreturn {
             var physical_base: u64 = 0x1000000;
             var kernel_size: u64 = 0x50000;
 
+            var kfile_ptr: ?[*]const u8 = null;
+            var kfile_size: u64 = 0;
+            var kfile_cmdline: ?[*:0]const u8 = null;
+
             if (limine_kernel_file_request.response) |kfile_resp| {
                 if (kfile_resp.kernel_file) |kfile| {
+                    kfile_ptr = kfile.address;
+                    kfile_size = kfile.size;
+                    kfile_cmdline = kfile.cmdline;
                     physical_base = @intFromPtr(kfile.address);
                     kernel_size = kfile.size;
                     bootLog("Kernel image identified.\n");
@@ -354,7 +380,10 @@ pub export fn _kernel_main() callconv(.c) noreturn {
                 .capability_seed = ent ^ 0xC4A7_E2D1_5F30_9B6C,
                 .load_address_virtual = virtual_base,
                 .entry_point_virtual = virtual_base,
-                .kernel_hash = measureKernel(hhdm.offset, physical_base, kernel_size),
+                .kernel_hash = if (kfile_ptr) |ptr|
+                    (if (kfile_size > 0) measureKernelFile(ptr, kfile_size) else measureKernel(hhdm.offset, physical_base, kernel_size))
+                else
+                    measureKernel(hhdm.offset, physical_base, kernel_size),
             };
             for (service_manifest.entries, 0..) |entry, idx| {
                 if (idx >= trust.MAX_SERVICE_HASHES) break;
@@ -393,7 +422,10 @@ pub export fn _kernel_main() callconv(.c) noreturn {
             }
             bootLog("\n");
 
-            if (build_options.expected_kernel_hash) |expected_hex| {
+            const expected_hex_opt: ?[]const u8 = build_options.expected_kernel_hash orelse
+                (if (kfile_cmdline) |c| extractGoldenHashFromCmdline(c) else null);
+
+            if (expected_hex_opt) |expected_hex| {
                 bootLog("SECURE BOOT: Verifying kernel integrity...\n");
                 var expected_bytes: [32]u8 = @splat(0);
                 var ok = true;
@@ -426,6 +458,9 @@ pub export fn _kernel_main() callconv(.c) noreturn {
                     while (true) arch.cpu.halt();
                 }
                 bootLog("SECURE BOOT: Integrity verified. Kernel trusted.\n");
+            } else if (build_options.production) {
+                bootLog("SECURE BOOT FATAL: Missing kernel golden hash in production build!\n");
+                while (true) arch.cpu.halt();
             } else {
                 bootLog("SECURE BOOT WARNING: No golden hash provided. Booting in permissive mode.\n");
             }
