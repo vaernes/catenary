@@ -439,7 +439,119 @@ pub const FlowTable = struct {
         }
         return count;
     }
+
+    pub fn revokeForAttachment(self: *FlowTable, port_id: u32, generation: u64) usize {
+        var count: usize = 0;
+        for (&self.entries) |*e| {
+            if (!e.active) continue;
+            if ((e.src_port_id == port_id and e.src_gen != generation) or
+                (e.dst_port_id == port_id and e.dst_gen != generation) or
+                (generation == 0 and (e.src_port_id == port_id or e.dst_port_id == port_id)))
+            {
+                e.active = false;
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// Match return traffic received from the overlay for a locally attached port.
+    pub fn matchRemoteReturnForPort(
+        self: *const FlowTable,
+        reply_key: FlowKey,
+        local_port_id: u32,
+        local_gen: u64,
+        active_policy_rev: u64,
+    ) bool {
+        const expected_fwd = reply_key.reversed();
+        for (&self.entries) |*e| {
+            if (!e.active) continue;
+            if (e.key.eql(expected_fwd) and
+                e.src_port_id == local_port_id and
+                e.src_gen == local_gen and
+                e.policy_revision == active_policy_rev)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 };
+
+pub fn extractFlowKey(frame: []const u8) ?FlowKey {
+    if (frame.len < 14) return null;
+    const ethertype = std.mem.readInt(u16, frame[12..14], .big);
+    if (ethertype == 0x0800) {
+        const p = frame[14..];
+        if (p.len < 20 or (p[0] >> 4) != 4) return null;
+        const ihl = @as(usize, p[0] & 0x0F) * 4;
+        const tot = std.mem.readInt(u16, p[2..4], .big);
+        if (ihl < 20 or tot < ihl + 8 or tot > p.len) return null;
+        const proto = p[9];
+        if (proto != 6 and proto != 17) return null;
+        var key = FlowKey{
+            .ip_version = 4,
+            .protocol = proto,
+            .src_port = std.mem.readInt(u16, p[ihl..][0..2], .big),
+            .dst_port = std.mem.readInt(u16, p[ihl + 2 ..][0..2], .big),
+        };
+        @memcpy(key.src_ip[0..4], p[12..16]);
+        @memcpy(key.dst_ip[0..4], p[16..20]);
+        return key;
+    } else if (ethertype == 0x86DD) {
+        const p = frame[14..];
+        if (p.len < 48 or (p[0] >> 4) != 6) return null;
+        const plen = std.mem.readInt(u16, p[4..6], .big);
+        if (40 + @as(usize, plen) > p.len or plen < 8) return null;
+        const proto = p[6];
+        if (proto != 6 and proto != 17) return null;
+        var key = FlowKey{
+            .ip_version = 6,
+            .protocol = proto,
+            .src_port = std.mem.readInt(u16, p[40..42], .big),
+            .dst_port = std.mem.readInt(u16, p[42..44], .big),
+        };
+        @memcpy(&key.src_ip, p[8..24]);
+        @memcpy(&key.dst_ip, p[24..40]);
+        return key;
+    }
+    return null;
+}
+
+pub fn extractFragmentMeta(frame: []const u8) ?FragmentMeta {
+    if (frame.len < 14) return null;
+    const ethertype = std.mem.readInt(u16, frame[12..14], .big);
+    if (ethertype == 0x0806) {
+        return .{ .ip_version = 4, .frag_offset = 0, .more_fragments = false, .payload_len = 28, .ext_header_count = 0 };
+    } else if (ethertype == 0x0800) {
+        const p = frame[14..];
+        if (p.len < 20 or (p[0] >> 4) != 4) return null;
+        const ihl = @as(usize, p[0] & 0x0F) * 4;
+        const tot = std.mem.readInt(u16, p[2..4], .big);
+        if (ihl < 20 or tot < ihl or tot > p.len) return null;
+        const frag = std.mem.readInt(u16, p[6..8], .big);
+        return .{
+            .ip_version = 4,
+            .frag_offset = frag & 0x1FFF,
+            .more_fragments = (frag & 0x2000) != 0,
+            .payload_len = @intCast(tot - ihl),
+            .ext_header_count = 0,
+        };
+    } else if (ethertype == 0x86DD) {
+        const p = frame[14..];
+        if (p.len < 40 or (p[0] >> 4) != 6) return null;
+        const plen = std.mem.readInt(u16, p[4..6], .big);
+        if (40 + @as(usize, plen) > p.len) return null;
+        return .{
+            .ip_version = 6,
+            .frag_offset = 0,
+            .more_fragments = false,
+            .payload_len = plen,
+            .ext_header_count = 0,
+        };
+    }
+    return null;
+}
 
 // ---------------------------------------------------------------------------
 // Fragment & IPv6 Extension-Header Policy Guard
@@ -492,6 +604,11 @@ pub const FragmentGuard = struct {
         // Unfragmented packets and valid IPv6 atomic fragments (offset == 0, !more_fragments, bounded ext chain) pass.
         self.allowed += 1;
         return .allow;
+    }
+
+    pub fn inspectFrame(self: *FragmentGuard, frame: []const u8) FragmentDecision {
+        const meta = extractFragmentMeta(frame) orelse return .drop_tiny_fragment;
+        return self.evaluate(meta);
     }
 };
 
@@ -716,4 +833,107 @@ test "net_overlay: partition-aware policy convergence requires apply or verified
     // Verifiably fencing node 2 satisfies global enforcement
     try conv.updateAttachment(2, 2, 6, true, false, false);
     try t.expectEqual(EnforcementState.globally_enforced, conv.status());
+}
+
+test "net_overlay: phase23 full cross-node vSwitch + AEAD + flow + fragment pipeline" {
+    const vs = @import("virtual_switch.zig");
+    const t = std.testing;
+
+    var sw_a: vs.Switch = .{};
+    var sw_b: vs.Switch = .{};
+    const mac_a = [_]u8{ 0x02, 0xCA, 0, 0, 0, 1 };
+    const mac_b = [_]u8{ 0x02, 0xCA, 0, 0, 0, 2 };
+    const ip4_a = [_]u8{ 10, 77, 0, 1 };
+    const ip4_b = [_]u8{ 10, 77, 0, 2 };
+    var wide_a: [16]u8 = @splat(0);
+    var wide_b: [16]u8 = @splat(0);
+    @memcpy(wide_a[0..4], &ip4_a);
+    @memcpy(wide_b[0..4], &ip4_b);
+
+    var pol_a: vs.Policy = .{};
+    pol_a.egress[0] = .{ .ip_version = .ipv4, .protocol = 17, .destination = wide_b, .destination_port_first = 53, .destination_port_last = 53 };
+    pol_a.egress_count = 1;
+    var pol_b: vs.Policy = .{};
+    pol_b.ingress[0] = .{ .ip_version = .ipv4, .protocol = 17, .destination = wide_b, .destination_port_first = 53, .destination_port_last = 53 };
+    pol_b.ingress_count = 1;
+
+    const gen_a = sw_a.attach(.{
+        .id = 1,
+        .segment = 1,
+        .mac = mac_a,
+        .ipv4_addresses = .{ ip4_a, @splat(0), @splat(0), @splat(0) },
+        .ipv4_count = 1,
+        .policy = pol_a,
+    }) orelse return error.TestUnexpectedResult;
+    _ = sw_b.attach(.{
+        .id = 2,
+        .segment = 1,
+        .mac = mac_b,
+        .ipv4_addresses = .{ ip4_b, @splat(0), @splat(0), @splat(0) },
+        .ipv4_count = 1,
+        .policy = pol_b,
+    }) orelse return error.TestUnexpectedResult;
+
+    // Build UDP Ethernet frame from A to B
+    var frame: [64]u8 = @splat(0);
+    @memcpy(frame[0..6], &mac_b);
+    @memcpy(frame[6..12], &mac_a);
+    std.mem.writeInt(u16, frame[12..14], 0x0800, .big);
+    frame[14] = 0x45;
+    std.mem.writeInt(u16, frame[16..18], 32, .big);
+    frame[23] = 17;
+    @memcpy(frame[26..30], &ip4_a);
+    @memcpy(frame[30..34], &ip4_b);
+    std.mem.writeInt(u16, frame[34..36], 40000, .big);
+    std.mem.writeInt(u16, frame[36..38], 53, .big);
+    std.mem.writeInt(u16, frame[38..40], 12, .big);
+
+    var fg = FragmentGuard{};
+    var flows_a = FlowTable{};
+    const psk = "catenary-cross-node-psk";
+    var sess_a = OverlaySession.init(psk, 1, 1, 2, 1, 1500);
+    var sess_b = OverlaySession.init(psk, 1, 2, 1, 1, 1500);
+
+    // 1. Node A egress check + fragment guard + flow insert + AEAD encapsulate
+    const egress = sw_a.validateEgressForOverlay(1, gen_a, frame[0..46]);
+    try t.expect(egress == .allow);
+    try t.expectEqual(FragmentDecision.allow, fg.inspectFrame(frame[0..46]));
+    const fwd_key = extractFlowKey(frame[0..46]).?;
+    try flows_a.insertFlow(fwd_key, 1, gen_a, 0, 0, egress.allow.policy_revision);
+
+    var wire: [2048]u8 = undefined;
+    const wire_len = try sess_a.encapsulate(.{
+        .cluster_id = 1,
+        .segment_id = egress.allow.segment,
+        .src_node_id = 1,
+        .src_port_id = 1,
+        .attachment_gen = gen_a,
+        .policy_revision = egress.allow.policy_revision,
+    }, frame[0..46], &wire);
+
+    // 2. Node B AEAD decapsulate + fragment guard + vSwitch remote ingress delivery
+    var plain: [2048]u8 = undefined;
+    const dec = try sess_b.decapsulate(1, 1, egress.allow.segment, 1, gen_a, wire[0..wire_len], &plain);
+    try t.expectEqual(FragmentDecision.allow, fg.inspectFrame(plain[0..dec.frame_len]));
+    const ing = sw_b.decideRemoteIngress(dec.header.segment_id, plain[0..dec.frame_len], false);
+    try t.expectEqual(@as(usize, 1), ing.count);
+    try t.expectEqual(@as(u32, 2), ing.deliveries[0].port_id);
+
+    // 3. Return packet matches stateful FlowTable on Node A even without explicit ingress rule on A
+    var rev_frame: [64]u8 = @splat(0);
+    @memcpy(rev_frame[0..6], &mac_a);
+    @memcpy(rev_frame[6..12], &mac_b);
+    std.mem.writeInt(u16, rev_frame[12..14], 0x0800, .big);
+    rev_frame[14] = 0x45;
+    std.mem.writeInt(u16, rev_frame[16..18], 32, .big);
+    rev_frame[23] = 17;
+    @memcpy(rev_frame[26..30], &ip4_b);
+    @memcpy(rev_frame[30..34], &ip4_a);
+    std.mem.writeInt(u16, rev_frame[34..36], 53, .big);
+    std.mem.writeInt(u16, rev_frame[36..38], 40000, .big);
+    std.mem.writeInt(u16, rev_frame[38..40], 12, .big);
+    const rev_key = extractFlowKey(rev_frame[0..46]).?;
+    const stateful = flows_a.matchRemoteReturnForPort(rev_key, 1, gen_a, sw_a.policyRevision(1, gen_a).?);
+    try t.expect(stateful);
+    try t.expectEqual(@as(usize, 1), sw_a.decideRemoteIngress(1, rev_frame[0..46], stateful).count);
 }

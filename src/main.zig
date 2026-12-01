@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const service_manifest = @import("service_manifest");
+const service_bootstrap = @import("services/service_bootstrap.zig");
 const limine = @import("kernel/limine.zig");
 const gdt = @import("arch/x86_64/gdt.zig");
 const idt = @import("arch/x86_64/idt.zig");
@@ -345,7 +347,7 @@ pub export fn _kernel_main() callconv(.c) noreturn {
                 bootLog("Kernel address identified.\n");
             }
 
-            const manifest = trust.KernelManifest{
+            var manifest = trust.KernelManifest{
                 .kernel_base_physical = physical_base,
                 .kernel_size = kernel_size,
                 .boot_time_entropy = ent,
@@ -354,6 +356,34 @@ pub export fn _kernel_main() callconv(.c) noreturn {
                 .entry_point_virtual = virtual_base,
                 .kernel_hash = measureKernel(hhdm.offset, physical_base, kernel_size),
             };
+            for (service_manifest.entries, 0..) |entry, idx| {
+                if (idx >= trust.MAX_SERVICE_HASHES) break;
+                const kind: ?service_bootstrap.ServiceKind = if (std.mem.eql(u8, entry.name, "netd"))
+                    .netd
+                else if (std.mem.eql(u8, entry.name, "storaged"))
+                    .storaged
+                else if (std.mem.eql(u8, entry.name, "dashd"))
+                    .dashd
+                else if (std.mem.eql(u8, entry.name, "containerd"))
+                    .containerd
+                else if (std.mem.eql(u8, entry.name, "clusterd"))
+                    .clusterd
+                else if (std.mem.eql(u8, entry.name, "inputd"))
+                    .inputd
+                else if (std.mem.eql(u8, entry.name, "windowd"))
+                    .windowd
+                else if (std.mem.eql(u8, entry.name, "configd"))
+                    .configd
+                else
+                    null;
+                if (kind) |k| {
+                    manifest.service_hashes[idx] = .{
+                        .kind = k,
+                        .hash = entry.hash,
+                        .is_valid = true,
+                    };
+                }
+            }
             _ = trust.storeManifest(manifest);
             bootLog("Kernel measurement (SHA-256): ");
             for (manifest.kernel_hash) |b| {

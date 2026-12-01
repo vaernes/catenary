@@ -1,9 +1,15 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const lib = @import("lib.zig");
 const clusterd_proto = @import("protocols/clusterd_protocol.zig");
 const netd_proto = @import("protocols/netd_protocol.zig");
 const dashd_proto = @import("protocols/dashd_protocol.zig");
 const span_weave = @import("protocols/span_weave.zig");
+const partition_metadata = @import("protocols/partition_metadata.zig");
+const storage_protocol = @import("protocols/storaged_protocol.zig");
+const cluster_journal = @import("protocols/cluster_journal.zig");
+const http_mgmt = @import("protocols/http_mgmt.zig");
+const cluster_keys = @import("protocols/cluster_keys.zig");
 
 const SYS_REGISTER = lib.SYS_REGISTER;
 const SYS_RECV = lib.SYS_RECV;
@@ -71,7 +77,8 @@ var g_rsm: clusterd_proto.ReplicatedStateMachine = .{};
 var g_lease: clusterd_proto.LeaseState = .{ .lease_duration_ticks = 1200 };
 var g_fences: clusterd_proto.FenceTable = .{};
 var g_audit: clusterd_proto.AuditLog = .{};
-const CLUSTER_MGMT_SECRET = "catenary-cluster-master-secret";
+var g_mgmt_key: [32]u8 = @splat(0);
+var g_enroll_key: [32]u8 = @splat(0);
 var g_election_initiated: bool = false;
 var g_consensus_ticks: u32 = 0;
 var g_auth_seq: u64 = 0;
@@ -83,6 +90,48 @@ var g_sw_pending_audit: [32]u8 = @splat(0);
 var g_sw_pending_primary: u32 = 0;
 var g_sw_pending_replica: u32 = 0;
 var g_sw_committed_count: u32 = 0;
+var g_sw_committed_gen: u64 = 0;
+var g_sw_last_commit: clusterd_proto.SwExtentCommitPayload = std.mem.zeroes(clusterd_proto.SwExtentCommitPayload);
+var g_sw_last_commit_target: lib.Ipv6Addr = .{ .bytes = @splat(0) };
+var g_sw_commit_resends: u8 = 0;
+var g_cluster_initialized: bool = false;
+var g_key_epoch: u32 = 1;
+var g_mgmt_ops_dirty: bool = false;
+
+const JournalState = enum {
+    unstarted,
+    reading_a,
+    reading_b,
+    ready,
+    writing,
+};
+var g_journal_state: JournalState = .unstarted;
+var g_journal_a_phys: u64 = 0;
+var g_journal_b_phys: u64 = 0;
+var g_journal_req_seq: u16 = 0;
+var g_journal_pending_id: u16 = 0;
+var g_journal_gen: u64 = 0;
+var g_journal_wait_ticks: u32 = 0;
+var g_journal_retries: u32 = 0;
+
+const JOURNAL_BUF_A_VA: u64 = DMA_BASE_VA + 1 * lib.PAGE_SIZE;
+const JOURNAL_BUF_B_VA: u64 = DMA_BASE_VA + 2 * lib.PAGE_SIZE;
+const JOURNAL_RETRY_TICKS: u32 = 400;
+const JOURNAL_MAX_RETRIES: u32 = 12;
+
+var g_http_listen_requested: bool = false;
+var g_http_listening: bool = false;
+var g_http_listen_socket_id: u32 = 0;
+var g_http_probe_sent: bool = false;
+var g_http_probe_socket_id: u32 = 0;
+var g_http_probe_verified: bool = false;
+var g_http_probe_ticks: u32 = 0;
+var g_http_resp_buf: [2048]u8 = @splat(0);
+var g_http_tx_buf: [900]u8 = @splat(0);
+
+fn currentMgmtSeq() u64 {
+    return @as(u64, g_consensus_ticks / 1000);
+}
 
 fn sendStorageSpanWeaveOp(
     scratch_phys: u64,
@@ -238,11 +287,12 @@ fn selectLaunchPeer(mem_pages: u32, vcpus: u32) ?*PeerState {
     return best;
 }
 
-fn sendClusterdMessage(
+fn sendClusterdReplyTo(
     scratch_phys: u64,
     scratch_va: u64,
     token: u64,
     dst_node: lib.Ipv6Addr,
+    dst_endpoint: u64,
     op: clusterd_proto.Op,
     payload: []const u8,
 ) bool {
@@ -258,7 +308,7 @@ fn sendClusterdMessage(
         .payload_len = @as(u32, @intCast(total_payload_len)),
         .auth_tag = 0,
         .src = .{ .node = g_local_node, .endpoint = EP_CLUSTERD },
-        .dst = .{ .node = dst_node, .endpoint = EP_CLUSTERD },
+        .dst = .{ .node = dst_node, .endpoint = dst_endpoint },
     };
 
     const msg_hdr: *align(1) clusterd_proto.ClusterdHeader = @ptrFromInt(@intFromPtr(scratch) + lib.DIPC_HEADER_SIZE);
@@ -275,6 +325,17 @@ fn sendClusterdMessage(
     }
 
     return lib.syscall(SYS_SEND_PAGE, scratch_phys, 0, token) == 0;
+}
+
+fn sendClusterdMessage(
+    scratch_phys: u64,
+    scratch_va: u64,
+    token: u64,
+    dst_node: lib.Ipv6Addr,
+    op: clusterd_proto.Op,
+    payload: []const u8,
+) bool {
+    return sendClusterdReplyTo(scratch_phys, scratch_va, token, dst_node, EP_CLUSTERD, op, payload);
 }
 
 fn sendNetdMessage(
@@ -602,6 +663,105 @@ fn handleRegistrySync(
     maybeRequestRemoteLaunch(bs, scratch_phys, scratch_va, token);
 }
 
+fn sendTcpDataChunked(
+    scratch_phys: u64,
+    scratch_va: u64,
+    token: u64,
+    socket_id: u32,
+    bytes: []const u8,
+) void {
+    var off: usize = 0;
+    const chunk_max: usize = 800;
+    while (off < bytes.len) {
+        const chunk_len = @min(chunk_max, bytes.len - off);
+        const hdr: *align(1) netd_proto.TcpSendPayload = @ptrCast(&g_http_tx_buf);
+        hdr.* = .{
+            .socket_id = socket_id,
+            .data_len = @intCast(chunk_len),
+        };
+        @memcpy(g_http_tx_buf[@sizeOf(netd_proto.TcpSendPayload)..][0..chunk_len], bytes[off .. off + chunk_len]);
+        _ = sendNetdMessage(
+            scratch_phys,
+            scratch_va,
+            token,
+            .tcp_send,
+            g_http_tx_buf[0 .. @sizeOf(netd_proto.TcpSendPayload) + chunk_len],
+        );
+        off += chunk_len;
+    }
+}
+
+fn handleHttpManagementRequest(
+    bs: *const BootstrapDescriptor,
+    scratch_phys: u64,
+    scratch_va: u64,
+    token: u64,
+    socket_id: u32,
+    raw: []const u8,
+) void {
+    const parsed = http_mgmt.parseRequest(raw);
+    var resp_bytes: []const u8 = "";
+
+    if (!parsed.valid) {
+        resp_bytes = http_mgmt.formatError(&g_http_resp_buf, 400, "Bad Request", "malformed_http");
+    } else if (parsed.route == .dashboard_html) {
+        resp_bytes = http_mgmt.formatDashboardHtml(&g_http_resp_buf);
+    } else if (parsed.route == .not_found) {
+        resp_bytes = http_mgmt.formatError(&g_http_resp_buf, 404, "Not Found", "unknown_route");
+    } else {
+        const tok = parsed.auth_token orelse {
+            lib.serialWrite("clusterd: HTTP management unauthorized rejected\n");
+            resp_bytes = http_mgmt.formatError(&g_http_resp_buf, 401, "Unauthorized", "missing_or_invalid_token");
+            sendTcpDataChunked(scratch_phys, scratch_va, token, socket_id, resp_bytes);
+            const close_req = netd_proto.TcpClosePayload{ .socket_id = socket_id };
+            _ = sendNetdMessage(scratch_phys, scratch_va, token, .tcp_close, std.mem.asBytes(&close_req));
+            return;
+        };
+
+        const action: clusterd_proto.MgmtAction = switch (parsed.route) {
+            .api_status => .get_cluster_status,
+            .api_nodes => .list_nodes,
+            .api_audit => .get_audit_log,
+            .api_cluster_init => .init_cluster,
+            .api_node_admit => .admit_node,
+            .api_node_fence => .fence_node,
+            .api_key_rotate => .rotate_key,
+            .api_vm_create => .create_vm,
+            else => .get_cluster_status,
+        };
+
+        const mreq = clusterd_proto.MgmtRequest{
+            .action = action,
+            .token = tok,
+            .idempotency = .{
+                .caller_id = tok.actor_id,
+                .client_seq = parsed.idempotency_seq,
+                .body_hash = (@as(u64, @intFromEnum(action)) << 32) ^ parsed.target_node_id ^ parsed.idempotency_seq,
+            },
+            .target_node_id = parsed.target_node_id,
+            .vm_id = parsed.vm_id,
+        };
+
+        const mresp = executeMgmtRequest(bs, scratch_phys, scratch_va, token, &mreq);
+        if ((parsed.route == .api_status or parsed.route == .api_nodes or parsed.route == .api_audit) and mresp.status == .ok) {
+            const snap = buildMgmtSnapshotReply(.ok);
+            resp_bytes = http_mgmt.formatStatusJson(&g_http_resp_buf, &snap);
+        } else {
+            if (mresp.status == .unauthorized or mresp.status == .forbidden) {
+                lib.serialWrite("clusterd: HTTP management unauthorized rejected\n");
+            }
+            resp_bytes = http_mgmt.formatMgmtResponseJson(&g_http_resp_buf, &mresp);
+        }
+    }
+
+    if (resp_bytes.len > 0) {
+        sendTcpDataChunked(scratch_phys, scratch_va, token, socket_id, resp_bytes);
+        lib.serialWrite("clusterd: HTTP management request served\n");
+    }
+    const close_req = netd_proto.TcpClosePayload{ .socket_id = socket_id };
+    _ = sendNetdMessage(scratch_phys, scratch_va, token, .tcp_close, std.mem.asBytes(&close_req));
+}
+
 fn handleNetdProtocol(
     bs: *const BootstrapDescriptor,
     scratch_phys: u64,
@@ -622,6 +782,11 @@ fn handleNetdProtocol(
             g_local_node = .{ .bytes = reply.addr };
             g_local_node_id = @as(u32, g_local_node.bytes[15]);
             g_local_resources.flags |= lib.NODE_FLAG_NODE_ADDR_CONFIGURED;
+            if (!g_http_listen_requested) {
+                g_http_listen_requested = true;
+                const listen_req = netd_proto.TcpListenPayload{ .port = http_mgmt.MGMT_HTTP_PORT, .backlog = 4 };
+                _ = sendNetdMessage(scratch_phys, scratch_va, token, .tcp_listen, std.mem.asBytes(&listen_req));
+            }
             const req = netd_proto.PeerSnapshotRequest{};
             _ = sendNetdMessage(scratch_phys, scratch_va, token, .peer_snapshot_request, std.mem.asBytes(&req));
             g_netd_peer_snapshot_sent = true;
@@ -630,6 +795,56 @@ fn handleNetdProtocol(
             // If remote peers later respond, g_remote_launch_complete will
             // prevent a duplicate launch.
             maybeRequestLocalLaunch(bs, scratch_phys, scratch_va, token);
+        },
+        .tcp_listen_ack => {
+            if (msg_payload_len != @sizeOf(netd_proto.TcpListenAckPayload)) return;
+            const ack: *align(1) const netd_proto.TcpListenAckPayload = @ptrFromInt(msg_payload_va);
+            if (ack.port == http_mgmt.MGMT_HTTP_PORT and ack.status == 0) {
+                g_http_listening = true;
+                g_http_listen_socket_id = ack.socket_id;
+                lib.serialWrite("clusterd: HTTP management API listening on TCP 8080\n");
+            }
+        },
+        .tcp_connect_ack => {
+            if (msg_payload_len != @sizeOf(netd_proto.TcpConnectAckPayload)) return;
+            const ack: *align(1) const netd_proto.TcpConnectAckPayload = @ptrFromInt(msg_payload_va);
+            if (ack.status == 0 and ack.socket_id != 0 and !g_http_probe_verified) {
+                g_http_probe_socket_id = ack.socket_id;
+                const req_bytes = http_mgmt.formatSignedStatusGet(
+                    &g_http_resp_buf,
+                    &g_mgmt_key,
+                    g_local_node_id,
+                    .viewer,
+                    g_consensus.fencing_epoch,
+                    0x00FF_FFFF_FFFF_FFFF,
+                );
+                if (req_bytes.len > 0) {
+                    sendTcpDataChunked(scratch_phys, scratch_va, token, ack.socket_id, req_bytes);
+                }
+            }
+        },
+        .tcp_recv => {
+            if (msg_payload_len < @sizeOf(netd_proto.TcpRecvPayload)) return;
+            const trecv: *align(1) const netd_proto.TcpRecvPayload = @ptrFromInt(msg_payload_va);
+            const dlen = @as(usize, trecv.data_len);
+            if (@sizeOf(netd_proto.TcpRecvPayload) + dlen > msg_payload_len) return;
+            const data_ptr: [*]const u8 = @ptrFromInt(msg_payload_va + @sizeOf(netd_proto.TcpRecvPayload));
+            const data = data_ptr[0..dlen];
+
+            if (trecv.socket_id == g_http_probe_socket_id and g_http_probe_socket_id != 0) {
+                if (std.mem.indexOf(u8, data, "HTTP/1.1 200 OK") != null and
+                    std.mem.indexOf(u8, data, "\"status\":\"ok\"") != null and
+                    !g_http_probe_verified)
+                {
+                    g_http_probe_verified = true;
+                    lib.serialWrite("clusterd: live HTTP/TCP management API peer check OK\n");
+                }
+                const close_req = netd_proto.TcpClosePayload{ .socket_id = trecv.socket_id };
+                _ = sendNetdMessage(scratch_phys, scratch_va, token, .tcp_close, std.mem.asBytes(&close_req));
+                return;
+            }
+
+            handleHttpManagementRequest(bs, scratch_phys, scratch_va, token, trecv.socket_id, data);
         },
         .peer_snapshot_reply => {
             if (msg_payload_len != @sizeOf(netd_proto.PeerSnapshotReply)) return;
@@ -653,6 +868,252 @@ fn handleNetdProtocol(
         },
         else => {},
     }
+}
+
+fn activePeerCount() usize {
+    var count: usize = 0;
+    for (&g_peers) |*p| {
+        if (p.used) count += 1;
+    }
+    return count;
+}
+
+fn buildMgmtSnapshotReply(status: clusterd_proto.MgmtStatus) clusterd_proto.MgmtSnapshotReply {
+    var snap = clusterd_proto.MgmtSnapshotReply{
+        .status = status,
+        .has_quorum = if (g_consensus.role == .leader or activePeerCount() > 0 or g_cluster_initialized) 1 else 0,
+        .self_fenced = if (g_lease.self_fenced or g_consensus.role == .quarantined) 1 else 0,
+        .cluster_initialized = if (g_cluster_initialized) 1 else 0,
+        .local_node_id = g_local_node_id,
+        .leader_node_id = g_consensus.leader_node_id orelse 0,
+        .consensus_role = g_consensus.role,
+        .reconcile_status = g_rsm.reconcile_status,
+        .current_term = g_consensus.current_term,
+        .fencing_epoch = g_consensus.fencing_epoch,
+        .desired_revision = g_rsm.desired_revision,
+        .observed_revision = g_rsm.observed_revision,
+        .commit_index = g_rsm.commit_index,
+        .key_epoch = g_key_epoch,
+        .sw_committed_extents = g_sw_committed_count,
+        .sw_healthy_replicas = if (g_sw_replicated) @as(u32, 2) else if (g_sw_committed_count > 0) @as(u32, 1) else @as(u32, 0),
+        .sw_degraded_extents = 0,
+    };
+
+    // Node 0: local node
+    var ncount: usize = 0;
+    snap.nodes[ncount] = .{
+        .node_id = g_local_node_id,
+        .role = if (g_consensus.role == .leader) .primary else if (g_lease.self_fenced) .fenced else .follower,
+        .authenticated = 1,
+        .fenced = if (g_lease.self_fenced) 1 else 0,
+        .active_vms = g_local_resources.active_vms,
+        .free_mem_pages = g_local_resources.free_mem_pages,
+        .addr_tail = g_local_node.bytes[12..16].*,
+    };
+    ncount += 1;
+
+    for (&g_peers) |*p| {
+        if (!p.used or ncount >= clusterd_proto.MGMT_SNAPSHOT_MAX_NODES) continue;
+        snap.nodes[ncount] = .{
+            .node_id = if (p.node_id != 0) p.node_id else @as(u32, p.node.bytes[15]),
+            .role = p.role,
+            .authenticated = if (p.authenticated) 1 else 0,
+            .fenced = if (p.fenced) 1 else 0,
+            .active_vms = p.resources.active_vms,
+            .free_mem_pages = p.resources.free_mem_pages,
+            .addr_tail = p.node.bytes[12..16].*,
+        };
+        ncount += 1;
+    }
+    snap.node_count = @intCast(ncount);
+
+    // Collect newest up to MGMT_SNAPSHOT_MAX_AUDIT entries in oldest->newest order
+    var acount: usize = 0;
+    var back: usize = clusterd_proto.MAX_AUDIT_ENTRIES;
+    const lookback = @min(clusterd_proto.MGMT_SNAPSHOT_MAX_AUDIT, clusterd_proto.MAX_AUDIT_ENTRIES);
+    // cursor points to next write slot; walk backwards lookback slots
+    var collected: [clusterd_proto.MGMT_SNAPSHOT_MAX_AUDIT]clusterd_proto.MgmtAuditSummary = undefined;
+    var walk: usize = 0;
+    while (walk < lookback) : (walk += 1) {
+        const idx = (g_audit.cursor + clusterd_proto.MAX_AUDIT_ENTRIES - 1 - walk) % clusterd_proto.MAX_AUDIT_ENTRIES;
+        const entry = g_audit.entries[idx];
+        if (!entry.used) break;
+        collected[acount] = .{
+            .seq = entry.seq,
+            .actor_id = entry.actor_id,
+            .role = entry.role,
+            .status = entry.status,
+            .action = entry.action,
+            .target_node_id = entry.target_node_id,
+            .revision = entry.revision,
+        };
+        acount += 1;
+    }
+    back = acount;
+    var out_i: usize = 0;
+    while (back > 0) : (out_i += 1) {
+        back -= 1;
+        snap.audit_tail[out_i] = collected[back];
+    }
+    snap.audit_count = @intCast(acount);
+    return snap;
+}
+
+fn executeMgmtRequest(
+    bs: *const BootstrapDescriptor,
+    scratch_phys: u64,
+    scratch_va: u64,
+    token: u64,
+    req: *align(1) const clusterd_proto.MgmtRequest,
+) clusterd_proto.MgmtResponse {
+    var consensus = g_consensus;
+    if (activePeerCount() == 0) {
+        consensus.cluster_size = 1;
+    } else if (consensus.cluster_size < 3) {
+        consensus.cluster_size = 3;
+    }
+
+    var plane = clusterd_proto.ManagementPlane{
+        .consensus = consensus,
+        .rsm = g_rsm,
+        .lease = g_lease,
+        .fences = g_fences,
+        .audit = g_audit,
+    };
+    const resp = plane.handleMgmtRequest(req, &g_mgmt_key, currentMgmtSeq());
+    g_consensus = plane.consensus;
+    g_rsm = plane.rsm;
+    g_lease = plane.lease;
+    g_fences = plane.fences;
+    g_audit = plane.audit;
+
+    if (resp.status == .ok or resp.status == .reconciling) {
+        switch (req.action) {
+            .init_cluster => {
+                g_cluster_initialized = true;
+                g_mgmt_ops_dirty = true;
+                lib.serialWrite("clusterd: cluster genesis initialized via ManagementPlane\n");
+            },
+            .admit_node => {
+                const target_id = req.target_node_id;
+                for (&g_peers) |*p| {
+                    if (!p.used) continue;
+                    if (p.node_id == target_id or (target_id == 0 and !p.authenticated)) {
+                        p.authenticated = true;
+                        p.fenced = false;
+                        p.role = .follower;
+                        break;
+                    }
+                }
+                g_mgmt_ops_dirty = true;
+                lib.serialWrite("clusterd: node admitted via ManagementPlane\n");
+            },
+            .remove_node => {
+                const target_id = req.target_node_id;
+                for (&g_peers) |*p| {
+                    if (p.used and p.node_id == target_id) {
+                        p.* = .{};
+                        break;
+                    }
+                }
+                g_mgmt_ops_dirty = true;
+                lib.serialWrite("clusterd: node removed via ManagementPlane\n");
+            },
+            .fence_node => {
+                const target_id = req.target_node_id;
+                const fence_epoch = g_consensus.fencing_epoch + 1;
+                for (&g_peers) |*p| {
+                    if (p.used and (p.node_id == target_id or target_id == 0)) {
+                        p.fenced = true;
+                        p.role = .fenced;
+                        p.current_epoch = fence_epoch;
+                        const fpayload = clusterd_proto.FencePayload{
+                            .target_node_id = p.node_id,
+                            .fencing_epoch = fence_epoch,
+                            .fencing_seq = resp.audit_seq,
+                            .reason = @splat(0),
+                            .signature = clusterd_proto.computeAuthSignature(
+                                &g_enroll_key,
+                                fence_epoch,
+                                resp.audit_seq,
+                                p.node_id,
+                            ),
+                        };
+                        _ = sendClusterdMessage(scratch_phys, scratch_va, token, p.node, .fence_node_request, std.mem.asBytes(&fpayload));
+                    }
+                }
+                if (target_id == 0 or target_id == g_local_node_id) {
+                    sendStorageFence(scratch_phys, scratch_va, token, fence_epoch);
+                }
+                g_mgmt_ops_dirty = true;
+                lib.serialWrite("clusterd: node fenced via ManagementPlane\n");
+            },
+            .rotate_key => {
+                g_key_epoch +%= 1;
+                _ = sendNetdMessage(scratch_phys, scratch_va, token, .overlay_rekey, &[_]u8{});
+                g_mgmt_ops_dirty = true;
+                lib.serialWrite("clusterd: cluster key rotated via ManagementPlane\n");
+            },
+            .create_vm => {
+                const target_id = req.target_node_id;
+                var dispatched_remote = false;
+                if (target_id != 0 and target_id != g_local_node_id) {
+                    for (&g_peers) |*p| {
+                        if (p.used and p.node_id == target_id and !p.fenced) {
+                            const rid = nextRequestId();
+                            var lreq = clusterd_proto.LaunchVmRequest{
+                                .request_id = rid,
+                                .mem_pages = DEFAULT_VM_MEM_PAGES,
+                                .vcpus = DEFAULT_VM_VCPUS,
+                                .kernel_phys = bs.linux_bzimage_phys,
+                                .kernel_size = bs.linux_bzimage_size,
+                                .initramfs_phys = bs.initramfs_phys,
+                                .initramfs_size = bs.initramfs_size,
+                                .name = @splat(0),
+                                .container = @splat(0),
+                            };
+                            @memcpy(lreq.name[0..7], "mgmt-vm");
+                            if (sendClusterdMessage(scratch_phys, scratch_va, token, p.node, .launch_vm_request, std.mem.asBytes(&lreq))) {
+                                g_pending_launch_request_id = rid;
+                                g_pending_launch_node = p.node;
+                                dispatched_remote = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (!dispatched_remote and bs.linux_bzimage_phys != 0) {
+                    var create = lib.CreateMicrovmPayload{
+                        .mem_pages = DEFAULT_VM_MEM_PAGES,
+                        .vcpus = DEFAULT_VM_VCPUS,
+                        .kernel_phys = bs.linux_bzimage_phys,
+                        .kernel_size = bs.linux_bzimage_size,
+                        .initramfs_phys = bs.initramfs_phys,
+                        .initramfs_size = bs.initramfs_size,
+                        .name = @splat(0),
+                        .container = @splat(0),
+                    };
+                    @memcpy(create.name[0..7], "mgmt-vm");
+                    _ = sendControlRequest(bs, scratch_phys, scratch_va, token, .create_microvm, std.mem.asBytes(&create));
+                }
+                g_mgmt_ops_dirty = true;
+                lib.serialWrite("clusterd: VM create dispatched via ManagementPlane\n");
+            },
+            .stop_vm => {
+                if (req.vm_id != 0) {
+                    const p = lib.StopMicrovmPayload{ .instance_id = req.vm_id };
+                    _ = sendControlRequest(bs, scratch_phys, scratch_va, token, .stop_microvm, std.mem.asBytes(&p));
+                }
+                g_mgmt_ops_dirty = true;
+            },
+            .set_policy => {
+                g_mgmt_ops_dirty = true;
+            },
+            else => {},
+        }
+    }
+
+    return resp;
 }
 
 fn handleClusterdProtocol(
@@ -791,7 +1252,7 @@ fn handleClusterdProtocol(
             const enroll: *align(1) const clusterd_proto.EnrollmentPayload = @ptrFromInt(msg_payload_va);
             lib.serialWrite("clusterd: received enrollment_request\n");
             const expected_sig = clusterd_proto.computeAuthSignature(
-                CLUSTER_MGMT_SECRET,
+                &g_enroll_key,
                 enroll.epoch,
                 enroll.seq,
                 enroll.node_id,
@@ -860,7 +1321,7 @@ fn handleClusterdProtocol(
             const peer = findPeer(src_node) orelse return;
             if (peer.fenced or !peer.authenticated) return;
             const expected_sig = clusterd_proto.computeAuthSignature(
-                CLUSTER_MGMT_SECRET,
+                &g_enroll_key,
                 hb.epoch,
                 hb.seq,
                 hb.sender_node_id,
@@ -881,7 +1342,7 @@ fn handleClusterdProtocol(
                 .seq = pong_seq,
                 .timestamp = hb.timestamp,
                 .signature = clusterd_proto.computeAuthSignature(
-                    CLUSTER_MGMT_SECRET,
+                    &g_enroll_key,
                     peer.current_epoch,
                     pong_seq,
                     g_local_node_id,
@@ -963,6 +1424,9 @@ fn handleClusterdProtocol(
             const hb: *align(1) const clusterd_proto.ConsensusHeartbeatPayload = @ptrFromInt(msg_payload_va);
             if (g_consensus.handleHeartbeat(hb)) {
                 g_lease.onHeartbeatReceived();
+                if (hb.commit_index > g_consensus.commit_index) {
+                    g_consensus.commit_index = hb.commit_index;
+                }
                 lib.serialWrite("clusterd: follower accepted leader heartbeat\n");
                 const ack = clusterd_proto.ConsensusHeartbeatReplyPayload{
                     .term = g_consensus.current_term,
@@ -984,6 +1448,9 @@ fn handleClusterdProtocol(
             const ae: *align(1) const clusterd_proto.AppendEntriesPayload = @ptrFromInt(msg_payload_va);
             g_lease.onHeartbeatReceived();
             const ok = g_rsm.handleAppendEntries(&g_consensus, ae);
+            if (g_rsm.commit_index > g_consensus.commit_index) {
+                g_consensus.commit_index = g_rsm.commit_index;
+            }
             const reply = clusterd_proto.AppendEntriesReplyPayload{
                 .term = g_consensus.current_term,
                 .follower_node_id = g_local_node_id,
@@ -1000,27 +1467,47 @@ fn handleClusterdProtocol(
             if (g_rsm.handleAppendEntriesReply(&g_consensus, reply)) {
                 g_consensus.commit_index = g_rsm.commit_index;
                 lib.serialWrite("clusterd: replicated log entry committed by quorum\n");
+                g_mgmt_ops_dirty = true;
             }
         },
         .mgmt_request => {
             if (msg_payload_len != @sizeOf(clusterd_proto.MgmtRequest)) return;
             const req: *align(1) const clusterd_proto.MgmtRequest = @ptrFromInt(msg_payload_va);
-            var plane = clusterd_proto.ManagementPlane{
-                .consensus = g_consensus,
-                .rsm = g_rsm,
-                .lease = g_lease,
-                .fences = g_fences,
-                .audit = g_audit,
-            };
-            const resp = plane.handleMgmtRequest(req, CLUSTER_MGMT_SECRET, g_consensus_ticks);
-            g_consensus = plane.consensus;
-            g_rsm = plane.rsm;
-            g_lease = plane.lease;
-            g_fences = plane.fences;
-            g_audit = plane.audit;
-            _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .mgmt_response, std.mem.asBytes(&resp));
+            const resp = executeMgmtRequest(bs, scratch_phys, scratch_va, token, req);
+            _ = sendClusterdReplyTo(scratch_phys, scratch_va, token, src_node, hdr.src.endpoint, .mgmt_response, std.mem.asBytes(&resp));
         },
         .mgmt_response => {},
+        .mgmt_snapshot_request => {
+            if (msg_payload_len != @sizeOf(clusterd_proto.MgmtSnapshotRequest)) return;
+            const req: *align(1) const clusterd_proto.MgmtSnapshotRequest = @ptrFromInt(msg_payload_va);
+            if (req.api_major != clusterd_proto.MGMT_API_MAJOR or req.api_minor > clusterd_proto.MGMT_API_MINOR) {
+                var err_snap = buildMgmtSnapshotReply(.unsupported_version);
+                err_snap.node_count = 0;
+                err_snap.audit_count = 0;
+                _ = sendClusterdReplyTo(scratch_phys, scratch_va, token, src_node, hdr.src.endpoint, .mgmt_snapshot_reply, std.mem.asBytes(&err_snap));
+                return;
+            }
+            const expected_sig = clusterd_proto.computeTokenSignature(
+                &g_mgmt_key,
+                req.token.actor_id,
+                req.token.role,
+                req.token.epoch,
+                req.token.expiry_seq,
+            );
+            const sig_ok = std.mem.eql(u8, &req.token.signature, &expected_sig);
+            if (!sig_ok or req.token.epoch < g_consensus.fencing_epoch or req.token.expiry_seq < currentMgmtSeq()) {
+                var err_snap = clusterd_proto.MgmtSnapshotReply{
+                    .status = .unauthorized,
+                    .fencing_epoch = g_consensus.fencing_epoch,
+                };
+                if (!sig_ok) err_snap.fencing_epoch = 0;
+                _ = sendClusterdReplyTo(scratch_phys, scratch_va, token, src_node, hdr.src.endpoint, .mgmt_snapshot_reply, std.mem.asBytes(&err_snap));
+                return;
+            }
+            const snap = buildMgmtSnapshotReply(.ok);
+            _ = sendClusterdReplyTo(scratch_phys, scratch_va, token, src_node, hdr.src.endpoint, .mgmt_snapshot_reply, std.mem.asBytes(&snap));
+        },
+        .mgmt_snapshot_reply => {},
         .sw_extent_prepare => {
             if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentPreparePayload)) return;
             const peer = findPeer(src_node) orelse return;
@@ -1059,6 +1546,7 @@ fn handleClusterdProtocol(
                 lib.serialWrite("clusterd: Span-Weave durable replica receipt accepted\n");
                 g_sw_replicated = true;
                 g_sw_committed_count += 1;
+                g_sw_committed_gen = rcpt.generation;
                 const commit = clusterd_proto.SwExtentCommitPayload{
                     .request_id = rcpt.request_id,
                     .volume_id = rcpt.volume_id,
@@ -1072,14 +1560,21 @@ fn handleClusterdProtocol(
                     .repair_seq = 0,
                     .audit_hash = g_sw_pending_audit,
                 };
+                g_sw_last_commit = commit;
+                g_sw_last_commit_target = src_node;
+                g_sw_commit_resends = 0;
                 _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .sw_extent_commit, std.mem.asBytes(&commit));
                 lib.serialWrite("clusterd: Span-Weave 2-copy quorum commit recorded\n");
+                g_mgmt_ops_dirty = true;
             }
         },
         .sw_extent_commit => {
             if (msg_payload_len != @sizeOf(clusterd_proto.SwExtentCommitPayload)) return;
             const peer = findPeer(src_node) orelse return;
             if (!peer.authenticated or peer.fenced) return;
+            const commit: *align(1) const clusterd_proto.SwExtentCommitPayload = @ptrFromInt(msg_payload_va);
+            if (commit.generation <= g_sw_committed_gen) return;
+            g_sw_committed_gen = commit.generation;
             g_sw_committed_count += 1;
             lib.serialWrite("clusterd: Span-Weave 2-copy quorum commit recorded\n");
         },
@@ -1110,6 +1605,280 @@ fn handleKernelControlReply(scratch_phys: u64, scratch_va: u64, token: u64, recv
     sendLocalResourceAdvertisement(scratch_phys, scratch_va, token, pending.requester_node);
 }
 
+fn sendClusterJournalBlk(
+    bs: *const BootstrapDescriptor,
+    scratch_phys: u64,
+    scratch_va: u64,
+    token: u64,
+    req_type: u32,
+    sector: u64,
+    data_phys: u64,
+) bool {
+    g_journal_req_seq +%= 1;
+    if (g_journal_req_seq == 0) g_journal_req_seq = 1;
+    const req_id = g_journal_req_seq;
+    const loopback = lib.Ipv6Addr.loopback();
+    const header: *align(1) lib.PageHeader = @ptrFromInt(scratch_va);
+    header.* = .{
+        .magic = lib.WireMagic,
+        .version = lib.WireVersion,
+        .header_len = @intCast(lib.DIPC_HEADER_SIZE),
+        .payload_len = @sizeOf(lib.BlkRequest),
+        .auth_tag = 0,
+        .src = .{ .node = loopback, .endpoint = EP_CLUSTERD },
+        .dst = .{ .node = loopback, .endpoint = bs.reserved_storaged_endpoint },
+    };
+    const req: *align(1) lib.BlkRequest = @ptrFromInt(scratch_va + lib.DIPC_HEADER_SIZE);
+    req.* = .{
+        .req_type = req_type,
+        ._reserved = 0,
+        .sector = sector,
+        .vmid = storage_protocol.CLUSTER_JOURNAL_VMID,
+        .chain_head = req_id,
+        .data_len = 512,
+        .data_hpa = data_phys,
+    };
+    if (lib.syscall(SYS_SEND_PAGE, scratch_phys, 0, token) == 0) {
+        g_journal_pending_id = req_id;
+        return true;
+    }
+    return false;
+}
+
+fn buildCheckpointFromState(gen: u64) cluster_journal.ClusterCheckpoint {
+    var cp = cluster_journal.ClusterCheckpoint{
+        .generation = gen,
+        .current_term = g_consensus.current_term,
+        .fencing_epoch = g_consensus.fencing_epoch,
+        .desired_revision = g_rsm.desired_revision,
+        .observed_revision = g_rsm.observed_revision,
+        .audit_next_seq = g_audit.next_seq,
+        .voted_for = g_consensus.voted_for orelse 0,
+        .commit_index = g_rsm.commit_index,
+        .key_epoch = g_key_epoch,
+        .sw_committed_count = g_sw_committed_count,
+        .cluster_initialized = if (g_cluster_initialized) 1 else 0,
+        .self_fenced = if (g_lease.self_fenced) 1 else 0,
+    };
+
+    var fcount: usize = 0;
+    for (&g_fences.records) |*rec| {
+        if (!rec.used or fcount >= cluster_journal.MAX_FENCED_RECORDS) continue;
+        cp.fenced_nodes[fcount] = .{
+            .node_id = rec.node_id,
+            .epoch = rec.fencing_epoch,
+        };
+        fcount += 1;
+    }
+    cp.fenced_count = @intCast(fcount);
+
+    // Copy up to MAX_AUDIT_RECORDS newest audit records in chronological order
+    var collected: [cluster_journal.MAX_AUDIT_RECORDS]cluster_journal.ClusterAuditRecord = undefined;
+    var acount: usize = 0;
+    var walk: usize = 0;
+    while (walk < cluster_journal.MAX_AUDIT_RECORDS) : (walk += 1) {
+        const idx = (g_audit.cursor + clusterd_proto.MAX_AUDIT_ENTRIES - 1 - walk) % clusterd_proto.MAX_AUDIT_ENTRIES;
+        const entry = g_audit.entries[idx];
+        if (!entry.used) break;
+        collected[acount] = .{
+            .seq = entry.seq,
+            .actor_id = entry.actor_id,
+            .target_node_id = entry.target_node_id,
+            .revision = entry.revision,
+            .action = @intFromEnum(entry.action),
+            .role = @intFromEnum(entry.role),
+            .status = @intFromEnum(entry.status),
+        };
+        acount += 1;
+    }
+    var back = acount;
+    var out_i: usize = 0;
+    while (back > 0) : (out_i += 1) {
+        back -= 1;
+        cp.audit_tail[out_i] = collected[back];
+    }
+    cp.audit_count = @intCast(acount);
+    return cp;
+}
+
+fn applyRecoveredCheckpoint(cp: cluster_journal.ClusterCheckpoint) void {
+    g_journal_gen = cp.generation;
+    if (g_mgmt_ops_dirty or g_cluster_initialized) return;
+    if (cp.current_term > g_consensus.current_term) {
+        g_consensus.current_term = cp.current_term;
+    }
+    if (cp.voted_for != 0) {
+        g_consensus.voted_for = cp.voted_for;
+    }
+    if (cp.fencing_epoch > g_consensus.fencing_epoch) {
+        g_consensus.fencing_epoch = cp.fencing_epoch;
+    }
+    if (cp.commit_index > g_rsm.commit_index) {
+        g_consensus.commit_index = cp.commit_index;
+        g_rsm.commit_index = cp.commit_index;
+        g_rsm.last_applied = cp.commit_index;
+    }
+    if (cp.desired_revision > g_rsm.desired_revision) {
+        g_rsm.desired_revision = cp.desired_revision;
+    }
+    if (cp.observed_revision > g_rsm.observed_revision) {
+        g_rsm.reconcileObserved(cp.observed_revision);
+    }
+    if (cp.key_epoch > g_key_epoch) {
+        g_key_epoch = cp.key_epoch;
+    }
+    if (cp.sw_committed_count > g_sw_committed_count) {
+        g_sw_committed_count = cp.sw_committed_count;
+    }
+    if (cp.cluster_initialized != 0) {
+        g_cluster_initialized = true;
+        if (activePeerCount() == 0) {
+            g_consensus.cluster_size = 1;
+            g_consensus.role = .leader;
+            g_consensus.leader_node_id = g_local_node_id;
+        }
+    }
+    if (cp.self_fenced != 0) {
+        g_lease.self_fenced = true;
+    }
+    const fcount = @min(@as(usize, cp.fenced_count), cluster_journal.MAX_FENCED_RECORDS);
+    for (cp.fenced_nodes[0..fcount]) |rec| {
+        if (rec.node_id != 0) {
+            g_fences.fenceNode(rec.node_id, rec.epoch, true);
+        }
+    }
+    if (cp.audit_next_seq > g_audit.next_seq) {
+        g_audit.next_seq = cp.audit_next_seq;
+    }
+    const acount = @min(@as(usize, cp.audit_count), cluster_journal.MAX_AUDIT_RECORDS);
+    for (cp.audit_tail[0..acount], 0..) |a, i| {
+        const action: clusterd_proto.MgmtAction = std.enums.fromInt(clusterd_proto.MgmtAction, a.action) orelse .get_cluster_status;
+        const role: clusterd_proto.MgmtRole = std.enums.fromInt(clusterd_proto.MgmtRole, a.role) orelse .viewer;
+        const status: clusterd_proto.MgmtStatus = std.enums.fromInt(clusterd_proto.MgmtStatus, a.status) orelse .ok;
+        g_audit.entries[i] = .{
+            .used = true,
+            .seq = a.seq,
+            .actor_id = a.actor_id,
+            .role = role,
+            .action = action,
+            .target_node_id = a.target_node_id,
+            .status = status,
+            .revision = a.revision,
+        };
+    }
+    g_audit.cursor = acount % clusterd_proto.MAX_AUDIT_ENTRIES;
+}
+
+fn handleStoragedReply(
+    bs: *const BootstrapDescriptor,
+    scratch_phys: u64,
+    scratch_va: u64,
+    token: u64,
+    recv_va: u64,
+) void {
+    const hdr: *align(1) const lib.PageHeader = @ptrFromInt(recv_va);
+    if (hdr.payload_len != lib.CONTROL_HEADER_SIZE + @sizeOf(lib.VirtioBlkResponsePayload)) return;
+    const ctrl: *align(1) const lib.ControlHeader = @ptrFromInt(recv_va + lib.DIPC_HEADER_SIZE);
+    if (ctrl.op != .virtio_blk_response) return;
+    const resp: *align(1) const lib.VirtioBlkResponsePayload = @ptrFromInt(recv_va + lib.DIPC_HEADER_SIZE + lib.CONTROL_HEADER_SIZE);
+    if (resp.vmid != storage_protocol.CLUSTER_JOURNAL_VMID or resp.head_idx != g_journal_pending_id) return;
+
+    g_journal_pending_id = 0;
+    g_journal_wait_ticks = 0;
+    if (resp.status != 0) {
+        return;
+    }
+
+    g_journal_retries = 0;
+    switch (g_journal_state) {
+        .reading_a => {
+            g_journal_state = .reading_b;
+            _ = sendClusterJournalBlk(
+                bs,
+                scratch_phys,
+                scratch_va,
+                token,
+                0,
+                partition_metadata.CLUSTER_STATE_LBA_B,
+                g_journal_b_phys,
+            );
+        },
+        .reading_b => {
+            const buf_a = lib.ptrFrom([*]const u8, JOURNAL_BUF_A_VA)[0..512];
+            const buf_b = lib.ptrFrom([*]const u8, JOURNAL_BUF_B_VA)[0..512];
+            if (cluster_journal.selectNewestValid(buf_a, buf_b)) |cp| {
+                applyRecoveredCheckpoint(cp);
+                lib.serialWrite("clusterd: durable NVMe cluster journal recovered\n");
+            } else {
+                lib.serialWrite("clusterd: no prior NVMe cluster journal; starting fresh\n");
+            }
+            g_journal_state = .ready;
+        },
+        .writing => {
+            g_journal_state = .ready;
+            lib.serialWrite("clusterd: durable NVMe cluster checkpoint flushed\n");
+        },
+        else => {},
+    }
+}
+
+fn stepClusterJournal(
+    bs: *const BootstrapDescriptor,
+    scratch_phys: u64,
+    scratch_va: u64,
+    token: u64,
+) void {
+    switch (g_journal_state) {
+        .unstarted => return,
+        .reading_a, .reading_b, .writing => {
+            g_journal_wait_ticks += 1;
+            if (g_journal_wait_ticks < JOURNAL_RETRY_TICKS) return;
+            g_journal_wait_ticks = 0;
+            g_journal_retries += 1;
+            if (g_journal_retries > JOURNAL_MAX_RETRIES) {
+                g_journal_pending_id = 0;
+                g_journal_retries = 0;
+                g_journal_state = .ready;
+                return;
+            }
+            const lba: u64 = switch (g_journal_state) {
+                .reading_a => partition_metadata.CLUSTER_STATE_LBA_A,
+                .reading_b => partition_metadata.CLUSTER_STATE_LBA_B,
+                .writing => if ((g_journal_gen & 1) == 1) partition_metadata.CLUSTER_STATE_LBA_A else partition_metadata.CLUSTER_STATE_LBA_B,
+                else => return,
+            };
+            const req_type: u32 = if (g_journal_state == .writing) @backingInt(lib.BlkReqType.write_fua) else 0;
+            const dma_phys: u64 = if (g_journal_state == .reading_b) g_journal_b_phys else g_journal_a_phys;
+            _ = sendClusterJournalBlk(bs, scratch_phys, scratch_va, token, req_type, lba, dma_phys);
+        },
+        .ready => {
+            if (!g_mgmt_ops_dirty) return;
+            g_mgmt_ops_dirty = false;
+            g_journal_gen +%= 1;
+            if (g_journal_gen == 0) g_journal_gen = 1;
+            const cp = buildCheckpointFromState(g_journal_gen);
+            const sector = cluster_journal.encodeToSector(&cp);
+            @memcpy(lib.ptrFrom([*]u8, JOURNAL_BUF_A_VA)[0..512], &sector);
+            const lba = if ((g_journal_gen & 1) == 1)
+                partition_metadata.CLUSTER_STATE_LBA_A
+            else
+                partition_metadata.CLUSTER_STATE_LBA_B;
+            g_journal_wait_ticks = 0;
+            g_journal_retries = 0;
+            g_journal_state = .writing;
+            _ = sendClusterJournalBlk(
+                bs,
+                scratch_phys,
+                scratch_va,
+                token,
+                @backingInt(lib.BlkReqType.write_fua),
+                lba,
+                g_journal_a_phys,
+            );
+        },
+    }
+}
+
 fn dispatchDipcMessage(
     bs: *const BootstrapDescriptor,
     dipc_phys: u64,
@@ -1134,6 +1903,10 @@ fn dispatchDipcMessage(
         payload_len >= lib.CONTROL_HEADER_SIZE)
     {
         handleKernelControlReply(dipc_phys, DMA_BASE_VA, token, recv_va);
+    } else if (in_header.src.endpoint == bs.reserved_storaged_endpoint and
+        payload_len >= lib.CONTROL_HEADER_SIZE)
+    {
+        handleStoragedReply(bs, dipc_phys, DMA_BASE_VA, token, recv_va);
     } else if (in_header.src.endpoint == @backingInt(lib.ReservedEndpoint.netd) or
         (payload_len >= 4 and std.mem.readInt(u32, payload_ptr[0..4], .little) == netd_proto.MAGIC))
     {
@@ -1146,21 +1919,37 @@ fn dispatchDipcMessage(
 pub export fn umain() noreturn {
     const bs: *const BootstrapDescriptor = lib.ptrFrom(*const BootstrapDescriptor, USER_BOOTSTRAP_VADDR);
     const token = bs.capability_token;
+    g_mgmt_key = cluster_keys.deriveMgmtKey(build_options.cluster_secret);
+    g_enroll_key = cluster_keys.deriveEnrollmentKey(build_options.cluster_secret);
 
     lib.serialWrite("clusterd: starting\n");
     _ = lib.syscall(SYS_REGISTER, 0, EP_CLUSTERD, token);
     lib.serialWrite("clusterd: registered at endpoint 7\n");
 
-    const dipc_phys = lib.syscall(SYS_ALLOC_DMA, 1, 0, token);
+    const dipc_phys = lib.syscall(SYS_ALLOC_DMA, 3, 0, token);
     if (dipc_phys == 0) {
         lib.serialWrite("clusterd: DMA alloc failed\n");
         while (true) asm volatile ("pause");
     }
+    g_journal_a_phys = dipc_phys + 1 * lib.PAGE_SIZE;
+    g_journal_b_phys = dipc_phys + 2 * lib.PAGE_SIZE;
 
     // Initialize to loopback so isLoopback() guards fire correctly until we
     // receive a real link-local address via node_addr_reply from netd.
     g_local_node = lib.Ipv6Addr.loopback();
     seedLocalResources();
+
+    // Initiate non-blocking NVMe cluster journal recovery read (Slot A -> Slot B).
+    g_journal_state = .reading_a;
+    _ = sendClusterJournalBlk(
+        bs,
+        dipc_phys,
+        DMA_BASE_VA,
+        token,
+        0,
+        partition_metadata.CLUSTER_STATE_LBA_A,
+        g_journal_a_phys,
+    );
 
     // Send initial query to netd immediately
     _ = sendNetdMessage(dipc_phys, DMA_BASE_VA, token, .get_node_addr, &[_]u8{});
@@ -1193,6 +1982,7 @@ pub export fn umain() noreturn {
         }
 
         g_consensus_ticks +%= 1;
+        stepClusterJournal(bs, dipc_phys, DMA_BASE_VA, token);
         if (!isLoopback(g_local_node) and g_local_node.bytes[0] != 0xff) {
             // Active mutual signed enrollment & monotonic heartbeat loop
             for (&g_peers) |*p| {
@@ -1209,7 +1999,7 @@ pub export fn umain() noreturn {
                             .genesis_hash = @splat(0x43),
                             .public_key = @splat(0x50),
                             .signature = clusterd_proto.computeAuthSignature(
-                                CLUSTER_MGMT_SECRET,
+                                &g_enroll_key,
                                 epoch,
                                 g_auth_seq,
                                 g_local_node_id,
@@ -1227,7 +2017,7 @@ pub export fn umain() noreturn {
                         .seq = g_auth_seq,
                         .timestamp = g_consensus_ticks,
                         .signature = clusterd_proto.computeAuthSignature(
-                            CLUSTER_MGMT_SECRET,
+                            &g_enroll_key,
                             epoch,
                             g_auth_seq,
                             g_local_node_id,
@@ -1275,7 +2065,9 @@ pub export fn umain() noreturn {
                     }
                 }
             } else if (g_consensus.role == .leader) {
-                if (g_lease.tickLeader(&g_consensus)) {
+                if (g_consensus.cluster_size <= 1 and activePeerCount() == 0) {
+                    g_lease.onQuorumAck();
+                } else if (g_lease.tickLeader(&g_consensus)) {
                     sendStorageFence(dipc_phys, DMA_BASE_VA, token, g_consensus.fencing_epoch);
                     lib.serialWrite("clusterd: leader lease expired; self-fenced and quarantined\n");
                 } else if (g_consensus_ticks % 60 == 0) {
@@ -1340,6 +2132,34 @@ pub export fn umain() noreturn {
                         _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .sw_extent_prepare, std.mem.asBytes(&prep));
                         break;
                     }
+                } else if (g_sw_replicated and g_sw_commit_resends < 5 and g_consensus_ticks % 60 == 0) {
+                    g_sw_commit_resends += 1;
+                    _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, g_sw_last_commit_target, .sw_extent_commit, std.mem.asBytes(&g_sw_last_commit));
+                }
+            }
+
+            if (g_http_listening and !g_http_probe_verified and g_consensus.commit_index >= 1) {
+                if (!g_http_probe_sent or g_http_probe_ticks % 400 == 0) {
+                    for (&g_peers) |*p| {
+                        if (!p.used or !p.authenticated or p.fenced or p.node_id == 0) continue;
+                        if (g_local_node_id < p.node_id) {
+                            const conn = netd_proto.TcpConnectPayload{
+                                .remote_ip = p.node.bytes,
+                                .remote_port = http_mgmt.MGMT_HTTP_PORT,
+                                .local_port = 0,
+                            };
+                            if (sendNetdMessage(dipc_phys, DMA_BASE_VA, token, .tcp_connect, std.mem.asBytes(&conn))) {
+                                if (!g_http_probe_sent) {
+                                    lib.serialWrite("clusterd: initiating live HTTP/TCP 8080 check to peer\n");
+                                }
+                                g_http_probe_sent = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (g_http_probe_sent) {
+                    g_http_probe_ticks +%= 1;
                 }
             }
         }

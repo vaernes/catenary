@@ -3,11 +3,13 @@
 /// Syscall ABI used here: rax=op, rbx=arg0, rdx=arg1, r8=token.
 /// This matches the kernel's lib.syscallIsr bridge exactly.
 const std = @import("std");
+const build_options = @import("build_options");
 const lib = @import("lib.zig");
 const netd_proto = @import("protocols/netd_protocol.zig");
 const tcp = @import("protocols/tcp.zig");
 const virtual_switch = @import("protocols/virtual_switch.zig");
 const net_overlay = @import("protocols/net_overlay.zig");
+const cluster_keys = @import("protocols/cluster_keys.zig");
 
 // ---------------------------------------------------------------------------
 // Low-level I/O helpers
@@ -220,7 +222,7 @@ const DIPC_HEADER_SIZE: usize = lib.DIPC_HEADER_SIZE;
 const DIPC_UDP_PORT: u16 = 0x4450; // 'DP' – custom port for DIPC-over-UDP
 const OVERLAY_UDP_PORT: u16 = 47890;
 const OVERLAY_CLUSTER_ID: u64 = 1;
-const OVERLAY_CLUSTER_PSK = "catenary-live-overlay-psk-v1";
+var g_overlay_psk: [32]u8 = @splat(0);
 const OVERLAY_SEGMENT_DEFAULT: u64 = 1;
 const IPV6_ALL_NODES_MULTICAST: [16]u8 = .{ 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 
@@ -244,7 +246,18 @@ var g_kernel_control_endpoint: u64 = 0;
 var g_tx_lock: bool = false;
 var g_tcp_lock: bool = false;
 var g_overlay_lock: bool = false;
+var g_switch_lock: bool = false;
 var g_virtual_switch: virtual_switch.Switch = .{};
+
+fn acquireSwitchLock() void {
+    while (@atomicRmw(bool, &g_switch_lock, .Xchg, true, .seq_cst)) {
+        asm volatile ("pause");
+    }
+}
+
+fn releaseSwitchLock() void {
+    @atomicStore(bool, &g_switch_lock, false, .seq_cst);
+}
 
 const OverlayPeerSlot = struct {
     used: bool = false,
@@ -253,12 +266,18 @@ const OverlayPeerSlot = struct {
     session: net_overlay.OverlaySession = .{ .session_key = @splat(0) },
 };
 var g_overlay_peers: [PEER_TABLE_SIZE]OverlayPeerSlot = @splat(.{});
+var g_flow_table: net_overlay.FlowTable = .{};
+var g_fragment_guard: net_overlay.FragmentGuard = .{};
+var g_policy_convergence: net_overlay.PolicyConvergenceTracker = .{};
 var g_overlay_tx_wire: [2048]u8 = @splat(0);
 var g_overlay_tx_eth: [2048]u8 = @splat(0);
 var g_overlay_rx_plain: [2048]u8 = @splat(0);
+var g_overlay_rx_deliver: [2048]u8 = @splat(0);
 var g_overlay_tx_sent: u64 = 0;
 var g_overlay_rx_verified: u64 = 0;
 var g_overlay_rx_drops: u64 = 0;
+var g_overlay_guest_encap: u64 = 0;
+var g_overlay_guest_deliver: u64 = 0;
 
 fn acquireOverlayLock() void {
     while (@atomicRmw(bool, &g_overlay_lock, .Xchg, true, .seq_cst)) {
@@ -283,7 +302,7 @@ fn ensureOverlayPeerLocked(peer_ip: *const [16]u8) ?*OverlayPeerSlot {
                 .peer_ip = peer_ip.*,
                 .peer_node_id = peer_id,
                 .session = net_overlay.OverlaySession.init(
-                    OVERLAY_CLUSTER_PSK,
+                    &g_overlay_psk,
                     OVERLAY_CLUSTER_ID,
                     local_id,
                     peer_id,
@@ -660,8 +679,8 @@ fn microvmIdFromTxEndpoint(endpoint: u64) ?u32 {
     return @intCast(vmid);
 }
 
-fn sendGuestFrameToMicrovm(vmid: u32, frame: []const u8) void {
-    if (frame.len < 14 or frame.len > lib.MAX_VIRTIO_NET_FRAME_SIZE) return;
+fn sendGuestFrameToMicrovmWithOutbox(vmid: u32, frame: []const u8, outbox_phys: u64, outbox_va: u64) void {
+    if (outbox_phys == 0 or frame.len < 14 or frame.len > lib.MAX_VIRTIO_NET_FRAME_SIZE) return;
 
     var payload: [@sizeOf(lib.VirtioNetIngressPayload) + lib.MAX_VIRTIO_NET_FRAME_SIZE]u8 = undefined;
     const header: *align(1) lib.VirtioNetIngressPayload = @ptrCast(&payload);
@@ -671,12 +690,20 @@ fn sendGuestFrameToMicrovm(vmid: u32, frame: []const u8) void {
     const bs: *const BootstrapDescriptor = lib.ptrFrom(*const BootstrapDescriptor, USER_BOOTSTRAP_VADDR);
     lib.sendControl(
         bs,
-        g_tx_control_outbox_phys,
-        TX_CONTROL_OUTBOX_VA,
+        outbox_phys,
+        outbox_va,
         g_token,
         .virtio_net_ingress,
         payload[0 .. @sizeOf(lib.VirtioNetIngressPayload) + frame.len],
     );
+}
+
+fn sendGuestFrameToMicrovm(vmid: u32, frame: []const u8) void {
+    sendGuestFrameToMicrovmWithOutbox(vmid, frame, g_tx_control_outbox_phys, TX_CONTROL_OUTBOX_VA);
+}
+
+fn sendGuestFrameToMicrovmRx(vmid: u32, frame: []const u8) void {
+    sendGuestFrameToMicrovmWithOutbox(vmid, frame, g_rx_control_outbox_phys, RX_CONTROL_OUTBOX_VA);
 }
 
 fn sendSwitchConfigAck(
@@ -811,7 +838,16 @@ fn handleSwitchConfig(
                 return;
             }
             const request: *align(1) const netd_proto.SwitchPortAttachPayload = @ptrFromInt(payload_va);
+            acquireSwitchLock();
             const ack = applySwitchPortAttach(&g_virtual_switch, request);
+            releaseSwitchLock();
+            if (ack.status == .ok) {
+                acquireOverlayLock();
+                _ = g_flow_table.revokeForAttachment(ack.vmid, ack.generation);
+                g_policy_convergence.commitRevision(ack.policy_revision);
+                _ = g_policy_convergence.updateAttachment(ack.vmid, @as(u32, g_our_ipv6[15]), ack.policy_revision, false, true, true) catch {};
+                releaseOverlayLock();
+            }
             sendSwitchConfigAck(
                 page_hdr,
                 op,
@@ -827,7 +863,14 @@ fn handleSwitchConfig(
                 return;
             }
             const request: *align(1) const netd_proto.SwitchPortDetachPayload = @ptrFromInt(payload_va);
+            acquireSwitchLock();
             const detached = g_virtual_switch.detach(request.vmid, request.generation);
+            releaseSwitchLock();
+            if (detached) {
+                acquireOverlayLock();
+                _ = g_flow_table.revokeForAttachment(request.vmid, 0);
+                releaseOverlayLock();
+            }
             sendSwitchConfigAck(
                 page_hdr,
                 op,
@@ -843,7 +886,16 @@ fn handleSwitchConfig(
                 return;
             }
             const request: *align(1) const netd_proto.SwitchBindingsReplacePayload = @ptrFromInt(payload_va);
+            acquireSwitchLock();
             const ack = applySwitchBindings(&g_virtual_switch, request);
+            releaseSwitchLock();
+            if (ack.status == .ok) {
+                acquireOverlayLock();
+                _ = g_flow_table.revokePortFlows(ack.vmid);
+                g_policy_convergence.commitRevision(ack.policy_revision);
+                _ = g_policy_convergence.updateAttachment(ack.vmid, @as(u32, g_our_ipv6[15]), ack.policy_revision, false, true, true) catch {};
+                releaseOverlayLock();
+            }
             _ = sendLocalSwitchMessage(&page_hdr.src.node.bytes, page_hdr.src.endpoint, .switch_bindings_ack, std.mem.asBytes(&ack));
         },
         .switch_rule_update => {
@@ -852,7 +904,16 @@ fn handleSwitchConfig(
                 return;
             }
             const request: *align(1) const netd_proto.SwitchRuleUpdatePayload = @ptrFromInt(payload_va);
+            acquireSwitchLock();
             const ack = applySwitchRuleUpdate(&g_virtual_switch, request);
+            releaseSwitchLock();
+            if (ack.status == .ok) {
+                acquireOverlayLock();
+                _ = g_flow_table.revokePortFlows(ack.vmid);
+                g_policy_convergence.commitRevision(ack.policy_revision);
+                _ = g_policy_convergence.updateAttachment(ack.vmid, @as(u32, g_our_ipv6[15]), ack.policy_revision, false, true, true) catch {};
+                releaseOverlayLock();
+            }
             _ = sendLocalSwitchMessage(&page_hdr.src.node.bytes, page_hdr.src.endpoint, .switch_rule_ack, std.mem.asBytes(&ack));
             lib.serialWrite(if (ack.status == .ok) "netd: vswitch rule updated\n" else "netd: vswitch rule rejected\n");
         },
@@ -905,12 +966,21 @@ fn handleSwitchConfig(
                 };
             }
 
+            acquireSwitchLock();
             const revision = g_virtual_switch.replacePolicy(
                 request.vmid,
                 request.generation,
                 request.expected_revision,
                 policy,
             );
+            releaseSwitchLock();
+            if (revision) |rev| {
+                acquireOverlayLock();
+                _ = g_flow_table.revokePortFlows(request.vmid);
+                g_policy_convergence.commitRevision(rev);
+                _ = g_policy_convergence.updateAttachment(request.vmid, @as(u32, g_our_ipv6[15]), rev, false, true, true) catch {};
+                releaseOverlayLock();
+            }
             sendSwitchConfigAck(
                 page_hdr,
                 op,
@@ -936,14 +1006,57 @@ fn vswitchShouldLog(slot: usize) bool {
 
 fn handleGuestFrame(page_hdr: *align(1) const lib.PageHeader, frame: []const u8) void {
     const vmid = microvmIdFromTxEndpoint(page_hdr.src.endpoint) orelse return;
-    const generation = g_virtual_switch.currentGeneration(vmid) orelse return;
+    acquireSwitchLock();
+    const generation = g_virtual_switch.currentGeneration(vmid) orelse {
+        releaseSwitchLock();
+        return;
+    };
     const decision = g_virtual_switch.decideCounted(vmid, generation, frame);
+    var egress_allow: ?virtual_switch.OverlayEgressAllow = null;
+    if (decision.count == 0 and decision.drop_reason == .no_eligible_destination) {
+        switch (g_virtual_switch.validateEgressForOverlay(vmid, generation, frame)) {
+            .allow => |allow| egress_allow = allow,
+            .deny => {},
+        }
+    }
+    const drop_total = g_virtual_switch.counters.drops[@intFromEnum(decision.drop_reason)];
+    releaseSwitchLock();
+
     var line: [112]u8 = undefined;
     if (decision.count == 0) {
+        if (egress_allow) |allow| {
+            var frag_ok = false;
+            acquireOverlayLock();
+            if (g_fragment_guard.inspectFrame(frame) == .allow) {
+                frag_ok = true;
+                if (!allow.is_bootstrap) {
+                    if (net_overlay.extractFlowKey(frame)) |fkey| {
+                        g_flow_table.insertFlow(fkey, vmid, generation, 0, 0, allow.policy_revision) catch {};
+                    }
+                }
+            }
+            releaseOverlayLock();
+            if (frag_ok) {
+                var forwarded_remote = false;
+                for (&g_peer_table) |*peer| {
+                    if (!peer.valid or isLocalNode(&peer.node_addr)) continue;
+                    if (sendOverlayFrameToPeer(&peer.node_addr, allow.segment, vmid, generation, allow.policy_revision, frame)) {
+                        forwarded_remote = true;
+                    }
+                }
+                if (forwarded_remote) {
+                    g_overlay_guest_encap += 1;
+                    if (g_overlay_guest_encap <= 8 or std.math.isPowerOfTwo(g_overlay_guest_encap)) {
+                        lib.serialWrite("netd: guest frame encapsulated onto cross-node overlay\n");
+                    }
+                    return;
+                }
+            }
+        }
         const reason = @intFromEnum(decision.drop_reason);
         if (vswitchShouldLog(reason)) {
             const text = std.fmt.bufPrint(&line, "netd: vswitch drop vm{d} {s} total={d}\n", .{
-                vmid, @tagName(decision.drop_reason), g_virtual_switch.counters.drops[reason],
+                vmid, @tagName(decision.drop_reason), drop_total,
             }) catch return;
             lib.serialWrite(text);
         }
@@ -1151,7 +1264,7 @@ fn handleLocalNetdMessage(page_hdr: *align(1) const lib.PageHeader, recv_va: u64
                 if (!slot.used) continue;
                 slot.session.session_epoch +%= 1;
                 slot.session.session_key = net_overlay.deriveSessionKey(
-                    OVERLAY_CLUSTER_PSK,
+                    &g_overlay_psk,
                     OVERLAY_CLUSTER_ID,
                     @as(u32, g_our_ipv6[15]),
                     slot.peer_node_id,
@@ -1753,13 +1866,15 @@ fn handleTcpConnect(page_hdr: *align(1) const lib.PageHeader, payload_va: u64, p
 
     if (lookupNeighbor(&sock.remote_ip)) |mac| {
         @memcpy(&sock.remote_mac, &mac);
+    } else if (findPeer(&sock.remote_ip)) |peer_entry| {
+        if (!isZeroMac(&peer_entry.mac)) {
+            @memcpy(&sock.remote_mac, &peer_entry.mac);
+        } else {
+            @memset(&sock.remote_mac, 0xFF);
+        }
     } else {
-        @memcpy(&sock.remote_mac, &[_]u8{ 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 });
+        @memset(&sock.remote_mac, 0xFF);
     }
-
-    ack.socket_id = sock.id;
-    ack.status = 0;
-    ack.local_port = lport;
 
     sendTcpSegment(
         &sock.remote_mac,
@@ -1772,14 +1887,11 @@ fn handleTcpConnect(page_hdr: *align(1) const lib.PageHeader, payload_va: u64, p
         sock.rcv_wnd,
         &[_]u8{},
     );
-
-    _ = sendNetdMessageTx(&page_hdr.src.node.bytes, page_hdr.src.endpoint, .tcp_connect_ack, std.mem.asBytes(&ack));
 }
 
 fn handleTcpSend(page_hdr: *align(1) const lib.PageHeader, payload_va: u64, payload_len: usize) void {
     acquireTcpLock();
     defer releaseTcpLock();
-    _ = page_hdr;
     if (payload_len < @sizeOf(netd_proto.TcpSendPayload)) return;
     const req: *align(1) const netd_proto.TcpSendPayload = @ptrFromInt(payload_va);
     const data_len = @as(usize, req.data_len);
@@ -1788,6 +1900,7 @@ fn handleTcpSend(page_hdr: *align(1) const lib.PageHeader, payload_va: u64, payl
     const data: [*]const u8 = @ptrFromInt(data_offset);
 
     const sock = findTcpSocketById(req.socket_id) orelse return;
+    if (sock.owner_endpoint != page_hdr.src.endpoint) return;
     if (sock.state != .established and sock.state != .close_wait) return;
 
     sendTcpSegment(
@@ -1807,11 +1920,11 @@ fn handleTcpSend(page_hdr: *align(1) const lib.PageHeader, payload_va: u64, payl
 fn handleTcpClose(page_hdr: *align(1) const lib.PageHeader, payload_va: u64, payload_len: usize) void {
     acquireTcpLock();
     defer releaseTcpLock();
-    _ = page_hdr;
     if (payload_len < @sizeOf(netd_proto.TcpClosePayload)) return;
     const req: *align(1) const netd_proto.TcpClosePayload = @ptrFromInt(payload_va);
 
     const sock = findTcpSocketById(req.socket_id) orelse return;
+    if (sock.owner_endpoint != page_hdr.src.endpoint) return;
 
     if (sock.state == .established) {
         sendTcpSegment(
@@ -1934,6 +2047,28 @@ fn handleTcpFrame(f: []const u8, frame_len: usize, token: u64) void {
                 if (flags & tcp.Flags.ACK != 0) {
                     sock.snd_una = ack_num;
                     sock.state = .established;
+                    if (payload.len > 0 and seq_num == sock.rcv_nxt) {
+                        sock.rcv_nxt +%= @as(u32, @intCast(payload.len));
+                        const copy_len = @min(payload.len, sock.rx_buf.len - sock.rx_len);
+                        if (copy_len > 0) {
+                            @memcpy(sock.rx_buf[sock.rx_len .. sock.rx_len + copy_len], payload[0..copy_len]);
+                            sock.rx_len += copy_len;
+                        }
+                        sendTcpSegment(
+                            &sock.remote_mac,
+                            &sock.remote_ip,
+                            sock.local_port,
+                            sock.remote_port,
+                            sock.snd_nxt,
+                            sock.rcv_nxt,
+                            tcp.Flags.ACK,
+                            sock.rcv_wnd,
+                            &[_]u8{},
+                        );
+                        if (sock.owner_endpoint != 0 and copy_len > 0) {
+                            sendTcpRecvToOwner(sock, payload[0..copy_len]);
+                        }
+                    }
                 }
             },
             .established => {
@@ -2195,27 +2330,98 @@ fn handleFrame(frame_va: u64, frame_len: u32, token: u64) void {
                 if (!isRemoteDipcSource(src_ip, &g_our_ipv6) or udp_len > payload_len or
                     @as(usize, frame_len) < 54 + @as(usize, udp_len)) return;
                 const udp_payload_len = @as(usize, udp_len - 8);
+                if (udp_payload_len < @sizeOf(net_overlay.OverlayHeader)) return;
                 const udp_payload = f[62 .. 62 + udp_payload_len];
+                var ovl_hdr: net_overlay.OverlayHeader = undefined;
+                @memcpy(std.mem.asBytes(&ovl_hdr), udp_payload[0..@sizeOf(net_overlay.OverlayHeader)]);
+
+                var deliver_len: usize = 0;
+                var deliver_seg: u64 = 0;
+                var is_guest_frame = false;
+
                 acquireOverlayLock();
-                defer releaseOverlayLock();
-                const slot = ensureOverlayPeerLocked(src_ip) orelse return;
-                if (slot.session.decapsulate(
-                    OVERLAY_CLUSTER_ID,
-                    slot.peer_node_id,
-                    OVERLAY_SEGMENT_DEFAULT,
-                    1,
-                    1,
-                    udp_payload,
-                    &g_overlay_rx_plain,
-                )) |_| {
-                    g_overlay_rx_verified += 1;
-                    if (g_overlay_rx_verified <= 8 or std.math.isPowerOfTwo(g_overlay_rx_verified)) {
-                        lib.serialWrite("netd: overlay AEAD frame verified and decapsulated\n");
+                const slot_opt = ensureOverlayPeerLocked(src_ip);
+                if (slot_opt) |slot| {
+                    if (ovl_hdr.cluster_id == OVERLAY_CLUSTER_ID and
+                        ovl_hdr.src_node_id == slot.peer_node_id and
+                        ovl_hdr.segment_id != 0 and
+                        ovl_hdr.src_port_id != 0 and
+                        ovl_hdr.attachment_gen != 0)
+                    {
+                        if (slot.session.decapsulate(
+                            OVERLAY_CLUSTER_ID,
+                            slot.peer_node_id,
+                            ovl_hdr.segment_id,
+                            ovl_hdr.src_port_id,
+                            ovl_hdr.attachment_gen,
+                            udp_payload,
+                            &g_overlay_rx_plain,
+                        )) |dec| {
+                            g_overlay_rx_verified += 1;
+                            if (g_overlay_rx_verified <= 8 or std.math.isPowerOfTwo(g_overlay_rx_verified)) {
+                                lib.serialWrite("netd: overlay AEAD frame verified and decapsulated\n");
+                            }
+                            if (dec.frame_len >= 14 and dec.frame_len <= g_overlay_rx_deliver.len) {
+                                const eth = be16(g_overlay_rx_plain[12..14]);
+                                if (eth == 0x0800 or eth == 0x0806 or eth == 0x86DD) {
+                                    if (g_fragment_guard.inspectFrame(g_overlay_rx_plain[0..dec.frame_len]) == .allow) {
+                                        @memcpy(g_overlay_rx_deliver[0..dec.frame_len], g_overlay_rx_plain[0..dec.frame_len]);
+                                        deliver_len = dec.frame_len;
+                                        deliver_seg = dec.header.segment_id;
+                                        is_guest_frame = true;
+                                    }
+                                }
+                            }
+                        } else |_| {
+                            g_overlay_rx_drops += 1;
+                            if (g_overlay_rx_drops <= 8 or std.math.isPowerOfTwo(g_overlay_rx_drops)) {
+                                lib.serialWrite("netd: overlay AEAD/replay drop\n");
+                            }
+                        }
+                    } else {
+                        g_overlay_rx_drops += 1;
                     }
-                } else |_| {
-                    g_overlay_rx_drops += 1;
-                    if (g_overlay_rx_drops <= 8 or std.math.isPowerOfTwo(g_overlay_rx_drops)) {
-                        lib.serialWrite("netd: overlay AEAD/replay drop\n");
+                }
+                releaseOverlayLock();
+
+                if (is_guest_frame and deliver_len >= 14) {
+                    const plain_frame = g_overlay_rx_deliver[0..deliver_len];
+                    acquireSwitchLock();
+                    var ing_decision = g_virtual_switch.decideRemoteIngress(deliver_seg, plain_frame, false);
+                    var cand_port_id: u32 = 0;
+                    var cand_gen: u64 = 0;
+                    var cand_rev: u64 = 0;
+                    if (ing_decision.count == 0) {
+                        for (&g_virtual_switch.ports) |*p| {
+                            if (p.active and p.config.segment == deliver_seg and std.mem.eql(u8, &p.config.mac, plain_frame[0..6])) {
+                                cand_port_id = p.config.id;
+                                cand_gen = p.generation;
+                                cand_rev = p.policy_revision;
+                                break;
+                            }
+                        }
+                    }
+                    releaseSwitchLock();
+
+                    if (ing_decision.count == 0 and cand_port_id != 0) {
+                        if (net_overlay.extractFlowKey(plain_frame)) |reply_key| {
+                            acquireOverlayLock();
+                            const stateful_hit = g_flow_table.matchRemoteReturnForPort(reply_key, cand_port_id, cand_gen, cand_rev);
+                            releaseOverlayLock();
+                            if (stateful_hit) {
+                                acquireSwitchLock();
+                                ing_decision = g_virtual_switch.decideRemoteIngress(deliver_seg, plain_frame, true);
+                                releaseSwitchLock();
+                            }
+                        }
+                    }
+
+                    for (ing_decision.deliveries[0..ing_decision.count]) |delivery| {
+                        g_overlay_guest_deliver += 1;
+                        if (g_overlay_guest_deliver <= 8 or std.math.isPowerOfTwo(g_overlay_guest_deliver)) {
+                            lib.serialWrite("netd: overlay guest frame delivered to local MicroVM\n");
+                        }
+                        sendGuestFrameToMicrovmRx(delivery.port_id, plain_frame);
                     }
                 }
             }
@@ -2296,6 +2502,7 @@ pub export fn umain() noreturn {
     g_token = bs.capability_token;
     const token = bs.capability_token;
     g_kernel_control_endpoint = bs.reserved_kernel_control_endpoint;
+    g_overlay_psk = cluster_keys.deriveOverlayPsk(build_options.cluster_secret);
 
     lib.serialWrite("netd: starting\n");
     initTcpStack();

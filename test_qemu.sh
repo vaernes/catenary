@@ -164,6 +164,26 @@ case "${SMOKE_PROFILE}" in
         DEFAULT_VMX_EPT_PATTERNS="VMX: initialized EPT root for VM 1"
         DEFAULT_VMX_LINUX_PATTERNS="VMX: launching VM 1 on core 0"
         ;;
+    phase22)
+        if [ "${SMP:-2}" -lt 2 ]; then
+            SMP=2
+        fi
+        DEFAULT_TIMEOUT_SECS=180
+        DEFAULT_ZIG_BUILD_ARGS="-Dserial_syscall_keepalive=false -Dvmm_active=true -Dvmm_launch_linux=false"
+        DEFAULT_CORE_PATTERNS="booting...;smp: AP core;selftest: PASS paging.canonical;Timer initialized.;inputd: registered at endpoint 8;windowd: registered at endpoint 9;[UI] Cluster pane opened;[UI] Cluster mgmt status=forbidden;[UI] Cluster role=cluster_admin;clusterd: cluster genesis initialized via ManagementPlane;[UI] Cluster mgmt status=ok;clusterd: cluster key rotated via ManagementPlane;netd: overlay_rekey epoch rotated"
+        DEFAULT_VMX_EPT_PATTERNS=""
+        DEFAULT_VMX_LINUX_PATTERNS=""
+        ;;
+    phase24)
+        if [ "${SMP:-2}" -lt 2 ]; then
+            SMP=2
+        fi
+        DEFAULT_TIMEOUT_SECS=180
+        DEFAULT_ZIG_BUILD_ARGS="-Dserial_syscall_keepalive=false -Dvmm_active=true -Dvmm_launch_linux=false"
+        DEFAULT_CORE_PATTERNS="booting...;smp: AP core;selftest: PASS paging.canonical;Timer initialized.;inputd: registered at endpoint 8;windowd: registered at endpoint 9;clusterd: no prior NVMe cluster journal; starting fresh;clusterd: cluster genesis initialized via ManagementPlane;clusterd: cluster key rotated via ManagementPlane;clusterd: durable NVMe cluster checkpoint flushed"
+        DEFAULT_VMX_EPT_PATTERNS=""
+        DEFAULT_VMX_LINUX_PATTERNS=""
+        ;;
     no-nvme)
         NVME_DEVICE_ARGS=()
         DEFAULT_CORE_PATTERNS="booting...;selftest: PASS paging.canonical;Timer initialized.;storaged: no NVMe found; block requests will fail;containerd: block I/O FAILED"
@@ -979,6 +999,54 @@ s.close()
 '
 }
 
+inject_ui_phase22_keys() {
+    python3 -c '
+import socket, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect("/tmp/catenary_qemu_mon.sock")
+time.sleep(0.2)
+
+def send_keys(keys, delay=0.12):
+    for k in keys:
+        s.sendall(f"sendkey {k}\n".encode())
+        time.sleep(delay)
+
+def wait_for(marker, count=1, timeout=45):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with open("qemu_serial.log", "r", errors="replace") as log:
+            if log.read().count(marker) >= count:
+                return
+        time.sleep(0.25)
+    raise SystemExit(f"Missing Phase 22 milestone ({count}x): {marker}")
+
+# 1. Open Cluster Setup & Operations pane [F9]
+send_keys(["f9"], 0.2)
+wait_for("[UI] Cluster pane opened", 1, 30)
+
+# 2. Verify RBAC denies genesis when role=viewer
+send_keys(["g"], 0.2)
+wait_for("[UI] Cluster mgmt status=forbidden", 1, 30)
+
+# 3. Switch RBAC role viewer -> operator -> cluster_admin
+send_keys(["r"], 0.2)
+wait_for("[UI] Cluster role=operator", 1, 30)
+send_keys(["r"], 0.2)
+wait_for("[UI] Cluster role=cluster_admin", 1, 30)
+
+# 4. Initialize cluster genesis via ManagementPlane
+send_keys(["g"], 0.2)
+wait_for("[UI] Cluster mgmt status=ok", 1, 30)
+
+# 5. Rotate cluster key (propagates overlay_rekey to netd)
+send_keys(["k"], 0.2)
+wait_for("[UI] Cluster mgmt status=ok", 2, 30)
+
+s.close()
+'
+}
+
 echo "[+] Waiting for all milestones (timeout ${TIMEOUT_SECS}s)..."
 ok=0
 required_patterns=()
@@ -1090,6 +1158,13 @@ for ((i=0; i<${TIMEOUT_SECS}; i++)); do
                 ui_keys_injected=1
             fi
         fi
+        if { [ "${SMOKE_PROFILE}" = "phase22" ] || [ "${SMOKE_PROFILE}" = "phase24" ]; } && [ "${ui_keys_injected}" -eq 0 ]; then
+            if pattern_seen "windowd: registered at endpoint 9" && pattern_seen "inputd: registered at endpoint 8" && pattern_seen "clusterd: registered at endpoint 7"; then
+                echo "[+] Injecting Phase 22/24 Cluster Setup & Operations Keystrokes via QEMU monitor..."
+                inject_ui_phase22_keys
+                ui_keys_injected=1
+            fi
+        fi
         all_found=1
         for p in "${required_patterns[@]}"; do
             if [ -z "${p}" ]; then
@@ -1133,6 +1208,43 @@ echo "[+] Serial log (tail):"
 tail -n 200 qemu_serial.log || true
 
 if [ "${ok}" -eq 1 ]; then
+    if [ "${SMOKE_PROFILE}" = "phase24" ]; then
+        echo "[+] Phase 24 Boot 1 checkpoint flushed; power-cycling QEMU to verify NVMe journal recovery on Boot 2..."
+        if [ -f qemu.pid ]; then
+            kill "$(cat qemu.pid)" >/dev/null 2>&1 || true
+            sleep 1
+        fi
+        rm -f qemu_serial.log qemu.pid /tmp/catenary_qemu_mon.sock
+        GTK_PATH= qemu-system-x86_64 \
+            -M q35 -m 1G \
+            -cpu "${CPU}" -accel "${ACCEL}" \
+            -smp "${SMP:-2}" \
+            -cdrom catenary.iso -boot d \
+            -chardev file,id=s0,path=qemu_serial.log \
+            -serial chardev:s0 \
+            -monitor unix:/tmp/catenary_qemu_mon.sock,server,nowait \
+            -display none \
+            -pidfile qemu.pid \
+            -no-reboot \
+            -daemonize \
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0,romfile= \
+            "${NVME_DEVICE_ARGS[@]}"
+
+        boot2_ok=0
+        for ((j=0; j<60; j++)); do
+            if [ -f qemu_serial.log ] && pattern_seen "clusterd: durable NVMe cluster journal recovered"; then
+                boot2_ok=1
+                break
+            fi
+            sleep 1
+        done
+        echo "[+] Boot 2 Serial log (tail):"
+        tail -n 60 qemu_serial.log || true
+        if [ "${boot2_ok}" -ne 1 ]; then
+            echo "[!] SMOKE FAIL: Phase 24 Boot 2 did not recover NVMe cluster journal"
+            exit 1
+        fi
+    fi
     if [ "${CORRUPT_METADATA}" -eq 1 ] &&
         grep -Eq "containerd: (smoke block WRITE SUCCESS!|partition header write requested)" qemu_serial.log; then
         echo "[!] SMOKE FAIL: storage writes continued after corrupt metadata"

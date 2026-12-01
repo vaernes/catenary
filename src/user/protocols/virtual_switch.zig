@@ -92,6 +92,23 @@ pub const Decision = struct {
     drop_reason: DropReason = .none,
 };
 
+pub const OverlayEgressAllow = struct {
+    segment: SegmentId,
+    policy_revision: u64,
+    is_bootstrap: bool,
+    ip_version: u8,
+    protocol: u8,
+    src_ip: [16]u8,
+    dst_ip: [16]u8,
+    src_port: u16,
+    dst_port: u16,
+};
+
+pub const OverlayEgressDecision = union(enum) {
+    allow: OverlayEgressAllow,
+    deny: DropReason,
+};
+
 const Port = struct {
     active: bool = false,
     generation: AttachmentGeneration = 0,
@@ -108,6 +125,7 @@ const ParsedFrame = struct {
     source_ip: [16]u8,
     destination_ip: [16]u8,
     protocol: u8,
+    source_port: u16 = 0,
     destination_port: u16,
     kind: FrameKind = .transport,
     /// ARP target protocol address or NDP target address (IPv4 uses the first 4 bytes).
@@ -311,6 +329,132 @@ pub const Switch = struct {
         return port.generation;
     }
 
+    pub fn validateEgressForOverlay(
+        self: *const Switch,
+        source_id: PortId,
+        source_generation: AttachmentGeneration,
+        frame: []const u8,
+    ) OverlayEgressDecision {
+        const source = self.findPortConst(source_id) orelse return .{ .deny = .unknown_source };
+        if (source.generation != source_generation) return .{ .deny = .stale_generation };
+        const parsed = parseFrame(frame) orelse return .{ .deny = .malformed_frame };
+        if (!std.mem.eql(u8, frame[6..12], &source.config.mac)) return .{ .deny = .spoofed_mac };
+
+        if (parsed.kind != .transport) {
+            if (validateBootstrapSource(&source.config, parsed)) |deny_reason| {
+                return .{ .deny = deny_reason };
+            }
+            return .{ .allow = .{
+                .segment = source.config.segment,
+                .policy_revision = source.policy_revision,
+                .is_bootstrap = true,
+                .ip_version = @intFromEnum(parsed.ip_version),
+                .protocol = parsed.protocol,
+                .src_ip = parsed.source_ip,
+                .dst_ip = parsed.destination_ip,
+                .src_port = 0,
+                .dst_port = 0,
+            } };
+        }
+
+        if (!sourceOwnsAddress(&source.config, parsed.ip_version, &parsed.source_ip)) {
+            return .{ .deny = .unauthorized_source_address };
+        }
+        if (!matchesRules(source.config.policy.egress[0..source.config.policy.egress_count], parsed)) {
+            return .{ .deny = .egress_denied };
+        }
+
+        return .{ .allow = .{
+            .segment = source.config.segment,
+            .policy_revision = source.policy_revision,
+            .is_bootstrap = false,
+            .ip_version = @intFromEnum(parsed.ip_version),
+            .protocol = parsed.protocol,
+            .src_ip = parsed.source_ip,
+            .dst_ip = parsed.destination_ip,
+            .src_port = parsed.source_port,
+            .dst_port = parsed.destination_port,
+        } };
+    }
+
+    pub fn decideRemoteIngress(
+        self: *Switch,
+        segment: SegmentId,
+        frame: []const u8,
+        allow_stateful_return: bool,
+    ) Decision {
+        const parsed = parseFrame(frame) orelse {
+            self.counters.drops[@intFromEnum(DropReason.malformed_frame)] +|= 1;
+            return .{ .drop_reason = .malformed_frame };
+        };
+        if (parsed.kind == .router_discovery) {
+            self.counters.drops[@intFromEnum(DropReason.router_message_denied)] +|= 1;
+            return .{ .drop_reason = .router_message_denied };
+        }
+
+        var result: Decision = .{};
+        if (parsed.kind != .transport) {
+            for (&self.ports) |*candidate| {
+                if (!candidate.active or candidate.config.segment != segment) continue;
+                const eligible = switch (parsed.kind) {
+                    .arp_request => sourceOwnsAddress(&candidate.config, .ipv4, &parsed.target_ip),
+                    .arp_reply => std.mem.eql(u8, &parsed.destination_mac, &candidate.config.mac) and
+                        sourceOwnsAddress(&candidate.config, .ipv4, &parsed.target_ip),
+                    .ndp_solicit => sourceOwnsAddress(&candidate.config, .ipv6, &parsed.target_ip),
+                    .ndp_advert => if (isMulticastMac(&parsed.destination_mac))
+                        true
+                    else
+                        std.mem.eql(u8, &parsed.destination_mac, &candidate.config.mac) and
+                            sourceOwnsAddress(&candidate.config, .ipv6, &parsed.destination_ip),
+                    else => false,
+                };
+                if (!eligible) continue;
+                if (result.count == result.deliveries.len) break;
+                result.deliveries[result.count] = .{
+                    .port_id = candidate.config.id,
+                    .generation = candidate.generation,
+                };
+                result.count += 1;
+            }
+            if (result.count == 0) {
+                result.drop_reason = .no_eligible_destination;
+                self.counters.drops[@intFromEnum(DropReason.no_eligible_destination)] +|= 1;
+            } else {
+                self.counters.bootstrap_forwarded +|= 1;
+            }
+            return result;
+        }
+
+        for (&self.ports) |*candidate| {
+            if (!candidate.active or candidate.config.segment != segment) continue;
+            if (!isMulticastMac(&parsed.destination_mac) and
+                !std.mem.eql(u8, &parsed.destination_mac, &candidate.config.mac) and
+                hasUnicastDestination(self, segment, &parsed.destination_mac))
+            {
+                continue;
+            }
+            if (!destinationOwnsAddress(&candidate.config, parsed.ip_version, &parsed.destination_ip)) continue;
+            if (!allow_stateful_return and
+                !matchesRules(candidate.config.policy.ingress[0..candidate.config.policy.ingress_count], parsed))
+            {
+                continue;
+            }
+            if (result.count == result.deliveries.len) break;
+            result.deliveries[result.count] = .{
+                .port_id = candidate.config.id,
+                .generation = candidate.generation,
+            };
+            result.count += 1;
+        }
+        if (result.count == 0) {
+            result.drop_reason = .no_eligible_destination;
+            self.counters.drops[@intFromEnum(DropReason.no_eligible_destination)] +|= 1;
+        } else {
+            self.counters.forwarded +|= 1;
+        }
+        return result;
+    }
+
     pub fn decide(
         self: *const Switch,
         source_id: PortId,
@@ -362,50 +506,8 @@ pub const Switch = struct {
     /// Router advertisements/solicitations are never accepted from guests.
     fn decideBootstrap(self: *const Switch, source: *const Port, parsed: ParsedFrame) Decision {
         const config = &source.config;
-        switch (parsed.kind) {
-            .transport => unreachable,
-            .router_discovery => return .{ .drop_reason = .router_message_denied },
-            .arp_request, .arp_reply => {
-                if (!std.mem.eql(u8, &parsed.sender_mac, &config.mac)) return .{ .drop_reason = .arp_spoof };
-                const zero4: [4]u8 = @splat(0);
-                const sender_zero = std.mem.eql(u8, parsed.source_ip[0..4], &zero4);
-                if (parsed.kind == .arp_request) {
-                    if (!std.mem.eql(u8, &parsed.destination_mac, &BROADCAST_MAC)) return .{ .drop_reason = .arp_spoof };
-                    if (!sender_zero and !sourceOwnsAddress(config, .ipv4, &parsed.source_ip)) {
-                        return .{ .drop_reason = .arp_spoof };
-                    }
-                    if (sender_zero and config.ipv4_count == 0) return .{ .drop_reason = .arp_spoof };
-                } else {
-                    if (sender_zero or !sourceOwnsAddress(config, .ipv4, &parsed.source_ip)) {
-                        return .{ .drop_reason = .arp_spoof };
-                    }
-                    if (!std.mem.eql(u8, &parsed.target_mac, &parsed.destination_mac)) {
-                        return .{ .drop_reason = .arp_spoof };
-                    }
-                }
-            },
-            .ndp_solicit => {
-                if (parsed.nd_option_mac) |option| {
-                    if (!std.mem.eql(u8, &option, &config.mac)) return .{ .drop_reason = .neighbor_spoof };
-                }
-                const unspecified = std.mem.allEqual(u8, &parsed.source_ip, 0);
-                if (unspecified) {
-                    // Duplicate address detection: only for a bound target address.
-                    if (!sourceOwnsAddress(config, .ipv6, &parsed.target_ip)) return .{ .drop_reason = .neighbor_spoof };
-                } else if (!sourceOwnsAddress(config, .ipv6, &parsed.source_ip)) {
-                    return .{ .drop_reason = .neighbor_spoof };
-                }
-            },
-            .ndp_advert => {
-                if (parsed.nd_option_mac) |option| {
-                    if (!std.mem.eql(u8, &option, &config.mac)) return .{ .drop_reason = .neighbor_spoof };
-                }
-                if (!sourceOwnsAddress(config, .ipv6, &parsed.source_ip) or
-                    !sourceOwnsAddress(config, .ipv6, &parsed.target_ip))
-                {
-                    return .{ .drop_reason = .neighbor_spoof };
-                }
-            },
+        if (validateBootstrapSource(config, parsed)) |deny_reason| {
+            return .{ .drop_reason = deny_reason };
         }
 
         var result: Decision = .{};
@@ -460,6 +562,54 @@ pub const Switch = struct {
         return false;
     }
 };
+
+fn validateBootstrapSource(config: *const PortConfig, parsed: ParsedFrame) ?DropReason {
+    switch (parsed.kind) {
+        .transport => unreachable,
+        .router_discovery => return .router_message_denied,
+        .arp_request, .arp_reply => {
+            if (!std.mem.eql(u8, &parsed.sender_mac, &config.mac)) return .arp_spoof;
+            const zero4: [4]u8 = @splat(0);
+            const sender_zero = std.mem.eql(u8, parsed.source_ip[0..4], &zero4);
+            if (parsed.kind == .arp_request) {
+                if (!std.mem.eql(u8, &parsed.destination_mac, &BROADCAST_MAC)) return .arp_spoof;
+                if (!sender_zero and !sourceOwnsAddress(config, .ipv4, &parsed.source_ip)) {
+                    return .arp_spoof;
+                }
+                if (sender_zero and config.ipv4_count == 0) return .arp_spoof;
+            } else {
+                if (sender_zero or !sourceOwnsAddress(config, .ipv4, &parsed.source_ip)) {
+                    return .arp_spoof;
+                }
+                if (!std.mem.eql(u8, &parsed.target_mac, &parsed.destination_mac)) {
+                    return .arp_spoof;
+                }
+            }
+        },
+        .ndp_solicit => {
+            if (parsed.nd_option_mac) |option| {
+                if (!std.mem.eql(u8, &option, &config.mac)) return .neighbor_spoof;
+            }
+            const unspecified = std.mem.allEqual(u8, &parsed.source_ip, 0);
+            if (unspecified) {
+                if (!sourceOwnsAddress(config, .ipv6, &parsed.target_ip)) return .neighbor_spoof;
+            } else if (!sourceOwnsAddress(config, .ipv6, &parsed.source_ip)) {
+                return .neighbor_spoof;
+            }
+        },
+        .ndp_advert => {
+            if (parsed.nd_option_mac) |option| {
+                if (!std.mem.eql(u8, &option, &config.mac)) return .neighbor_spoof;
+            }
+            if (!sourceOwnsAddress(config, .ipv6, &parsed.source_ip) or
+                !sourceOwnsAddress(config, .ipv6, &parsed.target_ip))
+            {
+                return .neighbor_spoof;
+            }
+        },
+    }
+    return null;
+}
 
 fn bindingsForConfig(config: *const PortConfig) AddressBindings {
     return .{
@@ -615,7 +765,7 @@ fn parseIpv4(destination_mac: []const u8, packet: []const u8) ?ParsedFrame {
 
     const protocol = packet[9];
     const transport = packet[header_len..total_len];
-    const destination_port = parseTransportDestinationPort(protocol, transport) orelse return null;
+    const ports = parseTransportPorts(protocol, transport) orelse return null;
     var source_ip: [16]u8 = @splat(0);
     var destination_ip: [16]u8 = @splat(0);
     @memcpy(source_ip[0..4], packet[12..16]);
@@ -626,7 +776,8 @@ fn parseIpv4(destination_mac: []const u8, packet: []const u8) ?ParsedFrame {
         .source_ip = source_ip,
         .destination_ip = destination_ip,
         .protocol = protocol,
-        .destination_port = destination_port,
+        .source_port = ports.src,
+        .destination_port = ports.dst,
     };
 }
 
@@ -646,6 +797,7 @@ fn parseIpv6(destination_mac: []const u8, packet: []const u8) ?ParsedFrame {
         .source_ip = source_ip,
         .destination_ip = destination_ip,
         .protocol = protocol,
+        .source_port = 0,
         .destination_port = 0,
     };
     if (protocol == PROTO_ICMPV6) {
@@ -673,7 +825,9 @@ fn parseIpv6(destination_mac: []const u8, packet: []const u8) ?ParsedFrame {
         return result;
     }
     if (protocol != 6 and protocol != 17) return null;
-    result.destination_port = parseTransportDestinationPort(protocol, transport) orelse return null;
+    const ports = parseTransportPorts(protocol, transport) orelse return null;
+    result.source_port = ports.src;
+    result.destination_port = ports.dst;
     return result;
 }
 
@@ -697,7 +851,7 @@ fn parseNdOptions(options: []const u8, wanted_type: u8, mac: *?[6]u8) bool {
     return true;
 }
 
-fn parseTransportDestinationPort(protocol: u8, transport: []const u8) ?u16 {
+fn parseTransportPorts(protocol: u8, transport: []const u8) ?struct { src: u16, dst: u16 } {
     if (protocol == 6) {
         if (transport.len < 20) return null;
         const header_len = @as(usize, transport[12] >> 4) * 4;
@@ -709,11 +863,14 @@ fn parseTransportDestinationPort(protocol: u8, transport: []const u8) ?u16 {
     } else if (protocol == PROTO_ICMP) {
         // Echo request (8) / reply (0) only.
         if (transport.len < 8 or transport[1] != 0 or (transport[0] != 8 and transport[0] != 0)) return null;
-        return 0;
+        return .{ .src = 0, .dst = 0 };
     } else {
         return null;
     }
-    return std.mem.readInt(u16, transport[2..4], .big);
+    return .{
+        .src = std.mem.readInt(u16, transport[0..2], .big),
+        .dst = std.mem.readInt(u16, transport[2..4], .big),
+    };
 }
 
 fn sourceOwnsAddress(port: *const PortConfig, version: IpVersion, address: *const [16]u8) bool {
@@ -1487,4 +1644,62 @@ test "ICMP echo is classified by destination address and spoofed sources are dro
     var ranged = rule;
     ranged.destination_port_last = 5;
     try std.testing.expectError(error.Invalid, switcher.addRule(1, gen.a, 2, .egress, ranged));
+}
+
+test "virtual_switch: phase23 overlay egress validation and remote ingress policy/stateful return" {
+    var sw_a: Switch = .{};
+    var sw_b: Switch = .{};
+    const mac_a = [_]u8{ 0x02, 0xCA, 0, 0, 0, 1 };
+    const mac_b = [_]u8{ 0x02, 0xCA, 0, 0, 0, 2 };
+    const ip4_a = [_]u8{ 10, 77, 0, 1 };
+    const ip4_b = [_]u8{ 10, 77, 0, 2 };
+    const wide_a = ip4Wide(ip4_a);
+    const wide_b = ip4Wide(ip4_b);
+
+    var pol_a: Policy = .{};
+    pol_a.egress[0] = .{ .ip_version = .ipv4, .protocol = 17, .destination = wide_b, .destination_port_first = 53, .destination_port_last = 53 };
+    pol_a.egress_count = 1;
+
+    var pol_b: Policy = .{};
+    pol_b.ingress[0] = .{ .ip_version = .ipv4, .protocol = 17, .destination = wide_b, .destination_port_first = 53, .destination_port_last = 53 };
+    pol_b.ingress_count = 1;
+
+    const gen_a = sw_a.attach(.{
+        .id = 1,
+        .segment = 1,
+        .mac = mac_a,
+        .ipv4_addresses = .{ ip4_a, @splat(0), @splat(0), @splat(0) },
+        .ipv4_count = 1,
+        .policy = pol_a,
+    }) orelse return error.TestUnexpectedResult;
+
+    _ = sw_b.attach(.{
+        .id = 2,
+        .segment = 1,
+        .mac = mac_b,
+        .ipv4_addresses = .{ ip4_b, @splat(0), @splat(0), @splat(0) },
+        .ipv4_count = 1,
+        .policy = pol_b,
+    }) orelse return error.TestUnexpectedResult;
+
+    const fwd_frame = buildUdpFrame(mac_a, mac_b, 0x0800, &wide_a, &wide_b, 17);
+    // Local switch has no remote port 2 -> decide() returns no_eligible_destination,
+    // while validateEgressForOverlay() authorizes it for remote node delivery.
+    try std.testing.expectEqual(DropReason.no_eligible_destination, sw_a.decideCounted(1, gen_a, &fwd_frame).drop_reason);
+    const egress = sw_a.validateEgressForOverlay(1, gen_a, &fwd_frame);
+    try std.testing.expect(egress == .allow);
+    try std.testing.expectEqual(@as(SegmentId, 1), egress.allow.segment);
+
+    // Remote switch accepts permitted ingress
+    const ing_ok = sw_b.decideRemoteIngress(egress.allow.segment, &fwd_frame, false);
+    try std.testing.expectEqual(@as(usize, 1), ing_ok.count);
+    try std.testing.expectEqual(@as(PortId, 2), ing_ok.deliveries[0].port_id);
+
+    // Different segment is isolated
+    try std.testing.expectEqual(@as(usize, 0), sw_b.decideRemoteIngress(99, &fwd_frame, false).count);
+
+    // Stateful return traffic delivered to A even without explicit ingress rule on A when allow_stateful_return=true
+    const rev_frame = buildUdpFrame(mac_b, mac_a, 0x0800, &wide_b, &wide_a, 17);
+    try std.testing.expectEqual(@as(usize, 0), sw_a.decideRemoteIngress(1, &rev_frame, false).count);
+    try std.testing.expectEqual(@as(usize, 1), sw_a.decideRemoteIngress(1, &rev_frame, true).count);
 }

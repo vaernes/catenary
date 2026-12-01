@@ -138,6 +138,7 @@ const BLK_SW_STAGE_EXTENT = @backingInt(lib.BlkReqType.sw_stage_extent);
 const BLK_SW_AUDIT_EXTENT = @backingInt(lib.BlkReqType.sw_audit_extent);
 const BLK_SW_REPAIR_EXTENT = @backingInt(lib.BlkReqType.sw_repair_extent);
 const HOST_METADATA_VMID = storage_protocol.HOST_METADATA_VMID;
+const CLUSTER_JOURNAL_VMID = storage_protocol.CLUSTER_JOURNAL_VMID;
 const CONTAINERD_ENDPOINT = @backingInt(lib.ReservedEndpoint.containerd);
 const CONFIGD_ENDPOINT = @backingInt(lib.ReservedEndpoint.configd);
 const CLUSTERD_ENDPOINT = @backingInt(lib.ReservedEndpoint.clusterd);
@@ -172,6 +173,23 @@ fn isAuthorizedBlockClient(
     return src_endpoint == CONTAINERD_ENDPOINT and
         vmid == HOST_METADATA_VMID and
         std.mem.eql(u8, src_node, &loopback.bytes);
+}
+
+fn isAuthorizedClusterJournalClient(
+    src_endpoint: u64,
+    vmid: u32,
+    src_node: *const [16]u8,
+) bool {
+    const loopback = lib.Ipv6Addr.loopback();
+    return src_endpoint == CLUSTERD_ENDPOINT and
+        vmid == CLUSTER_JOURNAL_VMID and
+        std.mem.eql(u8, src_node, &loopback.bytes);
+}
+
+fn isClusterJournalRange(sector: u64, nlb: u32) bool {
+    if (nlb != 1) return false;
+    return sector >= partition_metadata.CLUSTER_STATE_LBA_A and
+        sector < partition_metadata.CLUSTER_JOURNAL_LBA_END;
 }
 
 fn isAuthorizedVmDiskAdmin(
@@ -316,6 +334,18 @@ test "host metadata client is confined to its smoke data and metadata sectors" {
     try std.testing.expect(!isHostMetadataRange(partition_metadata.startLba(0) + 1, 1));
     try std.testing.expect(!isHostMetadataRange(std.math.maxInt(u64), 1));
     try std.testing.expect(!isHostMetadataRange(partition_metadata.JOURNAL_LBA, 2));
+}
+
+test "clusterd journal client is confined to reserved cluster journal sectors" {
+    const local_node = lib.Ipv6Addr.loopback().bytes;
+    try std.testing.expect(isAuthorizedClusterJournalClient(CLUSTERD_ENDPOINT, CLUSTER_JOURNAL_VMID, &local_node));
+    try std.testing.expect(!isAuthorizedClusterJournalClient(CONTAINERD_ENDPOINT, CLUSTER_JOURNAL_VMID, &local_node));
+    try std.testing.expect(!isAuthorizedClusterJournalClient(CLUSTERD_ENDPOINT, HOST_METADATA_VMID, &local_node));
+    try std.testing.expect(isClusterJournalRange(partition_metadata.CLUSTER_STATE_LBA_A, 1));
+    try std.testing.expect(isClusterJournalRange(partition_metadata.CLUSTER_STATE_LBA_B, 1));
+    try std.testing.expect(!isClusterJournalRange(partition_metadata.CLUSTER_JOURNAL_LBA_END, 1));
+    try std.testing.expect(!isClusterJournalRange(partition_metadata.JOURNAL_LBA, 1));
+    try std.testing.expect(!isClusterJournalRange(partition_metadata.CLUSTER_STATE_LBA_A, 2));
 }
 // DMA layout (storaged DMA window slots):
 // Slot 0:    Admin SQ  (1 page = 16 entries × 64 bytes = 1024 bytes)
@@ -1012,6 +1042,13 @@ pub export fn umain() noreturn {
                 vmid,
                 &incoming_hdr.src.node.bytes,
             );
+        const is_cluster_journal = request_envelope_valid and
+            std.mem.eql(u8, &incoming_hdr.dst.node.bytes, &loopback.bytes) and
+            isAuthorizedClusterJournalClient(
+                incoming_hdr.src.endpoint,
+                vmid,
+                &incoming_hdr.src.node.bytes,
+            );
         const is_vm_io = request_envelope_valid and
             std.mem.eql(u8, &incoming_hdr.dst.node.bytes, &loopback.bytes) and
             isAuthorizedVmIoClient(
@@ -1022,7 +1059,7 @@ pub export fn umain() noreturn {
             );
 
         var io_status: u8 = 1;
-        if (!g_node_storage_fenced and (is_host_metadata or is_vm_io)) {
+        if (!g_node_storage_fenced and (is_host_metadata or is_cluster_journal or is_vm_io)) {
             if (req_type == 4) {
                 if (data_len == 0 and data_hpa == 0 and doFlush() == 0) io_status = 0;
             } else if ((req_type == 0 or req_type == 1 or req_type == BLK_WRITE_FUA) and data_len > 0 and
@@ -1032,6 +1069,8 @@ pub export fn umain() noreturn {
                 const nlb = @as(u32, data_len) / SECTOR_SIZE;
                 const target_lba: ?u64 = if (is_host_metadata)
                     (if (isHostMetadataRange(sector, nlb)) sector else null)
+                else if (is_cluster_journal)
+                    (if (isClusterJournalRange(sector, nlb)) sector else null)
                 else
                     translateAttachedVmSector(&g_vm_disks, vmid, sector, nlb);
                 if (target_lba) |resolved_lba| {

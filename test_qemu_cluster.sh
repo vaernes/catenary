@@ -114,6 +114,8 @@ for ((i=0; i<${TIMEOUT_SECS}; i++)); do
     sw_commit="clusterd: Span-Weave 2-copy quorum commit recorded"
     ovl_tx="netd: overlay AEAD frame transmitted to peer"
     ovl_rx="netd: overlay AEAD frame verified and decapsulated"
+    http_listen="clusterd: HTTP management API listening on TCP 8080"
+    http_ok="clusterd: live HTTP/TCP management API peer check OK"
 
     launch_ok=0
     if grep -Fq "$milestone1" qemu_serial_A.log 2>/dev/null && grep -Fq "$milestone2" qemu_serial_B.log 2>/dev/null; then
@@ -134,9 +136,12 @@ for ((i=0; i<${TIMEOUT_SECS}; i++)); do
        grep -Fq "$sw_commit" qemu_serial_A.log 2>/dev/null &&
        grep -Fq "$sw_commit" qemu_serial_B.log 2>/dev/null &&
        { grep -Fq "$ovl_tx" qemu_serial_A.log 2>/dev/null || grep -Fq "$ovl_tx" qemu_serial_B.log 2>/dev/null; } &&
-       { grep -Fq "$ovl_rx" qemu_serial_A.log 2>/dev/null || grep -Fq "$ovl_rx" qemu_serial_B.log 2>/dev/null; }; then
+       { grep -Fq "$ovl_rx" qemu_serial_A.log 2>/dev/null || grep -Fq "$ovl_rx" qemu_serial_B.log 2>/dev/null; } &&
+       grep -Fq "$http_listen" qemu_serial_A.log 2>/dev/null &&
+       grep -Fq "$http_listen" qemu_serial_B.log 2>/dev/null &&
+       { grep -Fq "$http_ok" qemu_serial_A.log 2>/dev/null || grep -Fq "$http_ok" qemu_serial_B.log 2>/dev/null; }; then
         ok=1
-        echo "[+] PASS: Live 2-node cluster verified (remote launch, telemetry, mutual enrollment, Raft consensus + RSM commit, cross-node Span-Weave 2-copy NVMe replication, and live ChaCha20-Poly1305 overlay)."
+        echo "[+] PASS: Live 2-node cluster verified (remote launch, telemetry, mutual enrollment, Raft consensus + RSM commit, cross-node Span-Weave 2-copy NVMe replication, live ChaCha20-Poly1305 overlay, and live HTTP/TCP 8080 Management API)."
         break
     fi
     sleep 1
@@ -144,7 +149,7 @@ done
 
 if [ "$ok" -eq 0 ]; then
     echo "[!] FAIL: Did not see all live cluster milestones."
-    for m in "$telem_milestone" "$enroll_admit" "$enroll_confirm" "$consensus_milestone" "$rsm_milestone" "$sw_nvme_flush" "$sw_receipt" "$sw_commit" "$ovl_tx" "$ovl_rx"; do
+    for m in "$telem_milestone" "$enroll_admit" "$enroll_confirm" "$consensus_milestone" "$rsm_milestone" "$sw_nvme_flush" "$sw_receipt" "$sw_commit" "$ovl_tx" "$ovl_rx" "$http_listen" "$http_ok"; do
         a_has=$(grep -Fc "$m" qemu_serial_A.log 2>/dev/null || true)
         b_has=$(grep -Fc "$m" qemu_serial_B.log 2>/dev/null || true)
         echo "[!]   milestone '${m}': A=${a_has} B=${b_has}"

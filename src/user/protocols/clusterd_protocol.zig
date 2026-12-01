@@ -129,6 +129,14 @@ pub const Op = enum(u16) {
     /// Span-Weave tension-directed repair commit.
     /// Payload: SwExtentCommitPayload.
     sw_repair_commit = 26,
+
+    /// Query consolidated cluster management snapshot (for windowd / HTTP UI).
+    /// Payload: MgmtSnapshotRequest.
+    mgmt_snapshot_request = 27,
+
+    /// Consolidated cluster management snapshot reply.
+    /// Payload: MgmtSnapshotReply.
+    mgmt_snapshot_reply = 28,
 };
 
 /// Header for clusterd service-to-service messages (not kernel_control messages).
@@ -862,6 +870,12 @@ pub const MgmtAction = enum(u16) {
     fence_node = 5,
     rotate_key = 6,
     set_policy = 7,
+    init_cluster = 8,
+    admit_node = 9,
+    remove_node = 10,
+    list_nodes = 11,
+    get_storage_health = 12,
+    get_audit_log = 13,
 };
 
 pub const MgmtStatus = enum(u8) {
@@ -964,11 +978,73 @@ pub fn computeTokenSignature(secret: []const u8, actor_id: u32, role: MgmtRole, 
     return out;
 }
 
+pub const MGMT_SNAPSHOT_MAX_NODES: usize = 8;
+pub const MGMT_SNAPSHOT_MAX_AUDIT: usize = 6;
+
+pub const MgmtNodeSummary = extern struct {
+    node_id: u32 = 0,
+    role: NodeRole = .unassigned,
+    authenticated: u8 = 0,
+    fenced: u8 = 0,
+    active_vms: u32 = 0,
+    free_mem_pages: u32 = 0,
+    addr_tail: [4]u8 = @splat(0),
+};
+
+pub const MgmtAuditSummary = extern struct {
+    seq: u64 = 0,
+    actor_id: u32 = 0,
+    role: MgmtRole = .viewer,
+    status: MgmtStatus = .ok,
+    action: MgmtAction = .get_cluster_status,
+    target_node_id: u32 = 0,
+    revision: u64 = 0,
+};
+
+pub const MgmtSnapshotRequest = extern struct {
+    api_major: u16 = MGMT_API_MAJOR,
+    api_minor: u16 = MGMT_API_MINOR,
+    _pad0: u32 = 0,
+    token: AuthToken,
+};
+
+pub const MgmtSnapshotReply = extern struct {
+    status: MgmtStatus = .ok,
+    has_quorum: u8 = 0,
+    self_fenced: u8 = 0,
+    cluster_initialized: u8 = 0,
+    local_node_id: u32 = 0,
+    leader_node_id: u32 = 0,
+    consensus_role: ConsensusRole = .follower,
+    reconcile_status: ReconcileStatus = .applied,
+    _pad0: u8 = 0,
+    current_term: u64 = 0,
+    fencing_epoch: u64 = 0,
+    desired_revision: u64 = 0,
+    observed_revision: u64 = 0,
+    commit_index: u32 = 0,
+    key_epoch: u32 = 1,
+    sw_committed_extents: u32 = 0,
+    sw_healthy_replicas: u32 = 0,
+    sw_degraded_extents: u32 = 0,
+    node_count: u8 = 0,
+    audit_count: u8 = 0,
+    _pad1: [2]u8 = @splat(0),
+    nodes: [MGMT_SNAPSHOT_MAX_NODES]MgmtNodeSummary = @splat(.{}),
+    audit_tail: [MGMT_SNAPSHOT_MAX_AUDIT]MgmtAuditSummary = @splat(.{}),
+};
+
+comptime {
+    if (@sizeOf(MgmtSnapshotReply) > 3072) {
+        @compileError("MgmtSnapshotReply must fit comfortably inside a single 4 KiB DIPC page");
+    }
+}
+
 pub fn isRolePermitted(role: MgmtRole, action: MgmtAction) bool {
     return switch (action) {
-        .get_cluster_status, .list_vms => true,
+        .get_cluster_status, .list_vms, .list_nodes, .get_storage_health, .get_audit_log => true,
         .create_vm, .stop_vm => role == .operator or role == .cluster_admin,
-        .fence_node, .rotate_key, .set_policy => role == .cluster_admin,
+        .fence_node, .rotate_key, .set_policy, .init_cluster, .admit_node, .remove_node => role == .cluster_admin,
     };
 }
 
@@ -1033,7 +1109,9 @@ pub const ManagementPlane = struct {
         }
 
         // Read-only queries succeed even without leader write authority
-        if (req.action == .get_cluster_status or req.action == .list_vms) {
+        if (req.action == .get_cluster_status or req.action == .list_vms or
+            req.action == .list_nodes or req.action == .get_storage_health or req.action == .get_audit_log)
+        {
             const aseq = self.audit.record(
                 req.token.actor_id,
                 req.token.role,
@@ -1062,7 +1140,15 @@ pub const ManagementPlane = struct {
             };
         }
 
-        if (self.consensus.role != .leader) {
+        if (req.action == .init_cluster) {
+            if (self.consensus.role != .leader or self.consensus.fencing_epoch == 0) {
+                self.consensus.current_term += 1;
+                self.consensus.fencing_epoch += 1;
+                self.consensus.role = .leader;
+                self.consensus.leader_node_id = if (req.target_node_id != 0) req.target_node_id else 1;
+                self.lease.self_fenced = false;
+            }
+        } else if (self.consensus.role != .leader) {
             const aseq = self.audit.record(req.token.actor_id, req.token.role, req.action, req.target_node_id, .no_quorum, self.rsm.desired_revision);
             return .{
                 .status = .no_quorum,
@@ -1077,7 +1163,7 @@ pub const ManagementPlane = struct {
             .create_vm => .vm_create,
             .stop_vm => .vm_stop,
             .fence_node => .fence_node,
-            .set_policy, .rotate_key => .config_set,
+            .set_policy, .rotate_key, .init_cluster, .admit_node, .remove_node => .config_set,
             else => .config_set,
         };
 
@@ -1108,7 +1194,14 @@ pub const ManagementPlane = struct {
             self.fences.fenceNode(req.target_node_id, self.consensus.fencing_epoch + 1, true);
         }
 
-        const out_status: MgmtStatus = if (prop.status == .applied) .ok else .reconciling;
+        if (self.consensus.cluster_size <= 1) {
+            self.rsm.commitUpTo(prop.index);
+            self.consensus.commit_index = self.rsm.commit_index;
+            self.rsm.reconcileObserved(self.rsm.desired_revision);
+        }
+
+        const applied_now = prop.status == .applied or self.rsm.reconcile_status == .applied;
+        const out_status: MgmtStatus = if (applied_now) .ok else .reconciling;
         const aseq = self.audit.record(req.token.actor_id, req.token.role, req.action, req.target_node_id, out_status, self.rsm.desired_revision);
         return .{
             .status = out_status,
@@ -1393,5 +1486,65 @@ test "clusterd_protocol: management API version, RBAC, and audit trail" {
     // Unsupported version rejected
     const bad_ver = MgmtRequest{ .api_major = 99, .action = .get_cluster_status, .token = viewer_token };
     try std_test.expectEqual(MgmtStatus.unsupported_version, plane.handleMgmtRequest(&bad_ver, secret, 10).status);
+}
+
+test "clusterd_protocol: phase22 cluster setup actions, RBAC, single-node genesis, and snapshot bounds" {
+    const std_test = @import("std").testing;
+    const secret = "mgmt-phase22-secret";
+    var plane = ManagementPlane{};
+    plane.consensus.cluster_size = 1;
+
+    try std_test.expect(@sizeOf(MgmtSnapshotReply) <= 3072);
+
+    const viewer_sig = computeTokenSignature(secret, 10, .viewer, 0, 100);
+    const viewer_token = AuthToken{ .actor_id = 10, .role = .viewer, .epoch = 0, .expiry_seq = 100, .signature = viewer_sig };
+    const op_sig = computeTokenSignature(secret, 20, .operator, 0, 100);
+    const op_token = AuthToken{ .actor_id = 20, .role = .operator, .epoch = 0, .expiry_seq = 100, .signature = op_sig };
+    const admin_sig = computeTokenSignature(secret, 1, .cluster_admin, 0, 100);
+    const admin_token = AuthToken{ .actor_id = 1, .role = .cluster_admin, .epoch = 0, .expiry_seq = 100, .signature = admin_sig };
+
+    // Viewer can query read-only setup endpoints
+    try std_test.expectEqual(MgmtStatus.ok, plane.handleMgmtRequest(&.{ .action = .list_nodes, .token = viewer_token }, secret, 5).status);
+    try std_test.expectEqual(MgmtStatus.ok, plane.handleMgmtRequest(&.{ .action = .get_storage_health, .token = viewer_token }, secret, 5).status);
+    try std_test.expectEqual(MgmtStatus.ok, plane.handleMgmtRequest(&.{ .action = .get_audit_log, .token = viewer_token }, secret, 5).status);
+
+    // Viewer and Operator are forbidden from init_cluster / admit_node / remove_node / rotate_key
+    try std_test.expectEqual(MgmtStatus.forbidden, plane.handleMgmtRequest(&.{ .action = .init_cluster, .token = viewer_token }, secret, 5).status);
+    try std_test.expectEqual(MgmtStatus.forbidden, plane.handleMgmtRequest(&.{ .action = .admit_node, .token = viewer_token, .target_node_id = 2 }, secret, 5).status);
+    try std_test.expectEqual(MgmtStatus.forbidden, plane.handleMgmtRequest(&.{ .action = .rotate_key, .token = op_token }, secret, 5).status);
+    try std_test.expectEqual(MgmtStatus.forbidden, plane.handleMgmtRequest(&.{ .action = .fence_node, .token = op_token, .target_node_id = 2 }, secret, 5).status);
+
+    // Cluster Admin can initialize single-node cluster genesis immediately (.ok)
+    const init_req = MgmtRequest{
+        .action = .init_cluster,
+        .token = admin_token,
+        .idempotency = .{ .caller_id = 1, .client_seq = 1, .body_hash = 1001 },
+        .target_node_id = 1,
+    };
+    const init_resp = plane.handleMgmtRequest(&init_req, secret, 5);
+    try std_test.expectEqual(MgmtStatus.ok, init_resp.status);
+    try std_test.expectEqual(ConsensusRole.leader, plane.consensus.role);
+    try std_test.expectEqual(@as(u64, 1), plane.consensus.fencing_epoch);
+    try std_test.expectEqual(@as(u64, 1), plane.rsm.desired_revision);
+    try std_test.expectEqual(@as(u64, 1), plane.rsm.observed_revision);
+
+    // Cluster Admin can admit & remove nodes after genesis (token epoch >= 1 required now)
+    const admin1_sig = computeTokenSignature(secret, 1, .cluster_admin, 1, 100);
+    const admin1_token = AuthToken{ .actor_id = 1, .role = .cluster_admin, .epoch = 1, .expiry_seq = 100, .signature = admin1_sig };
+    const admit_resp = plane.handleMgmtRequest(&.{
+        .action = .admit_node,
+        .token = admin1_token,
+        .idempotency = .{ .caller_id = 1, .client_seq = 2, .body_hash = 1002 },
+        .target_node_id = 2,
+    }, secret, 5);
+    try std_test.expectEqual(MgmtStatus.ok, admit_resp.status);
+
+    const remove_resp = plane.handleMgmtRequest(&.{
+        .action = .remove_node,
+        .token = admin1_token,
+        .idempotency = .{ .caller_id = 1, .client_seq = 3, .body_hash = 1003 },
+        .target_node_id = 2,
+    }, secret, 5);
+    try std_test.expectEqual(MgmtStatus.ok, remove_resp.status);
 }
 

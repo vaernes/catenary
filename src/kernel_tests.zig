@@ -18,6 +18,9 @@ test {
     _ = @import("user/protocols/span_weave.zig");
     _ = @import("user/protocols/span_weave_crypto.zig");
     _ = @import("user/protocols/net_overlay.zig");
+    _ = @import("user/protocols/cluster_journal.zig");
+    _ = @import("user/protocols/http_mgmt.zig");
+    _ = @import("user/protocols/cluster_keys.zig");
     _ = @import("arch/x86_64/vmx.zig");
     _ = @import("user/tui/tui_tests.zig");
     _ = @import("user/tui/stress_tests.zig");

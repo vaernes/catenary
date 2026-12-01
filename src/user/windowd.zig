@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const lib = @import("lib.zig");
 const tui = @import("tui/mod.zig");
 const color = tui.color;
@@ -62,6 +63,7 @@ pub const Pane = enum(u8) {
     vm_manager = 1,
     varde_shell = 2,
     guest_console = 3,
+    cluster_ops = 4,
 };
 
 pub const FormField = enum(u8) {
@@ -162,6 +164,172 @@ var last_seen_shell_len: usize = 0;
 const proto_dashd = @import("protocols/dashd_protocol.zig");
 const proto_configd = @import("protocols/configd_protocol.zig");
 const proto_netd = @import("protocols/netd_protocol.zig");
+const proto_clusterd = @import("protocols/clusterd_protocol.zig");
+const cluster_keys = @import("protocols/cluster_keys.zig");
+
+var g_mgmt_key: [32]u8 = @splat(0);
+const TOKEN_EXPIRY_SEQ: u64 = 0x00FF_FFFF_FFFF_FFFF;
+
+var cluster_work_rect: Rect = Rect.init(0, 20, 800, 560);
+var cluster_panel: Panel = undefined;
+var cluster_role: proto_clusterd.MgmtRole = .viewer;
+var cluster_actor_id: u32 = 100;
+var cluster_client_seq: u64 = 1;
+var cluster_selected_node: usize = 0;
+var cluster_snapshot: proto_clusterd.MgmtSnapshotReply = .{};
+var cluster_snapshot_valid: bool = false;
+var cluster_epoch_retry_done: bool = false;
+var cluster_action_status_buf: [64]u8 = @splat(0);
+var cluster_action_status_len: usize = 0;
+var cluster_action_status_color: u32 = color.COLOR_HIGHLIGHT;
+
+fn setClusterStatus(msg: []const u8, c: u32) void {
+    const n = @min(msg.len, cluster_action_status_buf.len);
+    @memcpy(cluster_action_status_buf[0..n], msg[0..n]);
+    cluster_action_status_len = n;
+    cluster_action_status_color = c;
+}
+
+fn mgmtRoleName(role: proto_clusterd.MgmtRole) []const u8 {
+    return switch (role) {
+        .viewer => "viewer",
+        .operator => "operator",
+        .cluster_admin => "cluster_admin",
+    };
+}
+
+fn mgmtStatusName(st: proto_clusterd.MgmtStatus) []const u8 {
+    return switch (st) {
+        .ok => "ok",
+        .unauthorized => "unauthorized",
+        .forbidden => "forbidden",
+        .unsupported_version => "unsupported_version",
+        .no_quorum => "no_quorum",
+        .idempotency_conflict => "idempotency_conflict",
+        .fenced => "fenced",
+        .reconciling => "reconciling",
+    };
+}
+
+fn mgmtActionName(action: proto_clusterd.MgmtAction) []const u8 {
+    return switch (action) {
+        .get_cluster_status => "status",
+        .list_vms => "list_vms",
+        .create_vm => "create_vm",
+        .stop_vm => "stop_vm",
+        .fence_node => "fence_node",
+        .rotate_key => "rotate_key",
+        .set_policy => "set_policy",
+        .init_cluster => "init_cluster",
+        .admit_node => "admit_node",
+        .remove_node => "remove_node",
+        .list_nodes => "list_nodes",
+        .get_storage_health => "storage_hlth",
+        .get_audit_log => "audit_log",
+    };
+}
+
+fn nodeRoleName(role: proto_clusterd.NodeRole) []const u8 {
+    return switch (role) {
+        .unassigned => "unassigned",
+        .primary => "primary",
+        .follower => "follower",
+        .learner => "learner",
+        .fenced => "fenced",
+    };
+}
+
+fn consensusRoleName(role: proto_clusterd.ConsensusRole) []const u8 {
+    return switch (role) {
+        .follower => "follower",
+        .candidate => "candidate",
+        .leader => "leader",
+        .quarantined => "quarantined",
+    };
+}
+
+fn makeSignedAuthToken() proto_clusterd.AuthToken {
+    const epoch = cluster_snapshot.fencing_epoch;
+    return .{
+        .actor_id = cluster_actor_id,
+        .role = cluster_role,
+        .epoch = epoch,
+        .expiry_seq = TOKEN_EXPIRY_SEQ,
+        .signature = proto_clusterd.computeTokenSignature(
+            &g_mgmt_key,
+            cluster_actor_id,
+            cluster_role,
+            epoch,
+            TOKEN_EXPIRY_SEQ,
+        ),
+    };
+}
+
+fn sendClusterdMessage(dma_phys: u64, token: u64, op: proto_clusterd.Op, payload: []const u8) bool {
+    const body_len = @sizeOf(proto_clusterd.ClusterdHeader) + payload.len;
+    if (lib.DIPC_HEADER_SIZE + body_len > lib.PAGE_SIZE) return false;
+    const scratch_phys = dma_phys + DMA_SCRATCH_SLOT * lib.PAGE_SIZE;
+    const scratch_va = DMA_BASE_VA + DMA_SCRATCH_SLOT * lib.PAGE_SIZE;
+    const scratch: [*]u8 = lib.ptrFrom([*]u8, scratch_va);
+    const header: *align(1) lib.PageHeader = @ptrFromInt(@intFromPtr(scratch));
+    header.* = .{
+        .magic = lib.WireMagic,
+        .version = lib.WireVersion,
+        .header_len = @intCast(lib.DIPC_HEADER_SIZE),
+        .payload_len = @intCast(body_len),
+        .auth_tag = 0,
+        .src = .{ .node = lib.Ipv6Addr.loopback(), .endpoint = @backingInt(lib.ReservedEndpoint.windowd) },
+        .dst = .{ .node = lib.Ipv6Addr.loopback(), .endpoint = @backingInt(lib.ReservedEndpoint.clusterd) },
+    };
+    const ch: *align(1) proto_clusterd.ClusterdHeader = @ptrFromInt(@intFromPtr(scratch) + lib.DIPC_HEADER_SIZE);
+    ch.* = .{ .op = op, .payload_len = @intCast(payload.len) };
+    if (payload.len > 0) {
+        @memcpy(scratch[lib.DIPC_HEADER_SIZE + @sizeOf(proto_clusterd.ClusterdHeader) ..][0..payload.len], payload);
+    }
+    return lib.syscall(SYS_SEND_PAGE, scratch_phys, 0, token) == 0;
+}
+
+fn requestClusterMgmtSnapshot(dma_phys: u64, token: u64) void {
+    const req = proto_clusterd.MgmtSnapshotRequest{
+        .token = makeSignedAuthToken(),
+    };
+    _ = sendClusterdMessage(dma_phys, token, .mgmt_snapshot_request, std.mem.asBytes(&req));
+}
+
+fn sendClusterMgmtRequest(
+    dma_phys: u64,
+    token: u64,
+    action: proto_clusterd.MgmtAction,
+    target_node_id: u32,
+    vm_id: u32,
+) void {
+    const seq = cluster_client_seq;
+    cluster_client_seq +%= 1;
+    const body_hash: u64 = (@as(u64, @intFromEnum(action)) << 32) ^ @as(u64, target_node_id) ^ seq;
+    const req = proto_clusterd.MgmtRequest{
+        .action = action,
+        .token = makeSignedAuthToken(),
+        .idempotency = .{
+            .caller_id = cluster_actor_id,
+            .client_seq = seq,
+            .body_hash = body_hash,
+        },
+        .target_node_id = target_node_id,
+        .vm_id = vm_id,
+    };
+    if (!sendClusterdMessage(dma_phys, token, .mgmt_request, std.mem.asBytes(&req))) {
+        setClusterStatus("Failed to send ManagementPlane request", color.COLOR_RED);
+    } else {
+        setClusterStatus("Dispatching cluster action...", color.COLOR_HIGHLIGHT);
+    }
+}
+
+fn selectedClusterTargetNodeId() u32 {
+    if (cluster_snapshot_valid and cluster_selected_node < cluster_snapshot.node_count) {
+        return cluster_snapshot.nodes[cluster_selected_node].node_id;
+    }
+    return 1;
+}
 
 const NetworkBindCommand = struct {
     vmid: u32,
@@ -639,10 +807,12 @@ fn syncWidgetFocus() void {
     const is_mgr = (focused_pane == .vm_manager);
     const is_shell = (focused_pane == .varde_shell);
     const is_console = (focused_pane == .guest_console);
+    const is_cluster = (focused_pane == .cluster_ops);
     left_panel.setFocused(is_form);
     right_panel.setFocused(is_mgr);
     shell_panel.setFocused(is_shell);
     console_panel.setFocused(is_console);
+    cluster_panel.setFocused(is_cluster);
     form_name_input.setFocused(is_form and focused_form_field == .name);
     form_vcpu_spinner.setFocused(is_form and focused_form_field == .vcpus);
     form_mem_select.setFocused(is_form and focused_form_field == .memory);
@@ -672,6 +842,7 @@ fn initWidgets() void {
     console_panel_rect = Rect.init(pane_w, 20 + mgr_h, pane_w, console_h);
     bottom_bar_rect = Rect.init(0, SCREEN_HEIGHT - 20, SCREEN_WIDTH, 20);
     status_banner_rect = Rect.init(24, 212, 352, 24);
+    cluster_work_rect = Rect.init(0, 20, SCREEN_WIDTH, work_h);
 
     damage_tracker = DamageTracker.initWithBounds(Rect.init(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT));
 
@@ -679,6 +850,7 @@ fn initWidgets() void {
     shell_panel = Panel.init(shell_panel_rect, "Varde Shell [F4] [PgUp/PgDn]");
     right_panel = Panel.init(right_panel_rect, "VM Manager & Inspector [F3]");
     console_panel = Panel.init(console_panel_rect, "Guest Serial Console (ttyS0) [F6]");
+    cluster_panel = Panel.init(cluster_work_rect, "Cluster Setup & Operations [F9] [Esc Back]");
 
     // Form fields
     form_name_input = TextInput.init(Rect.init(128, 48, 248, 16), 31);
@@ -720,6 +892,7 @@ fn initWidgets() void {
 
 pub export fn umain() noreturn {
     lib.serialWrite("windowd: starting\n");
+    g_mgmt_key = cluster_keys.deriveMgmtKey(build_options.cluster_secret);
     const bs: *const lib.BootstrapDescriptor =
         lib.ptrFrom(*const lib.BootstrapDescriptor, USER_BOOTSTRAP_VADDR);
     const token = bs.capability_token;
@@ -859,85 +1032,225 @@ fn handleInputEvent(evt: InputEventPayload, bs: *const lib.BootstrapDescriptor, 
     }
 
     // 3. Direct Function Key Pane Navigation & Console Switching
-    if (evt.key_code == .f2) {
-        if (focused_pane != .vm_form) {
+    if (evt.key_code == .f9) {
+        if (focused_pane != .cluster_ops) {
+            focused_pane = .cluster_ops;
+            syncWidgetFocus();
+            cluster_epoch_retry_done = false;
+            requestClusterMgmtSnapshot(dma_phys, token);
+            setClusterStatus("Connected to clusterd ManagementPlane", color.COLOR_HIGHLIGHT);
+            lib.serialWrite("[UI] Cluster pane opened\n");
+            damage_tracker.markAllDirty();
+            needs_redraw = true;
+        } else {
             focused_pane = .vm_form;
             syncWidgetFocus();
-            damage_tracker.addDamage(left_panel_rect);
-            damage_tracker.addDamage(shell_panel_rect);
-            damage_tracker.addDamage(right_panel_rect);
-            damage_tracker.addDamage(console_panel_rect);
+            damage_tracker.markAllDirty();
+            needs_redraw = true;
+        }
+        return;
+    }
+    if (evt.key_code == .f2) {
+        if (focused_pane != .vm_form) {
+            const was_cluster = (focused_pane == .cluster_ops);
+            focused_pane = .vm_form;
+            syncWidgetFocus();
+            if (was_cluster) {
+                damage_tracker.markAllDirty();
+            } else {
+                damage_tracker.addDamage(left_panel_rect);
+                damage_tracker.addDamage(shell_panel_rect);
+                damage_tracker.addDamage(right_panel_rect);
+                damage_tracker.addDamage(console_panel_rect);
+            }
             needs_redraw = true;
         }
         return;
     }
     if (evt.key_code == .f3) {
         if (focused_pane != .vm_manager) {
+            const was_cluster = (focused_pane == .cluster_ops);
             focused_pane = .vm_manager;
             syncWidgetFocus();
-            damage_tracker.addDamage(left_panel_rect);
-            damage_tracker.addDamage(shell_panel_rect);
-            damage_tracker.addDamage(right_panel_rect);
-            damage_tracker.addDamage(console_panel_rect);
+            if (was_cluster) {
+                damage_tracker.markAllDirty();
+            } else {
+                damage_tracker.addDamage(left_panel_rect);
+                damage_tracker.addDamage(shell_panel_rect);
+                damage_tracker.addDamage(right_panel_rect);
+                damage_tracker.addDamage(console_panel_rect);
+            }
             needs_redraw = true;
         }
         return;
     }
     if (evt.key_code == .f4) {
         if (focused_pane != .varde_shell) {
+            const was_cluster = (focused_pane == .cluster_ops);
             focused_pane = .varde_shell;
             syncWidgetFocus();
-            damage_tracker.addDamage(left_panel_rect);
-            damage_tracker.addDamage(shell_panel_rect);
-            damage_tracker.addDamage(right_panel_rect);
-            damage_tracker.addDamage(console_panel_rect);
+            if (was_cluster) {
+                damage_tracker.markAllDirty();
+            } else {
+                damage_tracker.addDamage(left_panel_rect);
+                damage_tracker.addDamage(shell_panel_rect);
+                damage_tracker.addDamage(right_panel_rect);
+                damage_tracker.addDamage(console_panel_rect);
+            }
             needs_redraw = true;
         }
         return;
     }
     if (evt.key_code == .f5) {
         needs_vm_refresh = true;
-        setFormStatus("Refreshing VM & cluster telemetry...", color.COLOR_HIGHLIGHT);
-        damage_tracker.addDamage(status_banner_rect);
-        damage_tracker.addDamage(shell_panel_rect);
-        damage_tracker.addDamage(right_panel_rect);
-        damage_tracker.addDamage(console_panel_rect);
+        if (focused_pane == .cluster_ops) {
+            cluster_epoch_retry_done = false;
+            requestClusterMgmtSnapshot(dma_phys, token);
+            setClusterStatus("Refreshing cluster state...", color.COLOR_HIGHLIGHT);
+            damage_tracker.addDamage(cluster_work_rect);
+        } else {
+            setFormStatus("Refreshing VM & cluster telemetry...", color.COLOR_HIGHLIGHT);
+            damage_tracker.addDamage(status_banner_rect);
+            damage_tracker.addDamage(shell_panel_rect);
+            damage_tracker.addDamage(right_panel_rect);
+            damage_tracker.addDamage(console_panel_rect);
+        }
         damage_tracker.addDamage(header_rect);
         needs_redraw = true;
         return;
     }
     if (evt.key_code == .f6) {
+        const was_cluster = (focused_pane == .cluster_ops);
         focused_pane = .guest_console;
         syncWidgetFocus();
-        damage_tracker.addDamage(left_panel_rect);
-        damage_tracker.addDamage(shell_panel_rect);
-        damage_tracker.addDamage(right_panel_rect);
-        damage_tracker.addDamage(console_panel_rect);
+        if (was_cluster) {
+            damage_tracker.markAllDirty();
+        } else {
+            damage_tracker.addDamage(left_panel_rect);
+            damage_tracker.addDamage(shell_panel_rect);
+            damage_tracker.addDamage(right_panel_rect);
+            damage_tracker.addDamage(console_panel_rect);
+        }
         needs_redraw = true;
         return;
     }
     if (evt.key_code == .f7) {
+        const was_cluster = (focused_pane == .cluster_ops);
         cycleConsoleVm(-1);
         focused_pane = .guest_console;
         syncWidgetFocus();
         emitMilestoneConsoleSwitched(active_console_vm_id);
-        damage_tracker.addDamage(left_panel_rect);
-        damage_tracker.addDamage(shell_panel_rect);
-        damage_tracker.addDamage(right_panel_rect);
-        damage_tracker.addDamage(console_panel_rect);
+        if (was_cluster) {
+            damage_tracker.markAllDirty();
+        } else {
+            damage_tracker.addDamage(left_panel_rect);
+            damage_tracker.addDamage(shell_panel_rect);
+            damage_tracker.addDamage(right_panel_rect);
+            damage_tracker.addDamage(console_panel_rect);
+        }
         needs_redraw = true;
         return;
     }
     if (evt.key_code == .f8) {
+        const was_cluster = (focused_pane == .cluster_ops);
         cycleConsoleVm(1);
         focused_pane = .guest_console;
         syncWidgetFocus();
         emitMilestoneConsoleSwitched(active_console_vm_id);
-        damage_tracker.addDamage(left_panel_rect);
-        damage_tracker.addDamage(shell_panel_rect);
-        damage_tracker.addDamage(right_panel_rect);
-        damage_tracker.addDamage(console_panel_rect);
+        if (was_cluster) {
+            damage_tracker.markAllDirty();
+        } else {
+            damage_tracker.addDamage(left_panel_rect);
+            damage_tracker.addDamage(shell_panel_rect);
+            damage_tracker.addDamage(right_panel_rect);
+            damage_tracker.addDamage(console_panel_rect);
+        }
         needs_redraw = true;
+        return;
+    }
+
+    // 3b. Cluster Setup & Operations Pane ([F9])
+    if (focused_pane == .cluster_ops) {
+        if (evt.key_code == .escape) {
+            focused_pane = .vm_form;
+            syncWidgetFocus();
+            damage_tracker.markAllDirty();
+            needs_redraw = true;
+            return;
+        }
+        if (evt.key_code == .up) {
+            if (cluster_selected_node > 0) {
+                cluster_selected_node -= 1;
+                damage_tracker.addDamage(cluster_work_rect);
+                needs_redraw = true;
+            }
+            return;
+        }
+        if (evt.key_code == .down) {
+            if (cluster_snapshot_valid and cluster_selected_node + 1 < cluster_snapshot.node_count) {
+                cluster_selected_node += 1;
+                damage_tracker.addDamage(cluster_work_rect);
+                needs_redraw = true;
+            }
+            return;
+        }
+        if (evt.ascii == 'r' or evt.ascii == 'R') {
+            cluster_role = switch (cluster_role) {
+                .viewer => .operator,
+                .operator => .cluster_admin,
+                .cluster_admin => .viewer,
+            };
+            var msg: [48]u8 = undefined;
+            var mp: usize = 0;
+            appendStr(&msg, &mp, "[UI] Cluster role=");
+            appendStr(&msg, &mp, mgmtRoleName(cluster_role));
+            appendStr(&msg, &mp, "\n");
+            lib.serialWrite(msg[0..mp]);
+            var st_msg: [48]u8 = undefined;
+            var sp: usize = 0;
+            appendStr(&st_msg, &sp, "RBAC role set to ");
+            appendStr(&st_msg, &sp, mgmtRoleName(cluster_role));
+            setClusterStatus(st_msg[0..sp], color.COLOR_GOLDEN_YELLOW);
+            damage_tracker.addDamage(cluster_work_rect);
+            needs_redraw = true;
+            return;
+        }
+        if (evt.ascii == 'g' or evt.ascii == 'G') {
+            sendClusterMgmtRequest(dma_phys, token, .init_cluster, selectedClusterTargetNodeId(), 0);
+            damage_tracker.addDamage(cluster_work_rect);
+            needs_redraw = true;
+            return;
+        }
+        if (evt.ascii == 'a' or evt.ascii == 'A') {
+            sendClusterMgmtRequest(dma_phys, token, .admit_node, selectedClusterTargetNodeId(), 0);
+            damage_tracker.addDamage(cluster_work_rect);
+            needs_redraw = true;
+            return;
+        }
+        if (evt.ascii == 'f' or evt.ascii == 'F' or evt.ascii == 'x' or evt.ascii == 'X') {
+            sendClusterMgmtRequest(dma_phys, token, .fence_node, selectedClusterTargetNodeId(), 0);
+            damage_tracker.addDamage(cluster_work_rect);
+            needs_redraw = true;
+            return;
+        }
+        if (evt.ascii == 'd' or evt.ascii == 'D') {
+            sendClusterMgmtRequest(dma_phys, token, .remove_node, selectedClusterTargetNodeId(), 0);
+            damage_tracker.addDamage(cluster_work_rect);
+            needs_redraw = true;
+            return;
+        }
+        if (evt.ascii == 'k' or evt.ascii == 'K') {
+            sendClusterMgmtRequest(dma_phys, token, .rotate_key, 0, 0);
+            damage_tracker.addDamage(cluster_work_rect);
+            needs_redraw = true;
+            return;
+        }
+        if (evt.ascii == 'n' or evt.ascii == 'N') {
+            sendClusterMgmtRequest(dma_phys, token, .create_vm, selectedClusterTargetNodeId(), 0);
+            damage_tracker.addDamage(cluster_work_rect);
+            needs_redraw = true;
+            return;
+        }
         return;
     }
 
@@ -1489,6 +1802,64 @@ fn handleMessage(page_va: u64, bs: *const lib.BootstrapDescriptor, dma_phys: u64
         return;
     }
 
+    if (hdr.src.endpoint == @backingInt(lib.ReservedEndpoint.clusterd) and
+        hdr.payload_len >= @sizeOf(proto_clusterd.ClusterdHeader))
+    {
+        const ch: *align(1) const proto_clusterd.ClusterdHeader = @ptrFromInt(payload_va);
+        if (ch.magic == proto_clusterd.MAGIC and ch.version == proto_clusterd.VERSION and
+            hdr.payload_len >= @sizeOf(proto_clusterd.ClusterdHeader) + ch.payload_len)
+        {
+            const c_body_va = payload_va + @sizeOf(proto_clusterd.ClusterdHeader);
+            if (ch.op == .mgmt_response and ch.payload_len == @sizeOf(proto_clusterd.MgmtResponse)) {
+                const resp: *align(1) const proto_clusterd.MgmtResponse = @ptrFromInt(c_body_va);
+                const st_name = mgmtStatusName(resp.status);
+                var msg: [64]u8 = undefined;
+                var mp: usize = 0;
+                appendStr(&msg, &mp, "[UI] Cluster mgmt status=");
+                appendStr(&msg, &mp, st_name);
+                appendStr(&msg, &mp, " audit=");
+                appendDec(&msg, &mp, resp.audit_seq);
+                appendStr(&msg, &mp, "\n");
+                lib.serialWrite(msg[0..mp]);
+
+                var st_line: [64]u8 = undefined;
+                var sp: usize = 0;
+                appendStr(&st_line, &sp, "Cluster result: ");
+                appendStr(&st_line, &sp, st_name);
+                appendStr(&st_line, &sp, " (rev=");
+                appendDec(&st_line, &sp, resp.revision);
+                appendStr(&st_line, &sp, ")");
+                const st_col: u32 = switch (resp.status) {
+                    .ok => color.COLOR_GREEN,
+                    .reconciling => color.COLOR_GOLDEN_YELLOW,
+                    else => color.COLOR_RED,
+                };
+                setClusterStatus(st_line[0..sp], st_col);
+                cluster_epoch_retry_done = false;
+                requestClusterMgmtSnapshot(dma_phys, token);
+                damage_tracker.addDamage(cluster_work_rect);
+                needs_redraw = true;
+            } else if (ch.op == .mgmt_snapshot_reply and ch.payload_len == @sizeOf(proto_clusterd.MgmtSnapshotReply)) {
+                const snap: *align(1) const proto_clusterd.MgmtSnapshotReply = @ptrFromInt(c_body_va);
+                if (snap.status == .ok) {
+                    cluster_snapshot = snap.*;
+                    cluster_snapshot_valid = true;
+                    cluster_epoch_retry_done = false;
+                    if (cluster_selected_node >= cluster_snapshot.node_count and cluster_snapshot.node_count > 0) {
+                        cluster_selected_node = cluster_snapshot.node_count - 1;
+                    }
+                    damage_tracker.addDamage(cluster_work_rect);
+                    needs_redraw = true;
+                } else if (snap.status == .unauthorized and snap.fencing_epoch > cluster_snapshot.fencing_epoch and !cluster_epoch_retry_done) {
+                    cluster_snapshot.fencing_epoch = snap.fencing_epoch;
+                    cluster_epoch_retry_done = true;
+                    requestClusterMgmtSnapshot(dma_phys, token);
+                }
+            }
+        }
+        return;
+    }
+
     if (hdr.src.endpoint == @backingInt(lib.ReservedEndpoint.kernel_control) and
         hdr.payload_len == @sizeOf(lib.VmSnapshotListPayload))
     {
@@ -1615,10 +1986,14 @@ fn drawTui(dma_phys: u64, token: u64) void {
     if (damage_tracker.is_all_dirty) {
         surface.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, color.COLOR_SEA_GRAY);
         drawHeader(surface);
-        drawLeftPane(surface);
-        drawShellPane(surface, dma_phys, token);
-        drawRightPane(surface);
-        drawGuestConsolePane(surface, dma_phys, token);
+        if (focused_pane == .cluster_ops) {
+            drawClusterOpsPane(surface);
+        } else {
+            drawLeftPane(surface);
+            drawShellPane(surface, dma_phys, token);
+            drawRightPane(surface);
+            drawGuestConsolePane(surface, dma_phys, token);
+        }
         drawBottomBar(surface);
         if (help_modal.isOpen()) {
             drawHelpModal(surface);
@@ -1631,25 +2006,31 @@ fn drawTui(dma_phys: u64, token: u64) void {
     if (damage_tracker.isDirty(header_rect)) {
         drawHeader(surface);
     }
-    if (damage_tracker.isDirty(left_panel_rect)) {
-        drawLeftPane(surface);
-    }
-    if (damage_tracker.isDirty(shell_panel_rect)) {
-        // Check if only the prompt row is dirty vs the full shell panel
-        const log_area = Rect.init(shell_panel_rect.x, shell_panel_rect.y, shell_panel_rect.w, shell_panel_rect.h - 32);
-        if (damage_tracker.isDirty(log_area)) {
-            drawShellPane(surface, dma_phys, token);
-        } else if (damage_tracker.isDirty(shell_prompt_rect)) {
-            drawShellPrompt(surface);
-        } else {
-            drawShellPane(surface, dma_phys, token);
+    if (focused_pane == .cluster_ops) {
+        if (damage_tracker.isDirty(cluster_work_rect)) {
+            drawClusterOpsPane(surface);
         }
-    }
-    if (damage_tracker.isDirty(right_panel_rect)) {
-        drawRightPane(surface);
-    }
-    if (damage_tracker.isDirty(console_panel_rect)) {
-        drawGuestConsolePane(surface, dma_phys, token);
+    } else {
+        if (damage_tracker.isDirty(left_panel_rect)) {
+            drawLeftPane(surface);
+        }
+        if (damage_tracker.isDirty(shell_panel_rect)) {
+            // Check if only the prompt row is dirty vs the full shell panel
+            const log_area = Rect.init(shell_panel_rect.x, shell_panel_rect.y, shell_panel_rect.w, shell_panel_rect.h - 32);
+            if (damage_tracker.isDirty(log_area)) {
+                drawShellPane(surface, dma_phys, token);
+            } else if (damage_tracker.isDirty(shell_prompt_rect)) {
+                drawShellPrompt(surface);
+            } else {
+                drawShellPane(surface, dma_phys, token);
+            }
+        }
+        if (damage_tracker.isDirty(right_panel_rect)) {
+            drawRightPane(surface);
+        }
+        if (damage_tracker.isDirty(console_panel_rect)) {
+            drawGuestConsolePane(surface, dma_phys, token);
+        }
     }
     if (damage_tracker.isDirty(bottom_bar_rect)) {
         drawBottomBar(surface);
@@ -2135,9 +2516,137 @@ fn drawGuestConsolePane(surface: Surface, dma_phys: u64, token: u64) void {
     surface.drawText(69, 52, bar_fg, color.COLOR_INPUT_BG, prompt_buf[0..pp]);
 }
 
+fn drawClusterOpsPane(surface: Surface) void {
+    cluster_panel.render(surface);
+
+    // Operator RBAC & Quorum Banner
+    surface.fillRect(16, 44, SCREEN_WIDTH - 32, 44, color.COLOR_INPUT_BG);
+    var rbac_line: [96]u8 = undefined;
+    var rp: usize = 0;
+    appendStr(&rbac_line, &rp, "RBAC Role: ");
+    appendStr(&rbac_line, &rp, mgmtRoleName(cluster_role));
+    appendStr(&rbac_line, &rp, " (Actor #");
+    appendDec(&rbac_line, &rp, cluster_actor_id);
+    appendStr(&rbac_line, &rp, ")   |   [R] Switch Role   [F5] Refresh   [Esc] Exit");
+    surface.drawText(6, 3, color.COLOR_GOLDEN_YELLOW, color.COLOR_INPUT_BG, rbac_line[0..rp]);
+
+    if (!cluster_snapshot_valid) {
+        surface.drawText(8, 3, color.COLOR_HIGHLIGHT, color.COLOR_INPUT_BG, "Querying clusterd ManagementPlane snapshot...");
+    } else {
+        const s = &cluster_snapshot;
+        var qline: [96]u8 = undefined;
+        var qp: usize = 0;
+        if (s.self_fenced != 0) {
+            appendStr(&qline, &qp, "[SELF-FENCED] ");
+        } else if (s.has_quorum == 0) {
+            appendStr(&qline, &qp, "[NO-QUORUM] ");
+        } else {
+            appendStr(&qline, &qp, "[QUORUM OK] ");
+        }
+        appendStr(&qline, &qp, "Role=");
+        appendStr(&qline, &qp, consensusRoleName(s.consensus_role));
+        appendStr(&qline, &qp, " Term=");
+        appendDec(&qline, &qp, s.current_term);
+        appendStr(&qline, &qp, " Epoch=");
+        appendDec(&qline, &qp, s.fencing_epoch);
+        appendStr(&qline, &qp, " KeyEp=");
+        appendDec(&qline, &qp, s.key_epoch);
+        appendStr(&qline, &qp, " Rev=");
+        appendDec(&qline, &qp, s.observed_revision);
+        appendStr(&qline, &qp, "/");
+        appendDec(&qline, &qp, s.desired_revision);
+        const qcolor: u32 = if (s.self_fenced != 0 or s.has_quorum == 0)
+            color.COLOR_RED
+        else if (s.observed_revision < s.desired_revision)
+            color.COLOR_GOLDEN_YELLOW
+        else
+            color.COLOR_GREEN;
+        surface.drawText(8, 3, qcolor, color.COLOR_INPUT_BG, qline[0..qp]);
+    }
+
+    // Action Bar
+    surface.drawText(12, 3, color.COLOR_HIGHLIGHT, color.COLOR_PANEL_BG, "Actions: [G]enesis/Init  [A]dmit Node  [F]ence Node  [D]Remove  [K]Rotate Key  [N]Create VM");
+    if (cluster_action_status_len > 0) {
+        surface.drawText(14, 3, cluster_action_status_color, color.COLOR_PANEL_BG, cluster_action_status_buf[0..cluster_action_status_len]);
+    }
+
+    // Left Card: Cluster Nodes + Span-Weave Health
+    surface.fillRect(16, 132, 380, 428, color.COLOR_INPUT_BG);
+    surface.drawText(17, 3, color.COLOR_GOLDEN_YELLOW, color.COLOR_INPUT_BG, "--- Cluster Nodes & Span-Weave Health ---");
+    surface.drawText(19, 3, color.COLOR_DIM, color.COLOR_INPUT_BG, "Sel ID  Role      Auth Fenc VMs Mem(MB)");
+    if (cluster_snapshot_valid and cluster_snapshot.node_count > 0) {
+        const ncount: usize = @min(@as(usize, cluster_snapshot.node_count), proto_clusterd.MGMT_SNAPSHOT_MAX_NODES);
+        for (cluster_snapshot.nodes[0..ncount], 0..) |node, idx| {
+            const row: u32 = 21 + @as(u32, @intCast(idx)) * 2;
+            var nbuf: [48]u8 = undefined;
+            var np: usize = 0;
+            appendStr(&nbuf, &np, if (idx == cluster_selected_node) "> " else "  ");
+            appendDec(&nbuf, &np, node.node_id);
+            while (np < 6) : (np += 1) nbuf[np] = ' ';
+            appendStr(&nbuf, &np, nodeRoleName(node.role));
+            while (np < 16) : (np += 1) nbuf[np] = ' ';
+            appendStr(&nbuf, &np, if (node.authenticated != 0) "yes  " else "no   ");
+            appendStr(&nbuf, &np, if (node.fenced != 0) "YES  " else "no   ");
+            appendDec(&nbuf, &np, node.active_vms);
+            appendStr(&nbuf, &np, "   ");
+            appendDec(&nbuf, &np, node.free_mem_pages / 256);
+            const nfg: u32 = if (node.fenced != 0)
+                color.COLOR_RED
+            else if (idx == cluster_selected_node)
+                color.COLOR_GOLDEN_YELLOW
+            else
+                color.COLOR_WHITE;
+            surface.drawText(row, 3, nfg, color.COLOR_INPUT_BG, nbuf[0..np]);
+        }
+
+        // Span-Weave Health Card Footer
+        var sw_buf: [48]u8 = undefined;
+        var sp: usize = 0;
+        appendStr(&sw_buf, &sp, "Span-Weave Extents: ");
+        appendDec(&sw_buf, &sp, cluster_snapshot.sw_committed_extents);
+        appendStr(&sw_buf, &sp, "  Replicas: ");
+        appendDec(&sw_buf, &sp, cluster_snapshot.sw_healthy_replicas);
+        appendStr(&sw_buf, &sp, "  Degraded: ");
+        appendDec(&sw_buf, &sp, cluster_snapshot.sw_degraded_extents);
+        surface.drawText(60, 3, color.COLOR_GREEN, color.COLOR_INPUT_BG, sw_buf[0..sp]);
+    } else {
+        surface.drawText(22, 3, color.COLOR_DIM, color.COLOR_INPUT_BG, "(No cluster nodes reported yet)");
+    }
+
+    // Right Card: Live RBAC Audit Log Tail
+    surface.fillRect(408, 132, 376, 428, color.COLOR_INPUT_BG);
+    surface.drawText(17, 52, color.COLOR_GOLDEN_YELLOW, color.COLOR_INPUT_BG, "--- ManagementPlane RBAC Audit Log ---");
+    surface.drawText(19, 52, color.COLOR_DIM, color.COLOR_INPUT_BG, "#Seq Act Role         Status      Node");
+    if (cluster_snapshot_valid and cluster_snapshot.audit_count > 0) {
+        const acount: usize = @min(@as(usize, cluster_snapshot.audit_count), proto_clusterd.MGMT_SNAPSHOT_MAX_AUDIT);
+        for (cluster_snapshot.audit_tail[0..acount], 0..) |a, idx| {
+            const row: u32 = 21 + @as(u32, @intCast(idx)) * 2;
+            var abuf: [48]u8 = undefined;
+            var ap: usize = 0;
+            appendDec(&abuf, &ap, a.seq);
+            while (ap < 5) : (ap += 1) abuf[ap] = ' ';
+            appendStr(&abuf, &ap, mgmtActionName(a.action));
+            while (ap < 17) : (ap += 1) abuf[ap] = ' ';
+            appendStr(&abuf, &ap, mgmtRoleName(a.role));
+            while (ap < 31) : (ap += 1) abuf[ap] = ' ';
+            appendStr(&abuf, &ap, mgmtStatusName(a.status));
+            while (ap < 43) : (ap += 1) abuf[ap] = ' ';
+            appendDec(&abuf, &ap, a.target_node_id);
+            const afg: u32 = switch (a.status) {
+                .ok => color.COLOR_GREEN,
+                .reconciling => color.COLOR_GOLDEN_YELLOW,
+                else => color.COLOR_RED,
+            };
+            surface.drawText(row, 52, afg, color.COLOR_INPUT_BG, abuf[0..ap]);
+        }
+    } else {
+        surface.drawText(22, 52, color.COLOR_DIM, color.COLOR_INPUT_BG, "(No ManagementPlane audit records yet)");
+    }
+}
+
 fn drawBottomBar(surface: Surface) void {
     surface.fillRect(bottom_bar_rect.x, bottom_bar_rect.y, bottom_bar_rect.w, bottom_bar_rect.h, color.COLOR_SEA_GRAY);
-    surface.drawText(73, 1, color.COLOR_WHITE, color.COLOR_SEA_GRAY, " [F1]Help [F2]Form [F3]VMs [F4]Shell [F6]Console [F7/F8]Switch VM [S]tart [K]ill");
+    surface.drawText(73, 1, color.COLOR_WHITE, color.COLOR_SEA_GRAY, " [F1]Help [F2]Form [F3]VMs [F4]Shell [F6]Console [F7/F8]VM [F9]Cluster [S]tart [K]ill");
 }
 
 fn drawHelpModal(surface: Surface) void {
@@ -2150,7 +2659,7 @@ fn drawHelpModal(surface: Surface) void {
     surface.drawText(base_row + 2, col, color.COLOR_WHITE, color.COLOR_MODAL_BG, "  [Tab] / [S-Tab]   Navigate Form fields & cycle TUI panes");
     surface.drawText(base_row + 4, col, color.COLOR_WHITE, color.COLOR_MODAL_BG, "  [F2] / [F3]       Direct jump to Form / VM Manager pane");
     surface.drawText(base_row + 6, col, color.COLOR_WHITE, color.COLOR_MODAL_BG, "  [F4] / [F6]       Direct jump to Varde Shell / Guest Console");
-    surface.drawText(base_row + 8, col, color.COLOR_WHITE, color.COLOR_MODAL_BG, "  [F7] / [F8]       Switch Guest Serial Console between MicroVMs");
+    surface.drawText(base_row + 8, col, color.COLOR_WHITE, color.COLOR_MODAL_BG, "  [F7] / [F8] / [F9] Switch Console VM / Cluster Operations pane");
 
     surface.drawText(base_row + 11, col, color.COLOR_GOLDEN_YELLOW, color.COLOR_MODAL_BG, "MICROVM PROVISIONING & ACTIONS:");
     surface.drawText(base_row + 13, col, color.COLOR_WHITE, color.COLOR_MODAL_BG, "  < CREATE & LAUNCH >  Validate configuration & launch MicroVM");

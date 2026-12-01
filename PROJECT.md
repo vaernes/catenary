@@ -1,10 +1,23 @@
-# Project: Catenary OS - Phase 21 (Live Multi-Node Cluster Wire Integration, Span-Weave NVMe Replication & AEAD Overlay)
+# Project: Catenary OS - Phases 22–26 (Cluster Management Front Ends, Cross-Node Overlay Switching, Durable NVMe Journal & Secure Boot Hardening)
 
-> **Scope and evidence:** QEMU with KVM/nested-VMX is the project's acceptance environment; physical-host acceptance and broader isolation testing are out of scope, not release gates. Phases 15 through 21 are complete against their declared QEMU scope. Note that QEMU verification does not establish physical power-loss durability on real storage media or physical-host hardware behavior.
+> **Scope and evidence:** QEMU with KVM/nested-VMX is the project's acceptance environment; physical-host acceptance and broader isolation testing are out of scope, not release gates. Phases 15 through 26 are complete against their declared QEMU/KVM scope. External third-party guest OS installation ISOs (such as Ubuntu or Windows) remain user-supplied and are not bundled with this repository. Note that QEMU verification does not establish physical power-loss durability on real storage media or physical-host hardware behavior.
 
 ## Architecture & Subsystems
 Catenary OS is a distributed exokernel operating system and Type-1 bare-metal hypervisor written in Zig (targeting Zig 0.17.1).
-Phase 21 integrates the Phase 15–20 protocols into live end-to-end multi-node Ring-3 execution over Virtio-Net IPv6 and NVMe hardware, alongside System V AMD64 stack alignment and LLVM+LLD codegen for all x86_64 Ring-3 services.
+Phases 22–26 complete the production control-plane, networking, persistence, HTTP management, and security-hardening layers on top of the Phase 21 live multi-node baseline:
+
+### Key Phase 22–26 Subsystems and Interface Contracts:
+1. **Common Native Cluster Setup & Management Front End — Phase 22 (`src/user/windowd.zig`, `src/user/clusterd.zig`, `src/user/protocols/clusterd_protocol.zig`)**:
+   - Added `Pane.cluster_ops` (`[F9]`) in `windowd` with RBAC role cycling (`[R]`), signed `MgmtRequest` actions (`[G]` initialize cluster, `[A]` admit peer, `[F]` fence/remove, `[D]` clear fence/health, `[K]` rotate keys, `[N]` step/list nodes, `[F5]` refresh), and compact `MgmtSnapshotRequest`/`MgmtSnapshotReply` snapshots (`<= 3072` bytes) backed by `clusterd` `ManagementPlane` and single-node genesis commit/quorum lease handling.
+2. **End-to-End Cross-Node Guest Overlay Switching — Phase 23 (`src/user/protocols/virtual_switch.zig`, `src/user/protocols/net_overlay.zig`, `src/user/netd.zig`)**:
+   - Wired dual-stack vSwitch egress validation (`validateEgressForOverlay`), remote ingress policy inspection (`decideRemoteIngress`), flow-table attachment revocation (`FlowTable.revokeForAttachment`, `matchRemoteReturnForPort`), and anti-fragmentation inspection (`FragmentGuard`) directly into live `netd` guest TX/RX paths and `OverlaySession` AEAD transport (`g_switch_lock`, `sendGuestFrameToMicrovmRx`).
+3. **Durable NVMe Cluster State & Audit Persistence — Phase 24 (`src/user/protocols/cluster_journal.zig`, `src/user/protocols/partition_metadata.zig`, `src/user/storaged.zig`, `src/user/clusterd.zig`)**:
+   - Reserved ping-pong NVMe journal sectors (`CLUSTER_STATE_LBA_A = 2048`, `CLUSTER_STATE_LBA_B = 2049`, `CLUSTER_JOURNAL_LBA_END = 2056`) accessed strictly by `CLUSTERD_ENDPOINT` with `CLUSTER_JOURNAL_VMID = 0xFFFF_FFFE` and CRC-32 `ClusterCheckpoint` validation + `BLK_WRITE_FUA` persistence across power cycles (`SMOKE_PROFILE=phase24`).
+4. **Browser / HTTP Management API Front End — Phase 25 (`src/user/protocols/http_mgmt.zig`, `src/user/clusterd.zig`, `src/user/netd.zig`)**:
+   - Added freestanding HTTP/1.1 dashboard (`GET /`) and authenticated JSON API (`GET /api/status`, `POST /api/mgmt` with `X-Catenary-Token` HMAC-style signature verification) listening on TCP port `8080`, hardened `netd` TCP socket ownership, ARP/peer resolution, and pre-`SYN|ACK` connect handling, and added follower commit-index sync plus idempotent `.sw_extent_commit` retry convergence across live 2-node QEMU clusters.
+5. **Production Security Hardening — Phase 26 (`tools/gen_service_manifest.zig`, `src/user/protocols/cluster_keys.zig`, `build.zig`, `src/main.zig`, `src/services/service_manager.zig`)**:
+   - Added build-time SHA-256 ELF manifest generation (`service_manifest.zig`) enforced by `-Dstrict_secure_boot` (default `true`), `-Dproduction` guard rejecting the default cluster secret, and HKDF-SHA256 domain-separated keys (`deriveMgmtKey`, `deriveOverlayPsk`, `deriveEnrollmentKey`) shared consistently across `clusterd`, `windowd`, and `netd`.
+   - Verified `zig build -Dproduction=true -Dcluster_secret=catenary-prod-acceptance-key-2026 --summary all` (22/22 steps), `zig build test-kernel --summary all` (4/4 steps), `./test_qemu_cluster.sh` (PASS, 8/8 Secure Boot services verified on Node A & Node B), and QEMU smoke profiles `phase22`, `phase24`, `phase10`, `phase18`, and `phase19` (all PASS).
 
 ### Key Phase 21 Subsystems and Interface Contracts:
 1. **Live Signed Mutual Enrollment & Monotonic Heartbeats (`src/user/clusterd.zig`)**:

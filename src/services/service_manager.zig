@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const limine = @import("../kernel/limine.zig");
 const pmm = @import("../kernel/pmm.zig");
 const scheduler = @import("../kernel/scheduler.zig");
@@ -120,11 +121,19 @@ fn launchService(
             main.serialWrite("\n");
             return error.LaunchFailed;
         } else if (!has_manifest_entry) {
+            if (build_options.strict_secure_boot) {
+                main.serialWrite("SECURE BOOT FATAL: Missing manifest entry for ");
+                main.serialWrite(serviceName(kind));
+                main.serialWrite("\n");
+                return error.LaunchFailed;
+            }
             main.serialWrite("SECURE BOOT WARNING: No manifest entry for ");
             main.serialWrite(serviceName(kind));
             main.serialWrite(". Permissive mode active.\n");
         } else {
-            main.serialWrite("SECURE BOOT: Service verified.\n");
+            main.serialWrite("SECURE BOOT: Service verified (");
+            main.serialWrite(serviceName(kind));
+            main.serialWrite(")\n");
         }
     }
 

@@ -12,6 +12,7 @@
 pub const MAGIC: u32 = 0x53544F52; // 'STOR'
 pub const VERSION: u16 = 1;
 pub const HOST_METADATA_VMID: u32 = 0xC0DE_0001;
+pub const CLUSTER_JOURNAL_VMID: u32 = 0xFFFF_FFFE;
 
 // ---------------------------------------------------------------------------
 // Request (sent TO storaged)
