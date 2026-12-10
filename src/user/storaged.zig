@@ -782,7 +782,7 @@ pub export fn umain() noreturn {
     var found = false;
     outer: {
         var bus: u8 = 0;
-        while (bus < 1) : (bus += 1) {
+        while (bus < 8) : (bus += 1) {
             var dev: u8 = 0;
             while (dev < 32) : (dev += 1) {
                 if (pciRead(bus, dev, 0, 0, 4, g_token) & 0xFFFF == 0xFFFF) continue;

@@ -43,6 +43,8 @@ pub const Slot = struct {
     pending_recv_pages: [16]u64 = @splat(0),
     /// Physical pages owned by this service in its 16-slot DMA window.
     dma_pages: [16]u64 = @splat(0),
+    /// Next anonymous heap virtual address for SYS_MMAP (16 MiB cap per service).
+    heap_next_va: u64 = 0x0000_6000_0000_0000,
     /// Number of DIPC pages currently in-flight from this service.
     /// Used for rate limiting to prevent resource exhaustion.
     inflight_dipc_pages: u32 = 0,
@@ -404,6 +406,32 @@ pub fn ownsDmaPage(service_id: u32, phys_page: u64) bool {
     return false;
 }
 
+/// Reserve a contiguous virtual range in this service's anonymous heap arena (0x6000_0000_0000..+16MiB).
+pub fn reserveHeapRange(service_id: u32, num_pages: u32) ?u64 {
+    if (num_pages == 0 or num_pages > 64) return null;
+    const HEAP_LIMIT: u64 = 0x0000_6000_0100_0000; // 16 MiB per service
+    const slot = findMutable(service_id) orelse return null;
+    const bytes = @as(u64, num_pages) * 4096;
+    if (slot.heap_next_va > HEAP_LIMIT or bytes > HEAP_LIMIT - slot.heap_next_va) return null;
+    const base = slot.heap_next_va;
+    slot.heap_next_va += bytes;
+    return base;
+}
+
+/// Drain all pending delivered receive pages for `service_id` (used on fault/exit cleanup).
+pub fn drainPendingRecvPages(service_id: u32, out: *[16]u64) usize {
+    const slot = findMutable(service_id) orelse return 0;
+    var count: usize = 0;
+    for (&slot.pending_recv_pages) |*p| {
+        if (p.* != 0) {
+            out[count] = p.*;
+            p.* = 0;
+            count += 1;
+        }
+    }
+    return count;
+}
+
 /// Return the slot at index `i` (0 … MAX_SERVICES-1) by value, or null if
 /// the index is out of range. The shell and diagnostics code uses this to
 /// iterate all slots without exposing the raw array.
@@ -464,4 +492,11 @@ test "DMA and delivered recv page ownership tracking rejects foreign physical pa
     const zero_node = dipc.Ipv6Addr{ .bytes = @splat(0) };
     try std.testing.expect(!registerRemoteService(99, 9999, 0, zero_node));
     try std.testing.expect(!registerRemoteService(99, @backingInt(service_bootstrap.ServiceKind.netd), 255, zero_node));
+
+    // Verify per-service SYS_MMAP heap reservation bounds.
+    const h0 = reserveHeapRange(sid, 4) orelse return error.TestUnexpectedResult;
+    const h1 = reserveHeapRange(sid, 2) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(h0 + 4 * 4096, h1);
+    try std.testing.expectEqual(@as(?u64, null), reserveHeapRange(sid, 0));
+    try std.testing.expectEqual(@as(?u64, null), reserveHeapRange(sid, 65));
 }

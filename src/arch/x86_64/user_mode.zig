@@ -254,10 +254,28 @@ pub export fn userModeGpBridge(error_code: u64, rip: u64, cs: u64, flags: u64, r
     current_user_state.demo_error_code = error_code;
     current_user_state.demo_fault_rip = rip;
 
-    // Ring-3 fault: park the thread to prevent an infinite fault loop.
+    // Ring-3 fault: record fault state, reclaim owned DIPC/IRQ resources, and park thread.
     const t_gp = scheduler.get_current_thread();
+    reclaimFaultedServiceResources(t_gp.sid, error_code, rip);
     t_gp.state = .Waiting;
     scheduler.schedule();
+}
+
+fn reclaimFaultedServiceResources(sid: u32, fault_code: u64, fault_addr: u64) void {
+    if (sid == 0) return;
+    _ = service_registry.markFaulted(sid, fault_code, fault_addr);
+    @import("irq_broker.zig").releaseAllForService(sid);
+    const recv_phys = service_registry.clearRecvPage(sid);
+    if (recv_phys != 0) {
+        pmm.freePage(recv_phys);
+        service_registry.releaseDipcSlot(sid);
+    }
+    var pending: [16]u64 = @splat(0);
+    const count = service_registry.drainPendingRecvPages(sid, &pending);
+    for (pending[0..count]) |p| {
+        pmm.freePage(p);
+        service_registry.releaseDipcSlot(sid);
+    }
 }
 
 pub export fn userModePfBridge(error_code: u64, cr2: u64, rip: u64, cs: u64) void {
@@ -285,9 +303,10 @@ pub export fn userModePfBridge(error_code: u64, cr2: u64, rip: u64, cs: u64) voi
     printHex(cs);
     serialWrite("\n");
 
-    // If Ring-3 fault, park the thread to prevent an infinite fault loop.
+    // If Ring-3 fault, record fault state, reclaim owned resources, and park thread.
     if (user_fault) {
         const t_pf = scheduler.get_current_thread();
+        reclaimFaultedServiceResources(t_pf.sid, error_code, cr2);
         t_pf.state = .Waiting;
         scheduler.schedule();
     } else {
@@ -798,14 +817,41 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             const sid = service_registry.serviceIdForCapability(token) orelse return 0xFFFFFFFF;
             const kind = service_registry.getServiceKind(sid) orelse return 0xFFFFFFFF;
             if (kind != .storaged and kind != .netd) return 0xFFFFFFFF;
-            pciAcquire();
-            defer pciRelease();
             const bus = @as(u8, @truncate(arg0 >> 24));
             const dev = @as(u8, @truncate(arg0 >> 16));
             const func = @as(u8, @truncate(arg0 >> 8));
             const off = @as(u8, @truncate(arg0));
             const size = @as(u8, @truncate(arg1 >> 32));
             const val = @as(u32, @truncate(arg1));
+
+            // Prefer PCIe ECAM MMIO (discovered via ACPI MCFG) when available; fall back to 0xCF8/0xCFC.
+            const acpi_mod = @import("acpi.zig");
+            if (acpi_mod.ecamPhysAddr(bus, dev, func, off)) |ecam_phys| {
+                const ecam_va = ecam_phys + hhdm_offset;
+                if (op == abi.SYS_PCI_READ_CONFIG) {
+                    return switch (size) {
+                        1 => @as(u64, @as(*volatile u8, @ptrFromInt(ecam_va)).*),
+                        2 => if ((off & 1) == 0) @as(u64, @as(*volatile u16, @ptrFromInt(ecam_va)).*) else 0xFFFFFFFF,
+                        4 => if ((off & 3) == 0) @as(u64, @as(*volatile u32, @ptrFromInt(ecam_va)).*) else 0xFFFFFFFF,
+                        else => 0xFFFFFFFF,
+                    };
+                } else {
+                    switch (size) {
+                        1 => @as(*volatile u8, @ptrFromInt(ecam_va)).* = @as(u8, @truncate(val)),
+                        2 => if ((off & 1) == 0) {
+                            @as(*volatile u16, @ptrFromInt(ecam_va)).* = @as(u16, @truncate(val));
+                        },
+                        4 => if ((off & 3) == 0) {
+                            @as(*volatile u32, @ptrFromInt(ecam_va)).* = val;
+                        },
+                        else => {},
+                    }
+                    return 0;
+                }
+            }
+
+            pciAcquire();
+            defer pciRelease();
             const addr = 0x80000000 | (@as(u32, bus) << 16) | (@as(u32, dev) << 11) | (@as(u32, func) << 8) | (off & 0xfc);
             cpu.outl(0xcf8, addr);
             const base_port: u16 = 0xcfc;
@@ -970,6 +1016,46 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
         },
         abi.SYS_CLOCK_NS => {
             return @import("timer.zig").monotonicNs();
+        },
+        abi.SYS_MMAP => {
+            const sid31 = service_registry.serviceIdForCapability(token) orelse return 0;
+            const pml4_31 = service_registry.getTaskBoundAddressSpace(sid31) orelse return 0;
+            const num_pages = @as(u32, @truncate(arg0));
+            const base_va = service_registry.reserveHeapRange(sid31, num_pages) orelse return 0;
+            var idx31: u32 = 0;
+            while (idx31 < num_pages) : (idx31 += 1) {
+                const frame = pmm.allocPage() orelse return 0;
+                const frame_bytes: [*]u8 = @ptrFromInt(frame + hhdm_offset);
+                @memset(frame_bytes[0..pmm.PAGE_SIZE], 0);
+                task_loader.mapPageInAddressSpace(
+                    pml4_31,
+                    hhdm_offset,
+                    base_va + @as(u64, idx31) * pmm.PAGE_SIZE,
+                    frame,
+                    task_loader.USER_DATA_PAGE_FLAGS,
+                ) catch {
+                    pmm.freePage(frame);
+                    return 0;
+                };
+            }
+            cpu.writeCr3(pml4_31);
+            return base_va;
+        },
+        abi.SYS_IRQ_BIND => {
+            const sid32 = service_registry.serviceIdForCapability(token) orelse return 0;
+            const kind32 = service_registry.getServiceKind(sid32) orelse return 0;
+            if (kind32 != .netd and kind32 != .storaged) return 0;
+            const irq_broker = @import("irq_broker.zig");
+            const vec = irq_broker.bindVector(sid32) orelse return 0;
+            return (@as(u64, vec) << 32) | irq_broker.MSI_ADDR_BSP_DEFAULT;
+        },
+        abi.SYS_IRQ_WAIT => {
+            const sid33 = service_registry.serviceIdForCapability(token) orelse return 0xFFFFFFFF;
+            const kind33 = service_registry.getServiceKind(sid33) orelse return 0xFFFFFFFF;
+            if (kind33 != .netd and kind33 != .storaged) return 0xFFFFFFFF;
+            const vec = @as(u8, @truncate(arg0));
+            const irq_broker = @import("irq_broker.zig");
+            return irq_broker.consumePending(sid33, vec) orelse 0xFFFFFFFF;
         },
         else => {
             return 0xFFFFFFFF;

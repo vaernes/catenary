@@ -35,6 +35,7 @@ const user_mode = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/user_mod
 const hvm = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/hvm.zig") else struct {};
 const smp = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/smp.zig") else struct {};
 const acpi = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/acpi.zig") else struct {};
+const ioapic = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/ioapic.zig") else struct {};
 const stack_protector = @import("kernel/stack_protector.zig");
 const wx_enforce = @import("kernel/wx_enforce.zig");
 
@@ -550,6 +551,11 @@ pub export fn _kernel_main() callconv(.c) noreturn {
                     bootLog(" dmar=");
                     bootLog(if (topo.dmar_present) "yes" else "no");
                     bootLog("\n");
+                    if (ioapic.init(hhdm.offset)) {
+                        bootLog("IOAPIC: initialized entries=");
+                        printDec(ioapic.maxEntries());
+                        bootLog("\n");
+                    }
                 } else {
                     bootLog("ACPI: RSDP unavailable, using CPUID fallback\n");
                 }

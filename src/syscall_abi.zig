@@ -183,3 +183,15 @@ pub const SYS_VM_CONSOLE_INJECT: u64 = 29;
 /// Read calibrated monotonic nanoseconds since boot (u64).
 /// Available to all Ring-3 services for accurate timeouts, leases, and RTOs.
 pub const SYS_CLOCK_NS: u64 = 30;
+
+/// Allocate `arg0` (1..64) anonymous zeroed non-executable heap pages in the caller's address space.
+/// Returns base user virtual address (0x6000_0000_0000+ arena) on success, 0 on failure.
+pub const SYS_MMAP: u64 = 31;
+
+/// Allocate and bind a hardware MSI/IOAPIC IRQ vector (0x40..0x4F) to the calling driver service.
+/// Returns (vector << 32) | msi_addr_low on success, 0 on failure. Restricted to netd/storaged.
+pub const SYS_IRQ_BIND: u64 = 32;
+
+/// Atomically consume pending interrupts for a bound IRQ vector (`arg0 = vector`).
+/// Returns pending interrupt count (u64), or 0xFFFFFFFF if unauthorized. Restricted to netd/storaged.
+pub const SYS_IRQ_WAIT: u64 = 33;

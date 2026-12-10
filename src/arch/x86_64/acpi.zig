@@ -66,6 +66,19 @@ pub fn getTopology() *const PlatformTopology {
     return &g_topology;
 }
 
+/// Compute the physical PCIe ECAM address for (bus, dev, func, off) if MCFG was parsed
+/// and the ECAM window resides within Limine's 4 GiB HHDM coverage.
+pub fn ecamPhysAddr(bus: u8, dev: u8, func: u8, off: u16) ?u64 {
+    if (!g_topology.mcfg_present or g_topology.ecam_phys_base == 0) return null;
+    if (g_topology.ecam_phys_base >= 0x1_0000_0000) return null;
+    if (dev >= 32 or func >= 8 or off >= 4096) return null;
+    if (bus < g_topology.ecam_start_bus or bus > g_topology.ecam_end_bus) return null;
+    const bus_off = @as(u64, bus - g_topology.ecam_start_bus) << 20;
+    const dev_off = @as(u64, dev) << 15;
+    const func_off = @as(u64, func) << 12;
+    return g_topology.ecam_phys_base + bus_off + dev_off + func_off + off;
+}
+
 pub fn validateChecksum(bytes: []const u8) bool {
     var sum: u8 = 0;
     for (bytes) |b| sum +%= b;
@@ -332,4 +345,9 @@ test "acpi: HPET and MCFG table parsers extract MMIO/ECAM bases" {
     try std.testing.expect(topo.mcfg_present);
     try std.testing.expectEqual(@as(u64, 0xB000_0000), topo.ecam_phys_base);
     try std.testing.expectEqual(@as(u8, 255), topo.ecam_end_bus);
+
+    g_topology = topo;
+    try std.testing.expectEqual(@as(?u64, 0xB000_0000 + (2 << 20) + (3 << 15) + (1 << 12) + 0x10), ecamPhysAddr(2, 3, 1, 0x10));
+    try std.testing.expectEqual(@as(?u64, null), ecamPhysAddr(0, 32, 0, 0));
+    g_topology = .{};
 }

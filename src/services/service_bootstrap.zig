@@ -149,22 +149,21 @@ pub fn validate(desc: Descriptor) DescriptorError!void {
 
 /// Check whether a given syscall op is allowed for the specified service kind.
 pub fn isSyscallAllowed(kind: ServiceKind, op: u64) bool {
-    if (op > 31) return false;
+    if (op > 63) return false;
     const mask = allowedSyscallMask(kind);
-    return (mask & (@as(u32, 1) << @as(u5, @intCast(op)))) != 0;
+    return (mask & (@as(u64, 1) << @as(u6, @intCast(op)))) != 0;
 }
 
-fn allowedSyscallMask(kind: ServiceKind) u32 {
-    // Helper: turn an op constant into the corresponding bit position.
-    // All op values fit in u5 (0..31); comptime-check enforced by @as.
+fn allowedSyscallMask(kind: ServiceKind) u64 {
+    // Helper: turn an op constant into the corresponding bit position (0..63).
     const bit = struct {
-        fn of(op: u64) u32 {
-            return @as(u32, 1) << @as(u5, @intCast(op));
+        fn of(op: u64) u64 {
+            return @as(u64, 1) << @as(u6, @intCast(op));
         }
     }.of;
 
-    // Shared IPC and diagnostics ops available to all user services.
-    const base_mask: u32 =
+    // Shared IPC, memory, time, and diagnostics ops available to all user services.
+    const base_mask: u64 =
         bit(abi.SYS_REGISTER) |
         bit(abi.SYS_RECV) |
         bit(abi.SYS_TRY_RECV) |
@@ -175,7 +174,8 @@ fn allowedSyscallMask(kind: ServiceKind) u32 {
         bit(abi.SYS_MAP_RECV) |
         bit(abi.SYS_YIELD) |
         bit(abi.SYS_SPAWN_THREAD) |
-        bit(abi.SYS_CLOCK_NS);
+        bit(abi.SYS_CLOCK_NS) |
+        bit(abi.SYS_MMAP);
 
     return switch (kind) {
         .netd => base_mask |
@@ -183,13 +183,17 @@ fn allowedSyscallMask(kind: ServiceKind) u32 {
             bit(abi.SYS_PCI_READ_CONFIG) |
             bit(abi.SYS_PCI_WRITE_CONFIG) |
             bit(abi.SYS_PORT_IN) |
-            bit(abi.SYS_PORT_OUT),
+            bit(abi.SYS_PORT_OUT) |
+            bit(abi.SYS_IRQ_BIND) |
+            bit(abi.SYS_IRQ_WAIT),
         .storaged => base_mask |
             bit(abi.SYS_MAP_MMIO) |
             bit(abi.SYS_PCI_READ_CONFIG) |
             bit(abi.SYS_PCI_WRITE_CONFIG) |
             bit(abi.SYS_PORT_IN) |
-            bit(abi.SYS_PORT_OUT),
+            bit(abi.SYS_PORT_OUT) |
+            bit(abi.SYS_IRQ_BIND) |
+            bit(abi.SYS_IRQ_WAIT),
         .dashd => base_mask |
             bit(abi.SYS_FB_DRAW) |
             bit(abi.SYS_FB_DRAW_COLORED) |

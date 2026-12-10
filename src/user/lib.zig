@@ -93,6 +93,9 @@ pub const SYS_SPAWN_THREAD = abi.SYS_SPAWN_THREAD;
 pub const SYS_GET_VM_CONSOLE_LOG = abi.SYS_GET_VM_CONSOLE_LOG;
 pub const SYS_VM_CONSOLE_INJECT = abi.SYS_VM_CONSOLE_INJECT;
 pub const SYS_CLOCK_NS = abi.SYS_CLOCK_NS;
+pub const SYS_MMAP = abi.SYS_MMAP;
+pub const SYS_IRQ_BIND = abi.SYS_IRQ_BIND;
+pub const SYS_IRQ_WAIT = abi.SYS_IRQ_WAIT;
 
 pub const DIPC_RECV_VA: u64 = 0x0000_7F00_0000_0000;
 pub const DMA_BASE_VA: u64 = 0x0000_7D00_0000_0000;
@@ -192,6 +195,21 @@ pub fn serialWrite(s: []const u8) void {
 /// Read calibrated monotonic nanoseconds since boot from the kernel.
 pub fn clockNs(token: u64) u64 {
     return syscall(SYS_CLOCK_NS, 0, 0, token);
+}
+
+/// Map `num_pages` (1..64) anonymous zeroed non-executable heap pages into this service.
+pub fn mmapPages(num_pages: u64, token: u64) u64 {
+    return syscall(SYS_MMAP, num_pages, 0, token);
+}
+
+/// Bind a hardware MSI/IOAPIC IRQ vector to this driver service (netd/storaged only).
+pub fn irqBind(token: u64) u64 {
+    return syscall(SYS_IRQ_BIND, 0, 0, token);
+}
+
+/// Consume pending hardware interrupt notifications for `vector`.
+pub fn irqWait(vector: u8, token: u64) u64 {
+    return syscall(SYS_IRQ_WAIT, vector, 0, token);
 }
 
 /// Spawn an additional Ring-3 thread for this service in the same address space.
