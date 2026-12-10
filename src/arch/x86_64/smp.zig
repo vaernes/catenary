@@ -8,6 +8,8 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const vmx = @import("vmx.zig");
 const cpu = @import("cpu.zig");
+const acpi = @import("acpi.zig");
+const timer = @import("timer.zig");
 const paging = @import("paging.zig");
 const idt = @import("idt.zig");
 const gdt = @import("gdt.zig");
@@ -140,9 +142,73 @@ fn delay200us() void {
 
 const LAPIC_PHYS_BASE: u64 = 0xFEE0_0000;
 var g_lapic_va: u64 = 0;
+var g_lapic_ticks_per_10ms: u32 = 100_000;
+const EOI: usize = 0x0B0;
 const SVR: usize = 0x0F0;
 const ICR_LOW: usize = 0x300;
 const ICR_HIGH: usize = 0x310;
+const LVT_TIMER: usize = 0x320;
+const TIMER_INIT: usize = 0x380;
+const TIMER_CURR: usize = 0x390;
+const TIMER_DIV: usize = 0x3E0;
+pub const LAPIC_TIMER_VECTOR: u8 = 0xEF;
+
+pub fn lapicEoi() void {
+    if (g_lapic_va != 0) {
+        lapicWrite(EOI, 0);
+    }
+}
+
+fn calibrateLapicAndTsc() void {
+    if (g_lapic_va == 0) return;
+
+    // Configure PIT channel 2 for a 10ms one-shot gate (11932 ticks @ 1.193182 MHz).
+    const pit_gate = cpu.inb(0x61);
+    cpu.outb(0x61, (pit_gate & 0xFD) | 0x01); // speaker off, ch2 gate enabled
+    cpu.outb(0x43, 0xB0); // ch2, lobyte/hibyte, mode 0 (one-shot), binary
+    const pit_count: u16 = 11_932;
+    cpu.outb(0x42, @truncate(pit_count & 0xFF));
+    cpu.outb(0x42, @truncate(pit_count >> 8));
+
+    // Start LAPIC timer (divide by 16, masked) and snapshot TSC.
+    lapicWrite(TIMER_DIV, 0x3);
+    lapicWrite(LVT_TIMER, 1 << 16);
+    const tsc_start = cpu.rdtsc();
+    lapicWrite(TIMER_INIT, 0xFFFF_FFFF);
+
+    // Wait for PIT channel 2 output bit (bit 5 of port 0x61) with bounded safety limit.
+    var guard: u32 = 0;
+    while ((cpu.inb(0x61) & 0x20) == 0 and guard < 20_000_000) : (guard += 1) {
+        asm volatile ("pause");
+    }
+
+    const lapic_curr = lapicRead(TIMER_CURR);
+    const tsc_end = cpu.rdtsc();
+    lapicWrite(TIMER_INIT, 0);
+    cpu.outb(0x61, pit_gate & 0xFC);
+
+    if (guard < 20_000_000) {
+        const lapic_elapsed = 0xFFFF_FFFF -% lapic_curr;
+        if (lapic_elapsed >= 1_000 and lapic_elapsed <= 100_000_000) {
+            g_lapic_ticks_per_10ms = lapic_elapsed;
+        }
+        const tsc_elapsed = tsc_end -% tsc_start;
+        // 10ms elapsed -> tsc_khz = tsc_elapsed / 10
+        timer.setCalibratedTscKhz(tsc_elapsed / 10);
+    } else {
+        timer.setCalibratedTscKhz(2_000_000);
+    }
+}
+
+fn enableApLapicTimer() void {
+    if (g_lapic_va == 0) return;
+    // Software-enable this AP's LAPIC and arm a 100 Hz (10ms) periodic preemption timer.
+    const svr = lapicRead(SVR);
+    lapicWrite(SVR, svr | 0x100 | 0xFF);
+    lapicWrite(TIMER_DIV, 0x3); // divide by 16
+    lapicWrite(LVT_TIMER, @as(u32, LAPIC_TIMER_VECTOR) | (1 << 17)); // periodic mode
+    lapicWrite(TIMER_INIT, g_lapic_ticks_per_10ms);
+}
 
 fn lapicRead(offset: usize) u32 {
     const reg: *volatile u32 = @ptrFromInt(g_lapic_va + offset);
@@ -227,6 +293,9 @@ export fn apEntry(ap_idx: u64) callconv(.c) noreturn {
     if (build_options.vmm_active) {
         vmx.initApCore(@as(usize, @intCast(ap_idx)));
     }
+
+    // 7b. Arm per-AP LAPIC 100 Hz periodic preemption timer (vector 0xEF)
+    enableApLapicTimer();
 
     // 8. Handshake with BSP: mark online
     @atomicStore(bool, &ap_online_flag, true, .seq_cst);
@@ -336,36 +405,54 @@ pub fn init(hhdm_offset: u64) void {
     }
 
     const c1 = cpu.cpuid(1, 0);
-    const bsp_apic_id: u8 = @truncate(c1.ebx >> 24);
+    const bsp_apic_id: u32 = @truncate(c1.ebx >> 24);
     const max_ids: u8 = @truncate((c1.ebx >> 16) & 0xFF);
     cpus[0].lapic_id = bsp_apic_id;
+
+    const topo = acpi.getTopology();
+    const lapic_phys = if (topo.valid and topo.lapic_phys_base != 0) topo.lapic_phys_base else LAPIC_PHYS_BASE;
+
+    // Set up xAPIC MMIO via Limine HHDM and calibrate LAPIC + TSC against PIT ch2.
+    g_lapic_va = hhdm_offset + lapic_phys;
+    const svr = lapicRead(SVR);
+    lapicWrite(SVR, svr | 0x100 | 0xFF);
+    calibrateLapicAndTsc();
+
+    var target_ap_ids: [7]u32 = @splat(0);
+    var ap_count: usize = 0;
+    if (topo.valid and topo.cpu_count > 1) {
+        for (topo.apic_ids[0..topo.cpu_count]) |apic_id| {
+            if (apic_id == bsp_apic_id) continue;
+            if (ap_count >= target_ap_ids.len) break;
+            target_ap_ids[ap_count] = apic_id;
+            ap_count += 1;
+        }
+    } else if (max_ids > 1) {
+        const fallback_aps = @min(@as(usize, max_ids - 1), target_ap_ids.len);
+        for (0..fallback_aps) |idx| {
+            target_ap_ids[idx] = @intCast(idx + 1);
+        }
+        ap_count = fallback_aps;
+    }
 
     serialAcquire();
     serialWrite("SMP: BSP LAPIC_ID=0x");
     serialWriteHex(bsp_apic_id);
-    serialWrite(" logical=");
-    serialWriteDec(max_ids);
+    serialWrite(" source=");
+    serialWrite(if (topo.valid and topo.cpu_count > 1) "ACPI-MADT" else "CPUID");
+    serialWrite(" aps=");
+    serialWriteDec(ap_count);
+    serialWrite(" tsc_khz=");
+    serialWriteDec(timer.getCalibratedTscKhz());
     serialWrite("\n");
     serialRelease();
 
-    var ap_count: u32 = if (max_ids > 1) @as(u32, max_ids) - 1 else 0;
     if (ap_count == 0) {
         serialAcquire();
         serialWrite("SMP: single-core, skipping AP bringup\n");
         serialRelease();
         return;
     }
-
-    if (ap_count > 7) {
-        ap_count = 7;
-    }
-
-    // Set up xAPIC MMIO via Limine HHDM
-    g_lapic_va = hhdm_offset + LAPIC_PHYS_BASE;
-
-    // Software enable LAPIC via SVR (bit 8 = 1, spurious vector = 0xFF)
-    const svr = lapicRead(SVR);
-    lapicWrite(SVR, svr | 0x100 | 0xFF);
 
     // Identity-map physical page 0x8000 in PML4 so AP can execute trampoline after paging is enabled
     paging.map(hhdm_offset, 0x8000, 0x8000, 0x03) catch |err| {
@@ -392,11 +479,11 @@ pub fn init(hhdm_offset: u64) void {
 
     var online_count: u32 = 0;
 
-    // Sequentially bring up each AP
+    // Sequentially bring up each AP using real MADT APIC IDs
     var i: usize = 0;
     while (i < ap_count) : (i += 1) {
         const ap_idx: u64 = i + 1;
-        const target_apic_id: u32 = @as(u32, @intCast(i + 1));
+        const target_apic_id: u32 = target_ap_ids[i];
         const stack_top: u64 = @intFromPtr(&ap_stacks[i]) + AP_STACK_SIZE;
 
         setApParams(hhdm_offset, stack_top, ap_idx);
@@ -450,6 +537,8 @@ pub fn init(hhdm_offset: u64) void {
     }
 
     cpu_count = 1 + online_count;
+    // Unmap the lower-half RWX SMP trampoline now that all APs are running in higher-half.
+    paging.unmap(hhdm_offset, 0x8000) catch {};
     serialAcquire();
     serialWrite("SMP: ");
     serialWriteDec(online_count);

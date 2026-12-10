@@ -34,6 +34,7 @@ const keyboard = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/keyboard.
 const user_mode = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/user_mode.zig") else struct {};
 const hvm = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/hvm.zig") else struct {};
 const smp = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/smp.zig") else struct {};
+const acpi = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/acpi.zig") else struct {};
 const stack_protector = @import("kernel/stack_protector.zig");
 const wx_enforce = @import("kernel/wx_enforce.zig");
 
@@ -49,6 +50,7 @@ pub export var limine_hhdm_request: limine.HhdmRequest = .{};
 pub export var limine_kernel_file_request: limine.KernelFileRequest = .{};
 pub export var limine_kernel_address_request: limine.KernelAddressRequest = .{};
 pub export var limine_framebuffer_request: limine.FramebufferRequest = .{};
+pub export var limine_rsdp_request: limine.RsdpRequest = .{};
 
 var internal_mod_netd = limine.InternalModule{
     .path = "../modules/netd.elf",
@@ -532,6 +534,25 @@ pub export fn _kernel_main() callconv(.c) noreturn {
             }
 
             if (comptime builtin.cpu.arch == .x86_64) {
+                const rsdp_ptr: ?*const anyopaque = if (limine_rsdp_request.response) |r| r.address else null;
+                if (acpi.init(rsdp_ptr, hhdm.offset)) {
+                    const topo = acpi.getTopology();
+                    bootLog("ACPI: parsed rev=");
+                    printDec(topo.acpi_revision);
+                    bootLog(" cpus=");
+                    printDec(topo.cpu_count);
+                    bootLog(" ioapic=");
+                    bootLog(if (topo.ioapic_present) "yes" else "no");
+                    bootLog(" hpet=");
+                    bootLog(if (topo.hpet_present) "yes" else "no");
+                    bootLog(" mcfg=");
+                    bootLog(if (topo.mcfg_present) "yes" else "no");
+                    bootLog(" dmar=");
+                    bootLog(if (topo.dmar_present) "yes" else "no");
+                    bootLog("\n");
+                } else {
+                    bootLog("ACPI: RSDP unavailable, using CPUID fallback\n");
+                }
                 smp.init(hhdm.offset);
                 if (build_options.vmm_active) {
                     hvm.init(memmap, hhdm.offset, manager.endpointTable());

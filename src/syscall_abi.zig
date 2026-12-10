@@ -179,3 +179,7 @@ pub const SYS_GET_VM_CONSOLE_LOG: u64 = 28;
 /// arg1 = character (u8).
 /// Returns 0 on success, 0xFFFFFFFF on failure.
 pub const SYS_VM_CONSOLE_INJECT: u64 = 29;
+
+/// Read calibrated monotonic nanoseconds since boot (u64).
+/// Available to all Ring-3 services for accurate timeouts, leases, and RTOs.
+pub const SYS_CLOCK_NS: u64 = 30;

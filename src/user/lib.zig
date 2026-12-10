@@ -92,6 +92,7 @@ pub const SYS_PCI_WRITE_CONFIG = abi.SYS_PCI_WRITE_CONFIG;
 pub const SYS_SPAWN_THREAD = abi.SYS_SPAWN_THREAD;
 pub const SYS_GET_VM_CONSOLE_LOG = abi.SYS_GET_VM_CONSOLE_LOG;
 pub const SYS_VM_CONSOLE_INJECT = abi.SYS_VM_CONSOLE_INJECT;
+pub const SYS_CLOCK_NS = abi.SYS_CLOCK_NS;
 
 pub const DIPC_RECV_VA: u64 = 0x0000_7F00_0000_0000;
 pub const DMA_BASE_VA: u64 = 0x0000_7D00_0000_0000;
@@ -186,6 +187,11 @@ pub fn outb(port: u16, val: u8) void {
 
 pub fn serialWrite(s: []const u8) void {
     _ = syscall(SYS_SERIAL_WRITE, @intFromPtr(s.ptr), s.len, 0);
+}
+
+/// Read calibrated monotonic nanoseconds since boot from the kernel.
+pub fn clockNs(token: u64) u64 {
+    return syscall(SYS_CLOCK_NS, 0, 0, token);
 }
 
 /// Spawn an additional Ring-3 thread for this service in the same address space.

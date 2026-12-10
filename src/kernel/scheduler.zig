@@ -41,6 +41,9 @@ pub const Thread = struct {
     entry_fn: ?*const fn () void = null,
     /// Physical address of this thread's kernel stack page (0 if not PMM-owned).
     kernel_stack_phys: u64 = 0,
+    /// Per-thread x87/SSE/MXCSR save area (512 bytes, 16-byte aligned) preserved across switches.
+    fpu_state: [512]u8 align(16) = @splat(0),
+    fpu_initialized: bool = false,
 
     pub const State = enum {
         Empty,
@@ -731,6 +734,30 @@ pub fn schedule() void {
     if (cpu_id != 0 and threads[chosen_idx].sid != 0 and !ap_task_logged[cpu_id][chosen_idx]) {
         ap_task_logged[cpu_id][chosen_idx] = true;
         logApTaskExecution(cpu_id, chosen_idx);
+    }
+
+    // Preserve x87/SSE/MXCSR state across both preemptive and cooperative context switches
+    // so Ring-3 threads using SIMD (e.g. ChaCha20-Poly1305, memcpy) never clobber each other.
+    if (comptime builtin.cpu.arch == .x86_64 and !builtin.is_test) {
+        asm volatile ("fxsave64 (%[buf])"
+            :
+            : [buf] "r" (&threads[old_idx].fpu_state),
+            : .{ .memory = true });
+        threads[old_idx].fpu_initialized = true;
+        if (threads[chosen_idx].fpu_initialized) {
+            asm volatile ("fxrstor64 (%[buf])"
+                :
+                : [buf] "r" (&threads[chosen_idx].fpu_state),
+                : .{ .memory = true });
+        } else {
+            const default_mxcsr: u32 = 0x1F80;
+            asm volatile (
+                \\fninit
+                \\ldmxcsr (%[mx])
+                :
+                : [mx] "r" (&default_mxcsr),
+                : .{ .memory = true });
+        }
     }
 
     switchContext(&threads[old_idx].rsp, threads[chosen_idx].rsp);

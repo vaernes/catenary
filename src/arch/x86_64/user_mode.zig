@@ -968,6 +968,9 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             }
             return 0;
         },
+        abi.SYS_CLOCK_NS => {
+            return @import("timer.zig").monotonicNs();
+        },
         else => {
             return 0xFFFFFFFF;
         },
