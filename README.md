@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/language-Zig-F7A41D?style=flat-square" alt="Zig"/>
-  <img src="https://img.shields.io/badge/arch-x86__64-36454F?style=flat-square" alt="x86_64"/>
+  <img src="https://img.shields.io/badge/language-Zig%200.17.1-F7A41D?style=flat-square" alt="Zig 0.17.1"/>
+  <img src="https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64%20(build)-36454F?style=flat-square" alt="x86_64 | aarch64"/>
   <img src="https://img.shields.io/badge/bootloader-Limine-CD7F32?style=flat-square" alt="Limine"/>
   <img src="https://img.shields.io/badge/status-experimental-orange?style=flat-square" alt="Experimental status"/>
 </p>
@@ -19,192 +19,117 @@
 
 ## What is Catenary OS?
 
-A **catenary** is the curve a cable forms under its own weight. **Catenary OS** is an experimental operating system and Type-1 hypervisor that aims to run isolated MicroVMs and full VMs on a standalone node or across an IPv6-first cluster.
+A **catenary** is the curve a cable forms under its own weight. **Catenary OS** is an experimental bare-metal operating system and Type-1 hypervisor built from scratch in freestanding Zig (`0.17.1`). It avoids a monolithic kernel and in-kernel POSIX compatibility, isolating device drivers, networking, storage, consensus, and the operator UI into Ring-3 services while running guest Linux MicroVMs directly on Intel VT-x/EPT.
 
-Catenary avoids a monolithic kernel and in-kernel POSIX compatibility. Linux MicroVMs are the intended environment for OCI workloads; full Linux distribution and Windows VMs, secure guest networking, clustered storage, and a common cluster UI are planned. The project is not yet a production platform or a claim of full OCI or guest-OS compatibility.
-
-**Current limits:** the repository contains experimental Linux direct-boot, VMX/EPT, virtio, DIPC, NVMe, cluster-discovery, native TUI paths, and direct Type-1 generic UEFI full-VM platform emulation. Operating system installer profiles requiring external media (Ubuntu Server 26.04 and Windows 11 26H2) fail closed if installation media or system requirements are missing. QEMU smoke results (`SMOKE_PROFILE=phase11`) verify UEFI guest firmware boot, ACPI 2.0+ platform tables, multi-device PCI bus 0, GOP framebuffer, virtual TPM 2.0 CRB extend/seal/unseal, Secure Boot dbx revocation, Virtio-Blk FUA writes, and NVRAM/disk persistence across warm reboots. Physical power-loss durability and proprietary OS installations without real media remain out of scope. See the [architecture overview](docs/architecture.md) and [test evidence](TEST_READY.md).
+> **Scope & Honesty Note:** Catenary OS is an experimental hobby/research OS validated in **QEMU with KVM/nested-VMX**. Physical-host acceptance, physical power-loss durability, full OVMF/Windows 11 installations, real OCI image unpacking, hardware VT-d IOMMU confinement, and L0 nested KVM remain future work. See [PROJECT.md](PROJECT.md) and [CONSTITUTION.md](CONSTITUTION.md) for full boundaries.
 
 ---
 
 ## Architecture
 
-### The Exokernel (Ring 0)
+### Exokernel Core (Ring 0)
 
-The kernel is stripped to the absolute minimum. It handles only:
+- **Host Platform & SMP:** Limine boot protocol, host ACPI table parser (`RSDP` → `XSDT`/`RSDT` → `MADT`, `HPET`, `MCFG`, `DMAR`/DRHD), real MADT APIC ID bring-up, host IOAPIC driver, PCIe ECAM config space (`MCFG`), PIT-calibrated TSC + per-AP 100 Hz LAPIC preemption timers (`0xEF`), and calibrated monotonic nanosecond time (`SYS_CLOCK_NS`).
+- **Isolation & Memory:** IRQ-safe PMM, per-service PML4 address spaces with Ring-3 ELF W^X (`PF_W`/`PF_X` + `ENTRY_NX`), BSP + AP NXE/SMEP/SMAP/UMIP enforcement, per-thread `FXSAVE`/`FXRSTOR` preservation across cooperative and preemptive switches, thread-bound fail-closed syscall capabilities, per-service DMA/recv page ownership tracking, `SYS_MMAP`, dynamic MSI/IOAPIC IRQ broker (`SYS_IRQ_BIND`/`SYS_IRQ_WAIT`, vectors `0x40..0x4F`), and Ring-3 fault resource cleanup.
+- **Type-1 Hypervisor (Intel VT-x / EPT):** Per-VM 4-level EPT radix trees, dedicated VMCS, default-deny MSR bitmap with VMCS guest MSR emulation, validated `XSETBV` (`#GP(0)`), trapped `CR0.CD`/`CR0.NW`, virtual 16550 UART console multiplexing, Virtio-Net (TOCTOU-safe TX descriptor snapshotting) & Virtio-Blk MMIO bridges, and direct Linux `bzImage` + initramfs boot.
+- **Local IPC:** Page-backed Distributed IPC (DIPC) with constant-time tag verification.
 
-- **Physical Memory Allocation** — page frame management via Zig's explicit allocators
-- **CPU Scheduling & Context Switching** — assembly-backed task management with TCBs
-- **Hardware Virtualization (Intel VT-x)** — initializing and managing hypervisor VMX state
-- **Local IPC** — asynchronous message-passing queues between processes
+### User-Space Services (Ring 3)
 
-### User Space (Ring 3) Services
+All 8 services are statically linked freestanding ELFs verified at boot against a build-time SHA-256 manifest (`tools/gen_service_manifest.zig`):
 
-The target places drivers, complex device backends, networking, storage policy, orchestration, and user interfaces in isolated Ring-3 services communicating via DIPC. Existing guest-device handling still includes Ring-0-adjacent bring-up code. Current reserved service endpoints include:
-
-| Daemon | Endpoint | Role & Responsibilities |
-|--------|:--------:|-------------------------|
-| **`netd`** | 1 | Physical Virtio-Net PCI driver, IPv6 NDP, embedded TCP stack, DIPC wire router |
-| **`storaged`** | 4 | NVMe PCI controller and experimental block-I/O service |
-| **`dashd`** | 5 | Telemetry aggregation and Varde shell command execution engine |
-| **`containerd`** | 6 | Experimental OCI-oriented workflow and NVMe partition staging; full image unpack remains simulated |
-| **`clusterd`** | 7 | Dynamic node discovery, presence multicast, remote MicroVM launch orchestration |
-| **`inputd`** | 8 | PS/2 keyboard driver, keycode decoding, modifier tracking (Shift/Ctrl/Alt) |
-| **`windowd`** | 9 | Display server & TUI window manager, framebuffer rendering, widget toolkit |
-| **`configd`** | 10 | Node configuration daemon, registry synchronization across cluster nodes |
-
-### Interactive TUI & The Varde Shell
-
-Catenary OS includes an unprivileged Ring-3 display server and TUI manager (**`windowd`**) rendering directly to the Limine framebuffer. The operator interface is organized into distinct functional workspaces:
-
-- **VM Manager & Cluster Telemetry**: Existing local VM-management and remote telemetry building blocks; a complete common cluster-management UI is planned.
-- **MicroVM Lifecycle Forms**: Interactive controls for the existing MicroVM workflow; requested settings must not be interpreted as proof of full multi-vCPU or guest compatibility.
-- **The Varde Shell**: Named after the Norwegian mountain trail cairns (*varder*), this interactive shell (`catenary> `) provides command history, scrollback logs, and cluster inspection tools (`ps`, `vmlist`, `cluster`, `net-stat`).
-- **Brand Palette**: Styled strictly according to the [visual identity guidelines](docs/BRANDING.md) with Sea Gray (`#4A4E69`), Terracotta (`#E2725B`), Golden Yellow (`#FFC300`), and Highlight Cyan (`#5BC0EB`).
-
-### Distributed IPC
-
-Processes use page-backed messages addressed by node and endpoint. Local routing and experimental cross-node forwarding exist, but remote delivery, authorization, failure, and ownership remain explicit concerns. The current cluster-wide shared HMAC has a known replay gap and does not provide per-node identity or confidentiality.
-
-### Virtual Networking — Local Dual-Stack vSwitch
-
-The host and cluster control plane are IPv6-first. The local Ring-3 virtual switch (`netd`) enforces host-assigned vNIC MAC identities, anti-spoofing (`spoofed_mac`, `unauthorized_source_address`), and default-deny IPv4/IPv6 microsegmentation. The native Varde shell configures volatile host-side address bindings (`vnic-bind <vm-id> <ipv4-or-> <ipv6-or->`) and firewall rules (`vnic-allow <vm-id> <in|out> <tcp|udp|icmp> <peer-ip-or-*> [port]`, `vnic-clear <vm-id>`). Live guest-to-guest ARP, IPv4 UDP, and IPv6 ICMPv6 flows, default-deny drops, and rule revocation are verified in QEMU (`SMOKE_PROFILE=phase10`); guest DHCP/SLAAC bootstrap and an encrypted cross-node overlay remain future work. See the [virtual network plan](docs/VIRTUAL_NETWORK_PLAN.md).
-
-### VM Hosting and Storage — Planned
-
-Direct Type-1 execution is the primary path for both Linux MicroVMs and full VMs. The initial proposed full-VM acceptance targets are Ubuntu Server 26.04 LTS and Windows 11 Pro 26H2, with approved guest firmware and media. An optional support MicroVM using nested KVM is a separate later investigation, not a prerequisite. See the [virtualization plan](docs/VIRTUALIZATION_PLAN.md).
-
-Standalone virtual disks and the experimental three-node **Span-Weave** distributed block-storage proposal are described in the [storage plan](docs/STORAGE_PLAN.md). Its safety target is two durable copies plus a metadata majority before acknowledging a write; the design is not implemented or independently proven.
+| Daemon | Endpoint | Responsibilities |
+|--------|:--------:|------------------|
+| **`netd`** | 1 | `virtio-net` & Intel `e1000` drivers, IPv6/NDP, IPv4/ARP, TCP stack, dual-stack default-deny vSwitch, directional ChaCha20-Poly1305 guest overlay & IPv6 `FragmentGuard` |
+| **`storaged`** | 4 | NVMe PCIe driver (`CAP.DSTRD` doorbells, `CID` checks, `sfence`), per-VM LBA extents, FUA+flush, real sector-copy snapshots/restore, AEAD Span-Weave staging/repair/audit |
+| **`dashd`** | 5 | Telemetry aggregation and command dispatch |
+| **`containerd`** | 6 | Checksummed write-ahead partition metadata journal & NVMe recovery workflow (full OCI image unpack is future work) |
+| **`clusterd`** | 7 | Mutual enrollment, HMAC-SHA256 authenticated Raft §5.4.1 consensus & RSM log replication, fencing epochs, Span-Weave coordination, HTTP/1.1 + ChaCha20-Poly1305 `/api/encrypted` management API (port 8080) |
+| **`inputd`** | 8 | PS/2 keyboard decoding and modifier tracking |
+| **`windowd`** | 9 | Framebuffer TUI compositor (`src/user/tui/`), live guest console switching, VM manager, Varde shell pane, cluster ops pane |
+| **`configd`** | 10 | Node configuration daemon, host-assigned vNIC/firewall policy & per-VM disk extent lifecycle |
 
 ---
 
-## Technology Stack
+## Verified Capabilities (Milestones 0–4)
 
-| Component | Choice | Rationale |
-|-----------|--------|-----------|
-| Language | **Zig** (`x86_64-freestanding`) | Explicit allocators, no hidden control flow, `comptime` metaprogramming, seamless C-interop |
-| Architecture | **x86_64** | Initial target; Intel VT-x for hardware virtualization |
-| Bootloader | **Limine** | Skips legacy 16-bit BIOS; enters 64-bit Long Mode with a prepared memory map and framebuffer |
-| Emulation | **QEMU** | `-serial stdio` for raw kernel serial output and hardware fault diagnosis |
-
----
-
-## Development Roadmap
-
-- [x] **Phase 1: Bare-Metal Foundation** — Bootloading, build system, and basic output.
-- [x] **Phase 2: Core Abstractions** — CPU descriptors and physical memory management.
-- [x] **Phase 3: Scheduling & IPC** — Task switching and local message passing.
-- [x] **Phase 4: Hypervisor & MicroVMs** — Intel VT-x integration and booting isolated Linux guest kernels.
-- [x] **Phase 5: Networking & IPC** — IPv6 networking, distributed IPC, and multi-node cluster orchestration basics.
-- [x] **Phase 6: Storage Bring-Up** — Historical NVMe and Virtio-Blk paths; durable guest flush and persistent-volume guarantees remain open.
-- [x] **Phase 7: Cluster Orchestration** — Dynamic workload placement, remote launching, user-space TCP/IPv6, and SMP scaling.
-- [x] **Phase 8: User Interface & OS Interaction** — Modular Ring-3 TUI widget toolkit (`src/user/tui/`), dirty-rect window manager (`windowd`), interactive MicroVM lifecycle forms, Varde shell line editor with history/scrollback, and automated keyboard smoke testing (`SMOKE_PROFILE=ui-phase8`).
-- [x] **Phase 9: Multi-MicroVM SMP & Live Guest Serial Console (QEMU scope)** — Per-instance 4-level EPT radix trees and dedicated VMCS, per-core VMXON/host stacks/TSS bases, thread core affinity, virtual 16550 UART TX/RX buffers, and live guest console switching (`SMOKE_PROFILE=phase9`).
-- [x] **Phase 10: Local Reliability & Virtual Networking (QEMU scope)** — Checksummed write-ahead metadata journaling, per-VM NVMe disk extent isolation with guest FUA+flush verification, Ring-3 dual-stack virtual switch with anti-spoofing and default-deny firewall rules (`vnic-bind`, `vnic-allow`, `vnic-clear`), live guest-to-guest ARP/UDP4/ICMPv6 flows, and full VM stop/delete resource reclamation (`SMOKE_PROFILE=phase10`).
-- [x] **Milestones 0–4 (Hardened Core, Host ACPI/APIC/ECAM, Authenticated Raft, Live 2/3-Node Clusters)** — Thread-bound syscall capabilities & Ring-3 W^X, default-deny VMX MSR bitmap & `XSETBV` validation, directional ChaCha20-Poly1305 overlay AEAD, host ACPI (`MADT`/`HPET`/`MCFG`/`DMAR`) + IOAPIC + per-AP LAPIC timers + `SYS_CLOCK_NS`/`SYS_MMAP`/`SYS_IRQ_*` + `FXSAVE`/`FXRSTOR`, HMAC-authenticated Raft §5.4.1 consensus, real NVMe sector-copy snapshots & AEAD sentinel audit, Intel `e1000` + `virtio-net` drivers, HTTP/AEAD management API, AArch64 build parity, and GitHub Actions CI. See [PROJECT.md](PROJECT.md) for current verification boundaries and open Tier-B/C work (full OVMF/Windows VMs, real OCI image unpack, hardware VT-d IOMMU, and L0 nested KVM).
-
-See [docs/PHASE_8_ROADMAP.md](docs/PHASE_8_ROADMAP.md) for detailed Phase 8 architecture and milestones.  
-See [docs/PHASE_7_ROADMAP.md](docs/PHASE_7_ROADMAP.md) for completed Phase 7 verification.
-
-The checkboxes above are historical phase labels, not current production-readiness or full-subsystem guarantees. [PROJECT.md](PROJECT.md) preserves the Phase 9 milestones and defines the proposed follow-on phases for local reliability, full VMs, cluster networking/UI, distributed storage, and optional nested KVM.
+- **Hardened Core & CI:** 167/167 host unit tests (`zig build test-kernel`), `x86_64` + `aarch64` build parity, `-Dproduction=true` fail-closed guards, and GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+- **Single-Node QEMU/KVM:** SMP boot (`ACPI-MADT` + `IOAPIC`), concurrent Linux MicroVMs with live console switching (`phase9`), dual-stack default-deny vSwitch + anti-spoofing + per-VM NVMe extents + teardown (`phase10`), real NVMe disk snapshot/restore (`phase12`), IPv4 HTTP + encrypted `/api/encrypted` API (`phase28`), Intel `e1000` NIC (`phase31-e1000`), and zero-ISO OVMF UEFI NVMe boot (`phase31-nvme`).
+- **Multi-Node Clusters:** Live 2-node cluster (`./test_qemu_cluster.sh`) and live 3-node failover cluster (`./test_qemu_cluster_3node.sh`) exercising mutual enrollment, HMAC-authenticated Raft elections & RSM commits, directional ChaCha20-Poly1305 overlay AEAD, leader-kill failover + stale-leader fencing + AEAD Span-Weave repair, and 1-of-3 minority self-fencing.
 
 ---
 
 ## Building & Running
 
-**Prerequisites:** Zig, QEMU with x86_64 support, `xorriso`, and the checked-in Limine bootloader files under `limine/`. Rebuilding the embedded guest initramfs also requires `cc`, `fakeroot`, `cpio`, and `gzip`.
+### Prerequisites
+
+- **Zig `0.17.1`** (matching `.zigversion`)
+- **QEMU** (`qemu-system-x86_64`, KVM recommended for VMX profiles) and **`xorriso`**
+- **Limine** binaries placed in `./limine/` (`limine`, `limine-bios.sys`, `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`)
+- Optional Linux guest kernel at `assets/guest/linux-bzImage` (`./dev/download_linux.sh`)
+
+### Build & Unit Tests
 
 ```sh
-# Build the kernel and all Ring-3 service ELFs
-zig build
+# Build x86_64 kernel and all 8 Ring-3 service ELFs
+zig build --summary all
 
-# Run interactive graphical OS in QEMU (launches graphical display window + serial output)
+# Run all 167 kernel, VMM, ACPI/IOAPIC, and protocol unit tests
+zig build test-kernel --summary all
+
+# Verify AArch64 cross-architecture build parity
+zig build -Dtarget=aarch64-freestanding-none --summary all
+
+# Production hardened build (requires explicit non-default cluster secret)
+zig build -Dproduction=true -Dcluster_secret=<your-secret> --summary all
+```
+
+### Interactive & Automated QEMU Runs
+
+```sh
+# Launch interactive graphical OS in QEMU (HTTP API forwarded on http://127.0.0.1:18080)
 ./run_qemu.sh
 
-# Default automated smoke test (single-node SMP, services, and MicroVM milestones)
-./test_qemu.sh
+# Single-node SMP + services + NVMe FUA/journal smoke test
+SMP=4 ./test_qemu.sh
 
-# Automated 2-node cluster orchestration test (multicast discovery & remote launch)
-./test_qemu_cluster.sh
-
-# Direct VMX/Linux validation
-SMOKE_PROFILE=vmx-linux ./test_qemu.sh
-
-# Integrated services-owned Linux MicroVM validation
+# Live Linux MicroVM + Ring-3 services
 SMOKE_PROFILE=vmx-linux-services ./test_qemu.sh
 
-# Verify storage fails closed when NVMe is absent
-SMOKE_PROFILE=no-nvme ./test_qemu.sh
-
-# Verify corrupted partition metadata blocks allocation and writes
-SMOKE_PROFILE=corrupt-metadata ./test_qemu.sh
-
-# Verify a corrupted journal blocks metadata recovery and writes
-SMOKE_PROFILE=corrupt-journal ./test_qemu.sh
-
-# Verify write-ahead journal recovery and transaction completion
-SMOKE_PROFILE=journal-recovery ./test_qemu.sh
-
-# Verify idempotent recovery when the header was already written
-SMOKE_PROFILE=journal-commit-recovery ./test_qemu.sh
-
-# Automated Phase 8 UI, MicroVM form provisioning, and Varde shell verification
-SMOKE_PROFILE=ui-phase8 ./test_qemu.sh
-
-# Automated Phase 9 concurrent dual-MicroVM SMP and live guest serial console switching
-SMOKE_PROFILE=phase9 ./test_qemu.sh
-
-# Automated Phase 10 per-VM disk extents, FUA+flush, dual-stack vSwitch policy/traffic, and VM delete reclamation
+# Dual-MicroVM SMP, vSwitch firewall/anti-spoofing, per-VM NVMe extents & teardown
 SMOKE_PROFILE=phase10 ./test_qemu.sh
+
+# Real NVMe per-VM disk snapshot & restore
+SMOKE_PROFILE=phase12 ./test_qemu.sh
+
+# Host-accessible IPv4 HTTP & ChaCha20-Poly1305 /api/encrypted API (virtio-net / e1000)
+SMOKE_PROFILE=phase28 ./test_qemu.sh
+SMOKE_PROFILE=phase31-e1000 ./test_qemu.sh
+
+# Live 2-node cluster (enrollment, Raft, Span-Weave, AEAD overlay, HTTP API)
+./test_qemu_cluster.sh
+
+# Live 3-node failover cluster (leader kill, fencing, AEAD repair, minority self-fence)
+./test_qemu_cluster_3node.sh
 ```
-
-Additional build/run notes and bring-up options are documented in [docs/SETUP.md](docs/SETUP.md).
-
-By default, the smoke test checks core boot and service milestones.
-For VMX/Linux bring-up, use the named `SMOKE_PROFILE`s shown above, or override `ZIG_BUILD_ARGS`, `CORE_PATTERNS`, and `VMX_LINUX_PATTERNS` directly when you need a custom milestone set.
-When Catenary runs as a QEMU guest, the VMX/Linux smoke test requires the outer environment to expose suitable VMX capabilities; consult the selected profile and its acceleration settings. This is distinct from the proposed KVM inside a Catenary-hosted support VM.
-
-## Guest Assets
-
-VMX/Linux validation expects a guest kernel image at `assets/guest/linux-bzImage`.
-
-```sh
-# Fetch a known-good Alpine bzImage
-./dev/download_linux.sh
-
-# Rebuild the embedded initramfs after guest init or rootfs changes
-./dev/rebuild_guest_initramfs.sh
-```
-
-The embedded initramfs carries the current guest handoff path and a small OCI-style demo rootfs under `/mnt/container`.
-Rebuild it after editing `guest_init.c` or `assets/guest/rootfs_init.c`.
-See [assets/guest/README.md](assets/guest/README.md) for the guest-kernel and rootfs details.
 
 ---
 
-## Design Philosophy
+## Documentation
 
-Catenary OS is built under these constraints:
-
-1. **Independent platform implementation** — Author new Catenary components independently, without copying or adapting known hypervisor, network, storage, or orchestration implementations. Use published specifications and established algorithms, and do not invent cryptography.
-2. **Exokernel and interface first** — Keep policy and complex backends in Ring 3, with explicit ownership, capabilities, and testable contracts.
-3. **Evidence before claims** — Diagnose low-level faults from serial output and machine state; distinguish model tests, live integration, and physical-host validation.
-
----
-
-## 🧠 About This Project: A Hobby OS Built with AI
-
-Welcome to my hobby project! Catenary OS is an operating system built from scratch from the ground up, heavily utilizing AI assistants like GitHub Copilot. The primary goal is not just to build an OS for fun and learning, but also to stress-test an AI's capacity for logical reasoning, architectural design, and bare-metal coding when dealing with complex, novel constraints.
-
-The freestanding Catenary core has no host libc or host-OS dependency. The existing Zig standard library, Limine, and development tools remain; guest operating systems, explicitly approved licensed firmware and drivers, and optional Linux/KVM in a support VM are documented exceptions. Other new third-party runtime implementations require explicit approval. See the [shared project rules](.agents/workflows/project-rules.md) for provenance and security requirements.
-
-This repository is both a hobby OS and a record of AI-assisted systems programming; it does not assert worldwide novelty or production safety without independent review.
+- [CONSTITUTION.md](CONSTITUTION.md) — Architectural principles and independence policy
+- [PROJECT.md](PROJECT.md) — Milestone status, verified scope, and interface contracts
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines
+- [docs/architecture.md](docs/architecture.md) — Exokernel and Ring-3 service boundaries
+- [docs/SETUP.md](docs/SETUP.md) — Environment and guest asset setup
+- [docs/DIPC_OWNERSHIP.md](docs/DIPC_OWNERSHIP.md) — DIPC page ownership and planned grant contracts
+- [docs/VIRTUALIZATION_PLAN.md](docs/VIRTUALIZATION_PLAN.md) — Target direct MicroVM, UEFI Full-VM, and optional nested KVM design
+- [docs/VIRTUAL_NETWORK_PLAN.md](docs/VIRTUAL_NETWORK_PLAN.md) — Virtual switching, microsegmentation, and overlay design
+- [docs/STORAGE_PLAN.md](docs/STORAGE_PLAN.md) — Standalone CoW volumes and Span-Weave distributed storage design
+- [docs/CLUSTER_ORCHESTRATION.md](docs/CLUSTER_ORCHESTRATION.md) — Enrollment, consensus, fencing, and management API design
 
 ---
 
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
-
-See [CONSTITUTION.md](CONSTITUTION.md) for the full architectural blueprint.  
-See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute.
