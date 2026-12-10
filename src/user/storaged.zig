@@ -476,22 +476,34 @@ fn nvmeW64(off: u64, val: u64) void {
     lib.ptrFrom(*volatile u64, IO_WINDOW_VA + off).* = val;
 }
 
-// Doorbell register addresses (DSTRD=0 assumed for QEMU):
-// Admin SQ tail doorbell: 0x1000
-// Admin CQ head doorbell: 0x1004
-// IO SQ 1 tail doorbell:  0x1008
-// IO CQ 1 head doorbell:  0x100C
+var g_nvme_dstrd: u4 = 0;
+
+/// Compute NVMe doorbell MMIO offset per NVMe 1.4 spec: 0x1000 + (2*qid + is_cq) * (4 << DSTRD).
+pub fn doorbellOffset(qid: u32, is_cq: bool, dstrd: u4) u64 {
+    const stride: u64 = @as(u64, 4) << dstrd;
+    const idx: u64 = @as(u64, qid) * 2 + @as(u64, @intFromBool(is_cq));
+    return 0x1000 + idx * stride;
+}
+
+fn nvmeStoreFence() void {
+    if (comptime @import("builtin").cpu.arch == .x86_64) {
+        asm volatile ("sfence" ::: .{ .memory = true });
+    } else if (comptime @import("builtin").cpu.arch == .aarch64) {
+        asm volatile ("dmb ishst" ::: .{ .memory = true });
+    }
+}
+
 fn adminSqDoorbell(tail: u32) void {
-    nvmeW32(0x1000, tail);
+    nvmeW32(doorbellOffset(0, false, g_nvme_dstrd), tail);
 }
 fn adminCqDoorbell(head: u32) void {
-    nvmeW32(0x1004, head);
+    nvmeW32(doorbellOffset(0, true, g_nvme_dstrd), head);
 }
 fn ioSqDoorbell(tail: u32) void {
-    nvmeW32(0x1008, tail);
+    nvmeW32(doorbellOffset(1, false, g_nvme_dstrd), tail);
 }
 fn ioCqDoorbell(head: u32) void {
-    nvmeW32(0x100C, head);
+    nvmeW32(doorbellOffset(1, true, g_nvme_dstrd), head);
 }
 
 // ---------------------------------------------------------------------------
@@ -500,13 +512,14 @@ fn ioCqDoorbell(head: u32) void {
 // ---------------------------------------------------------------------------
 
 fn submitAdmin(sqe: NvmeSqe) u16 {
-    // Write SQE to admin queue at tail position.
-    const sq: [*]NvmeSqe = lib.ptrFrom([*]NvmeSqe, ADM_SQ_VA);
+    // Write SQE to admin queue at tail position with store fence before doorbell.
+    const sq: [*]volatile NvmeSqe = lib.ptrFrom([*]volatile NvmeSqe, ADM_SQ_VA);
     sq[@as(usize, g_adm_sq_tail % ADM_Q_DEPTH)] = sqe;
+    nvmeStoreFence();
     g_adm_sq_tail +%= 1;
     adminSqDoorbell(@as(u32, g_adm_sq_tail % ADM_Q_DEPTH));
 
-    // Poll CQ until we see a completion with the correct phase bit.
+    // Poll CQ until we see a completion with the correct phase bit and matching CID.
     const cq: [*]volatile NvmeCqe = lib.ptrFrom([*]volatile NvmeCqe, ADM_CQ_VA);
     var timeout: u64 = 100_000;
     while (timeout > 0) : (timeout -= 1) {
@@ -514,10 +527,11 @@ fn submitAdmin(sqe: NvmeSqe) u16 {
         const phase: u1 = @truncate(entry.status & 1);
         if (phase == g_adm_cq_phase) {
             const status = (entry.status >> 1) & 0x7FFF;
+            const cid_match = entry.cid == @as(u16, @truncate(sqe.cdw0 >> 16));
             g_adm_cq_head +%= 1;
             if (g_adm_cq_head % ADM_Q_DEPTH == 0) g_adm_cq_phase ^= 1;
             adminCqDoorbell(@as(u32, g_adm_cq_head % ADM_Q_DEPTH));
-            return @truncate(status);
+            return if (cid_match) @truncate(status) else 0xFFFE;
         }
         spinPauseWithYield(@as(u32, @truncate(timeout)));
     }
@@ -525,8 +539,9 @@ fn submitAdmin(sqe: NvmeSqe) u16 {
 }
 
 fn submitIO(sqe: NvmeSqe) u16 {
-    const sq: [*]NvmeSqe = lib.ptrFrom([*]NvmeSqe, IO_SQ_VA);
+    const sq: [*]volatile NvmeSqe = lib.ptrFrom([*]volatile NvmeSqe, IO_SQ_VA);
     sq[@as(usize, g_io_sq_tail % IO_Q_DEPTH)] = sqe;
+    nvmeStoreFence();
     g_io_sq_tail +%= 1;
     ioSqDoorbell(@as(u32, g_io_sq_tail % IO_Q_DEPTH));
 
@@ -537,10 +552,11 @@ fn submitIO(sqe: NvmeSqe) u16 {
         const phase: u1 = @truncate(entry.status & 1);
         if (phase == g_io_cq_phase) {
             const status = (entry.status >> 1) & 0x7FFF;
+            const cid_match = entry.cid == @as(u16, @truncate(sqe.cdw0 >> 16));
             g_io_cq_head +%= 1;
             if (g_io_cq_head % IO_Q_DEPTH == 0) g_io_cq_phase ^= 1;
             ioCqDoorbell(@as(u32, g_io_cq_head % IO_Q_DEPTH));
-            return @truncate(status);
+            return if (cid_match) @truncate(status) else 0xFFFE;
         }
         spinPauseWithYield(timeout);
     }
@@ -888,11 +904,13 @@ pub export fn umain() noreturn {
     printHex(bar0_phys);
     lib.serialWrite("\n");
 
-    // Map BAR0 (2 pages = 8 KB covers registers + doorbells for 2 queues).
-    if (lib.syscall(SYS_MAP_IO, bar0_phys, 2, g_token) == 0) {
+    // Map BAR0 (4 pages = 16 KB covers registers + doorbells even with non-zero CAP.DSTRD).
+    if (lib.syscall(SYS_MAP_IO, bar0_phys, 4, g_token) == 0) {
         lib.serialWrite("storaged: MAP_IO failed\n");
         while (true) lib.cpuRelax();
     }
+    const nvme_cap = nvmeR64(NVME_REG_CAP);
+    g_nvme_dstrd = @truncate((nvme_cap >> 32) & 0xF);
 
     // ----- Allocate DMA for queue memory -----
     g_adm_sq_phys = lib.syscall(SYS_ALLOC_DMA, 1, 0, g_token);

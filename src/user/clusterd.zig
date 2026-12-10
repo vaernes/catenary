@@ -217,6 +217,18 @@ fn currentMgmtSeq() u64 {
     return @as(u64, g_consensus_ticks / 1000);
 }
 
+fn signRpc(comptime T: type, comptime domain: []const u8, msg: *T) void {
+    const sig_off = @offsetOf(T, "signature");
+    const raw = std.mem.asBytes(msg);
+    msg.signature = clusterd_proto.computeRpcMac(&g_enroll_key, domain, raw[0..sig_off]);
+}
+
+fn verifyRpc(comptime T: type, comptime domain: []const u8, msg: *align(1) const T) bool {
+    const sig_off = @offsetOf(T, "signature");
+    const raw: [*]const u8 = @ptrCast(msg);
+    return clusterd_proto.verifyRpcMac(&g_enroll_key, domain, raw[0..sig_off], msg.signature);
+}
+
 fn sendStorageSpanWeaveOp(
     scratch_phys: u64,
     scratch_va: u64,
@@ -224,7 +236,7 @@ fn sendStorageSpanWeaveOp(
     req_type: lib.BlkReqType,
     sector: u64,
 ) void {
-    const local_node = g_local_node;
+    const loopback = lib.Ipv6Addr.loopback();
     const header: *align(1) lib.PageHeader = @ptrFromInt(scratch_va);
     header.* = .{
         .magic = lib.WireMagic,
@@ -232,8 +244,8 @@ fn sendStorageSpanWeaveOp(
         .header_len = @intCast(lib.DIPC_HEADER_SIZE),
         .payload_len = @sizeOf(lib.BlkRequest),
         .auth_tag = 0,
-        .src = .{ .node = local_node, .endpoint = EP_CLUSTERD },
-        .dst = .{ .node = lib.Ipv6Addr.loopback(), .endpoint = @backingInt(lib.ReservedEndpoint.storaged) },
+        .src = .{ .node = loopback, .endpoint = EP_CLUSTERD },
+        .dst = .{ .node = loopback, .endpoint = @backingInt(lib.ReservedEndpoint.storaged) },
     };
     const req: *align(1) lib.BlkRequest = @ptrFromInt(scratch_va + lib.DIPC_HEADER_SIZE);
     req.* = .{
@@ -253,7 +265,7 @@ fn sendStorageFence(
     token: u64,
     epoch: u64,
 ) void {
-    const local_node = g_local_node;
+    const loopback = lib.Ipv6Addr.loopback();
     const header: *align(1) lib.PageHeader = @ptrFromInt(scratch_va);
     header.* = .{
         .magic = lib.WireMagic,
@@ -261,8 +273,8 @@ fn sendStorageFence(
         .header_len = @intCast(lib.DIPC_HEADER_SIZE),
         .payload_len = @sizeOf(lib.BlkRequest),
         .auth_tag = 0,
-        .src = .{ .node = local_node, .endpoint = EP_CLUSTERD },
-        .dst = .{ .node = lib.Ipv6Addr.loopback(), .endpoint = @backingInt(lib.ReservedEndpoint.storaged) },
+        .src = .{ .node = loopback, .endpoint = EP_CLUSTERD },
+        .dst = .{ .node = loopback, .endpoint = @backingInt(lib.ReservedEndpoint.storaged) },
     };
     const req: *align(1) lib.BlkRequest = @ptrFromInt(scratch_va + lib.DIPC_HEADER_SIZE);
     req.* = .{
@@ -1489,29 +1501,38 @@ fn handleClusterdProtocol(
         .consensus_request_vote => {
             if (msg_payload_len != @sizeOf(clusterd_proto.RequestVotePayload)) return;
             const req: *align(1) const clusterd_proto.RequestVotePayload = @ptrFromInt(msg_payload_va);
+            if (!verifyRpc(clusterd_proto.RequestVotePayload, "CATENARY-RAFT-RV-V1", req)) {
+                lib.serialWrite("clusterd: rejected unauthenticated consensus_request_vote\n");
+                return;
+            }
             if (findPeer(src_node)) |p| {
                 if (p.fenced and g_fences.isNodeFenced(p.node_id)) return;
                 p.last_seen_tick = g_consensus_ticks;
             }
             lib.serialWrite("clusterd: received consensus_request_vote\n");
-            const granted = g_consensus.handleVoteRequest(req, g_local_node_id);
+            const granted = g_consensus.handleVoteRequestWithLog(req, g_local_node_id, g_rsm.lastLogTerm(), g_rsm.log_len);
             if (granted) {
                 g_follower_silent_ticks = 0;
                 lib.serialWrite("clusterd: vote granted to candidate\n");
             } else {
                 lib.serialWrite("clusterd: vote rejected\n");
             }
-            const reply = clusterd_proto.RequestVoteReplyPayload{
+            var reply = clusterd_proto.RequestVoteReplyPayload{
                 .term = g_consensus.current_term,
                 .voter_node_id = g_local_node_id,
                 .vote_granted = granted,
                 .signature = @splat(0),
             };
+            signRpc(clusterd_proto.RequestVoteReplyPayload, "CATENARY-RAFT-RVR-V1", &reply);
             _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .consensus_request_vote_reply, std.mem.asBytes(&reply));
         },
         .consensus_request_vote_reply => {
             if (msg_payload_len != @sizeOf(clusterd_proto.RequestVoteReplyPayload)) return;
             const reply: *align(1) const clusterd_proto.RequestVoteReplyPayload = @ptrFromInt(msg_payload_va);
+            if (!verifyRpc(clusterd_proto.RequestVoteReplyPayload, "CATENARY-RAFT-RVR-V1", reply)) {
+                lib.serialWrite("clusterd: rejected unauthenticated consensus_request_vote_reply\n");
+                return;
+            }
             if (findPeer(src_node)) |p| {
                 if (p.fenced and g_fences.isNodeFenced(p.node_id)) return;
                 p.last_seen_tick = g_consensus_ticks;
@@ -1519,6 +1540,7 @@ fn handleClusterdProtocol(
             lib.serialWrite("clusterd: received consensus_request_vote_reply\n");
             if (g_consensus.handleVoteReply(reply)) {
                 lib.serialWrite("clusterd: consensus quorum reached; elected leader\n");
+                g_rsm.resetPeerMatchIndices();
                 g_lease.onQuorumAck();
                 g_follower_silent_ticks = 0;
                 g_candidate_ticks = 0;
@@ -1527,7 +1549,7 @@ fn handleClusterdProtocol(
                     lib.serialWrite("clusterd: stale leader fenced at new epoch\n");
                 }
                 // Immediately broadcast initial leader heartbeat to synchronize epoch
-                const hb = clusterd_proto.ConsensusHeartbeatPayload{
+                var hb = clusterd_proto.ConsensusHeartbeatPayload{
                     .term = g_consensus.current_term,
                     .leader_node_id = g_local_node_id,
                     .commit_index = g_consensus.commit_index,
@@ -1535,6 +1557,7 @@ fn handleClusterdProtocol(
                     .seq = 1,
                     .signature = @splat(0),
                 };
+                signRpc(clusterd_proto.ConsensusHeartbeatPayload, "CATENARY-RAFT-HB-V1", &hb);
                 for (&g_peers) |*p| {
                     if (p.used and !p.fenced) {
                         _ = sendClusterdMessage(scratch_phys, scratch_va, token, p.node, .consensus_heartbeat, std.mem.asBytes(&hb));
@@ -1551,7 +1574,7 @@ fn handleClusterdProtocol(
                     @splat(0),
                 )) |prop| {
                     const entry = g_rsm.entries[prop.index - 1];
-                    const ae = clusterd_proto.AppendEntriesPayload{
+                    var ae = clusterd_proto.AppendEntriesPayload{
                         .term = g_consensus.current_term,
                         .leader_node_id = g_local_node_id,
                         .prev_log_index = prop.index - 1,
@@ -1561,6 +1584,7 @@ fn handleClusterdProtocol(
                         .entry = entry,
                         .signature = @splat(0),
                     };
+                    signRpc(clusterd_proto.AppendEntriesPayload, "CATENARY-RAFT-AE-V1", &ae);
                     for (&g_peers) |*p| {
                         if (p.used and !p.fenced) {
                             _ = sendClusterdMessage(scratch_phys, scratch_va, token, p.node, .append_entries, std.mem.asBytes(&ae));
@@ -1572,6 +1596,10 @@ fn handleClusterdProtocol(
         .consensus_heartbeat => {
             if (msg_payload_len != @sizeOf(clusterd_proto.ConsensusHeartbeatPayload)) return;
             const hb: *align(1) const clusterd_proto.ConsensusHeartbeatPayload = @ptrFromInt(msg_payload_va);
+            if (!verifyRpc(clusterd_proto.ConsensusHeartbeatPayload, "CATENARY-RAFT-HB-V1", hb)) {
+                lib.serialWrite("clusterd: rejected unauthenticated consensus_heartbeat\n");
+                return;
+            }
             if (g_fences.isNodeFenced(hb.leader_node_id) and hb.fencing_epoch < g_consensus.fencing_epoch) return;
             if (g_consensus.handleHeartbeat(hb)) {
                 g_lease.onHeartbeatReceived();
@@ -1582,18 +1610,23 @@ fn handleClusterdProtocol(
                     g_consensus.commit_index = hb.commit_index;
                 }
                 lib.serialWrite("clusterd: follower accepted leader heartbeat\n");
-                const ack = clusterd_proto.ConsensusHeartbeatReplyPayload{
+                var ack = clusterd_proto.ConsensusHeartbeatReplyPayload{
                     .term = g_consensus.current_term,
                     .follower_node_id = g_local_node_id,
                     .success = true,
                     .match_index = hb.commit_index,
                     .signature = @splat(0),
                 };
+                signRpc(clusterd_proto.ConsensusHeartbeatReplyPayload, "CATENARY-RAFT-HBR-V1", &ack);
                 _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .consensus_heartbeat_reply, std.mem.asBytes(&ack));
             }
         },
         .consensus_heartbeat_reply => {
             if (msg_payload_len != @sizeOf(clusterd_proto.ConsensusHeartbeatReplyPayload)) return;
+            const ack: *align(1) const clusterd_proto.ConsensusHeartbeatReplyPayload = @ptrFromInt(msg_payload_va);
+            if (!verifyRpc(clusterd_proto.ConsensusHeartbeatReplyPayload, "CATENARY-RAFT-HBR-V1", ack)) {
+                return;
+            }
             if (findPeer(src_node)) |p| {
                 if (p.fenced) return;
                 p.last_seen_tick = g_consensus_ticks;
@@ -1604,6 +1637,10 @@ fn handleClusterdProtocol(
         .append_entries => {
             if (msg_payload_len != @sizeOf(clusterd_proto.AppendEntriesPayload)) return;
             const ae: *align(1) const clusterd_proto.AppendEntriesPayload = @ptrFromInt(msg_payload_va);
+            if (!verifyRpc(clusterd_proto.AppendEntriesPayload, "CATENARY-RAFT-AE-V1", ae)) {
+                lib.serialWrite("clusterd: rejected unauthenticated append_entries\n");
+                return;
+            }
             if (findPeer(src_node)) |p| p.last_seen_tick = g_consensus_ticks;
             g_lease.onHeartbeatReceived();
             g_follower_silent_ticks = 0;
@@ -1611,18 +1648,22 @@ fn handleClusterdProtocol(
             if (g_rsm.commit_index > g_consensus.commit_index) {
                 g_consensus.commit_index = g_rsm.commit_index;
             }
-            const reply = clusterd_proto.AppendEntriesReplyPayload{
+            var reply = clusterd_proto.AppendEntriesReplyPayload{
                 .term = g_consensus.current_term,
                 .follower_node_id = g_local_node_id,
                 .success = ok,
                 .match_index = g_rsm.log_len,
                 .signature = @splat(0),
             };
+            signRpc(clusterd_proto.AppendEntriesReplyPayload, "CATENARY-RAFT-AER-V1", &reply);
             _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .append_entries_reply, std.mem.asBytes(&reply));
         },
         .append_entries_reply => {
             if (msg_payload_len != @sizeOf(clusterd_proto.AppendEntriesReplyPayload)) return;
             const reply: *align(1) const clusterd_proto.AppendEntriesReplyPayload = @ptrFromInt(msg_payload_va);
+            if (!verifyRpc(clusterd_proto.AppendEntriesReplyPayload, "CATENARY-RAFT-AER-V1", reply)) {
+                return;
+            }
             if (findPeer(src_node)) |p| p.last_seen_tick = g_consensus_ticks;
             g_lease.onQuorumAck();
             if (g_rsm.handleAppendEntriesReply(&g_consensus, reply)) {
@@ -2231,13 +2272,16 @@ pub export fn umain() noreturn {
                     g_election_initiated = true;
                     g_consensus.startElection(g_local_node_id);
                     lib.serialWrite("clusterd: consensus election started\n");
-                    const req = clusterd_proto.RequestVotePayload{
+                    var req = clusterd_proto.RequestVotePayload{
                         .term = g_consensus.current_term,
                         .candidate_node_id = g_local_node_id,
-                        .last_log_term = 0,
-                        .last_log_index = 0,
+                        .last_log_term = g_rsm.lastLogTerm(),
+                        .last_log_index = g_rsm.log_len,
                         .signature = @splat(0),
                     };
+                    const req_bytes = std.mem.asBytes(&req);
+                    _ = req_bytes;
+                    signRpc(clusterd_proto.RequestVotePayload, "CATENARY-RAFT-RV-V1", &req);
                     for (&g_peers) |*p| {
                         if (p.used) {
                             _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_request_vote, std.mem.asBytes(&req));
@@ -2252,26 +2296,32 @@ pub export fn umain() noreturn {
                 if (g_candidate_ticks >= retry_timeout) {
                     g_candidate_ticks = 0;
                     g_consensus.startElection(g_local_node_id);
-                    const req = clusterd_proto.RequestVotePayload{
+                    var req = clusterd_proto.RequestVotePayload{
                         .term = g_consensus.current_term,
                         .candidate_node_id = g_local_node_id,
-                        .last_log_term = 0,
-                        .last_log_index = 0,
+                        .last_log_term = g_rsm.lastLogTerm(),
+                        .last_log_index = g_rsm.log_len,
                         .signature = @splat(0),
                     };
+                    const req_bytes = std.mem.asBytes(&req);
+                    _ = req_bytes;
+                    signRpc(clusterd_proto.RequestVotePayload, "CATENARY-RAFT-RV-V1", &req);
                     for (&g_peers) |*p| {
                         if (p.used and !p.fenced) {
                             _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_request_vote, std.mem.asBytes(&req));
                         }
                     }
                 } else if (g_consensus_ticks % 100 == 0) {
-                    const req = clusterd_proto.RequestVotePayload{
+                    var req = clusterd_proto.RequestVotePayload{
                         .term = g_consensus.current_term,
                         .candidate_node_id = g_local_node_id,
-                        .last_log_term = 0,
-                        .last_log_index = 0,
+                        .last_log_term = g_rsm.lastLogTerm(),
+                        .last_log_index = g_rsm.log_len,
                         .signature = @splat(0),
                     };
+                    const req_bytes = std.mem.asBytes(&req);
+                    _ = req_bytes;
+                    signRpc(clusterd_proto.RequestVotePayload, "CATENARY-RAFT-RV-V1", &req);
                     for (&g_peers) |*p| {
                         if (p.used and !p.fenced) {
                             _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_request_vote, std.mem.asBytes(&req));
@@ -2294,13 +2344,16 @@ pub export fn umain() noreturn {
                     g_follower_silent_ticks = 0;
                     g_candidate_ticks = 0;
                     g_consensus.startElection(g_local_node_id);
-                    const req = clusterd_proto.RequestVotePayload{
+                    var req = clusterd_proto.RequestVotePayload{
                         .term = g_consensus.current_term,
                         .candidate_node_id = g_local_node_id,
-                        .last_log_term = 0,
-                        .last_log_index = 0,
+                        .last_log_term = g_rsm.lastLogTerm(),
+                        .last_log_index = g_rsm.log_len,
                         .signature = @splat(0),
                     };
+                    const req_bytes = std.mem.asBytes(&req);
+                    _ = req_bytes;
+                    signRpc(clusterd_proto.RequestVotePayload, "CATENARY-RAFT-RV-V1", &req);
                     for (&g_peers) |*p| {
                         if (p.used and !p.fenced) {
                             _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_request_vote, std.mem.asBytes(&req));
@@ -2314,7 +2367,7 @@ pub export fn umain() noreturn {
                     sendStorageFence(dipc_phys, DMA_BASE_VA, token, g_consensus.fencing_epoch);
                     lib.serialWrite("clusterd: leader lease expired; self-fenced and quarantined\n");
                 } else if (g_consensus_ticks % 60 == 0) {
-                    const hb = clusterd_proto.ConsensusHeartbeatPayload{
+                    var hb = clusterd_proto.ConsensusHeartbeatPayload{
                         .term = g_consensus.current_term,
                         .leader_node_id = g_local_node_id,
                         .commit_index = g_consensus.commit_index,
@@ -2322,6 +2375,7 @@ pub export fn umain() noreturn {
                         .seq = g_consensus_ticks,
                         .signature = @splat(0),
                     };
+                    signRpc(clusterd_proto.ConsensusHeartbeatPayload, "CATENARY-RAFT-HB-V1", &hb);
                     for (&g_peers) |*p| {
                         if (p.used and !p.fenced) {
                             _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_heartbeat, std.mem.asBytes(&hb));

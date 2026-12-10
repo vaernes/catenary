@@ -451,7 +451,18 @@ pub const ConsensusState = struct {
         return false;
     }
 
-    pub fn handleVoteRequest(self: *ConsensusState, req: *align(1) const RequestVotePayload, _: u32) bool {
+    pub fn handleVoteRequest(self: *ConsensusState, req: *align(1) const RequestVotePayload, self_node_id: u32) bool {
+        return self.handleVoteRequestWithLog(req, self_node_id, 0, 0);
+    }
+
+    /// Raft §5.4.1 election handler verifying candidate log is at least as up-to-date as voter's log.
+    pub fn handleVoteRequestWithLog(
+        self: *ConsensusState,
+        req: *align(1) const RequestVotePayload,
+        _: u32,
+        my_last_log_term: u64,
+        my_last_log_index: u32,
+    ) bool {
         if (req.term < self.current_term) return false;
         if (req.term > self.current_term) {
             self.current_term = req.term;
@@ -459,6 +470,11 @@ pub const ConsensusState = struct {
             self.voted_for = null;
             self.votes_granted = 0;
         }
+        // Raft §5.4.1: reject candidate if its log is less up-to-date than ours.
+        const log_up_to_date = (req.last_log_term > my_last_log_term) or
+            (req.last_log_term == my_last_log_term and req.last_log_index >= my_last_log_index);
+        if (!log_up_to_date) return false;
+
         // If equal term and both are candidates, tie-break in favor of higher candidate_node_id
         if (self.role == .candidate and req.term == self.current_term and self.voted_for != null) {
             if (req.candidate_node_id > self.voted_for.?) {
@@ -493,6 +509,22 @@ pub const ConsensusState = struct {
         return true;
     }
 };
+
+/// Compute an HMAC-SHA256 signature over a consensus/fencing RPC payload prefix (excluding trailing signature).
+pub fn computeRpcMac(key: []const u8, domain: []const u8, payload_prefix: []const u8) [32]u8 {
+    var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(key);
+    mac.update(domain);
+    mac.update(payload_prefix);
+    var out: [32]u8 = undefined;
+    mac.final(&out);
+    return out;
+}
+
+/// Constant-time verification of an HMAC-SHA256 consensus/fencing RPC signature.
+pub fn verifyRpcMac(key: []const u8, domain: []const u8, payload_prefix: []const u8, sig: [32]u8) bool {
+    const expected = computeRpcMac(key, domain, payload_prefix);
+    return std.crypto.timing_safe.eql([32]u8, expected, sig);
+}
 
 // ---------------------------------------------------------------------------
 // Phase 17A: Replicated State Machine Log & Idempotent Cluster Mutations
@@ -668,6 +700,10 @@ pub const ReplicatedStateMachine = struct {
         };
     }
 
+    pub fn resetPeerMatchIndices(self: *ReplicatedStateMachine) void {
+        self.peer_match_index = @splat(0);
+    }
+
     pub fn handleAppendEntries(
         self: *ReplicatedStateMachine,
         consensus: *ConsensusState,
@@ -690,7 +726,12 @@ pub const ReplicatedStateMachine = struct {
 
         if (req.entry_count > 0) {
             const idx = req.entry.index;
-            if (idx == 0 or idx > MAX_LOG_ENTRIES) return false;
+            if (idx == 0 or idx > MAX_LOG_ENTRIES or idx != req.prev_log_index + 1) return false;
+            // Raft §5.3: if an existing entry conflicts with a new one (same index, different term),
+            // delete the existing entry and all that follow it before appending.
+            if (idx <= self.log_len and self.entries[idx - 1].term != req.entry.term) {
+                self.log_len = idx - 1;
+            }
             self.entries[idx - 1] = req.entry;
             if (idx > self.log_len) {
                 self.log_len = idx;
@@ -1590,4 +1631,74 @@ test "clusterd_protocol: consensus voter deduplication prevents duplicate vote q
     try std_test.expectEqual(ConsensusRole.leader, c.role);
     try std_test.expectEqual(@as(u32, 2), c.votes_granted);
 }
+
+test "clusterd_protocol: Raft 5.4.1 rejects stale-log candidates and truncates conflicting suffix" {
+    const t = @import("std").testing;
+    var c = ConsensusState{ .cluster_size = 3 };
+
+    // Voter has (last_log_term=2, last_log_index=3). Candidate with (term=1, index=5) must be rejected.
+    const stale_req = RequestVotePayload{
+        .term = 3,
+        .candidate_node_id = 10,
+        .last_log_term = 1,
+        .last_log_index = 5,
+        .signature = @splat(0),
+    };
+    try t.expect(!c.handleVoteRequestWithLog(&stale_req, 1, 2, 3));
+
+    // Candidate with (term=2, index=3) is up-to-date -> granted.
+    const fresh_req = RequestVotePayload{
+        .term = 4,
+        .candidate_node_id = 11,
+        .last_log_term = 2,
+        .last_log_index = 3,
+        .signature = @splat(0),
+    };
+    try t.expect(c.handleVoteRequestWithLog(&fresh_req, 1, 2, 3));
+
+    // Conflicting suffix truncation in handleAppendEntries:
+    var rsm = ReplicatedStateMachine{};
+    rsm.entries[0] = .{ .index = 1, .term = 1, .fencing_epoch = 1, .op = .config_set, .idempotency = .{}, .target_node_id = 1, .vm_id = 1, .payload = @splat(0) };
+    rsm.entries[1] = .{ .index = 2, .term = 1, .fencing_epoch = 1, .op = .config_set, .idempotency = .{}, .target_node_id = 2, .vm_id = 2, .payload = @splat(0) };
+    rsm.log_len = 2;
+
+    // Leader in term 4 sends entry at index 1 with term 4 -> must truncate index 2 and replace index 1.
+    const conflict_ae = AppendEntriesPayload{
+        .term = 4,
+        .leader_node_id = 11,
+        .prev_log_index = 0,
+        .prev_log_term = 0,
+        .leader_commit = 1,
+        .entry_count = 1,
+        .entry = .{ .index = 1, .term = 4, .fencing_epoch = 2, .op = .config_set, .idempotency = .{}, .target_node_id = 9, .vm_id = 9, .payload = @splat(0) },
+        .signature = @splat(0),
+    };
+    try t.expect(rsm.handleAppendEntries(&c, &conflict_ae));
+    try t.expectEqual(@as(u32, 1), rsm.log_len);
+    try t.expectEqual(@as(u64, 4), rsm.entries[0].term);
+
+    // Gap (entry.index != prev_log_index + 1) must be rejected.
+    var gap_ae = conflict_ae;
+    gap_ae.entry.index = 3;
+    try t.expect(!rsm.handleAppendEntries(&c, &gap_ae));
+}
+
+test "clusterd_protocol: HMAC-SHA256 RPC authentication rejects zeroed and tampered signatures" {
+    const t = @import("std").testing;
+    const key = "cluster-enroll-key-material-32b!";
+    var req = RequestVotePayload{
+        .term = 5,
+        .candidate_node_id = 2,
+        .last_log_term = 4,
+        .last_log_index = 7,
+        .signature = @splat(0),
+    };
+    const bytes = std.mem.asBytes(&req);
+    try t.expect(!verifyRpcMac(key, "CATENARY-RAFT-RV-V1", bytes[0 .. bytes.len - 32], req.signature));
+    req.signature = computeRpcMac(key, "CATENARY-RAFT-RV-V1", bytes[0 .. bytes.len - 32]);
+    try t.expect(verifyRpcMac(key, "CATENARY-RAFT-RV-V1", bytes[0 .. bytes.len - 32], req.signature));
+    req.term = 6; // tamper after signing
+    try t.expect(!verifyRpcMac(key, "CATENARY-RAFT-RV-V1", std.mem.asBytes(&req)[0 .. bytes.len - 32], req.signature));
+}
+
 
