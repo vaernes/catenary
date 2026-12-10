@@ -135,6 +135,9 @@ fn launchService(
             main.serialWrite(serviceName(kind));
             main.serialWrite(")\n");
         }
+    } else if (build_options.strict_secure_boot) {
+        main.serialWrite("SECURE BOOT FATAL: Missing or invalid kernel manifest!\n");
+        return error.LaunchFailed;
     }
 
     const task = task_loader.loadElfIntoNewSpace(elf_bytes, hhdm_offset) catch {
@@ -178,8 +181,8 @@ fn launchService(
         return error.LaunchFailed;
     }
 
-    // Map bootstrap page into user space address space
-    task_loader.mapPageInAddressSpace(task.cr3, hhdm_offset, task_loader.USER_BOOTSTRAP_VADDR, descriptor.bootstrap_page_phys, 0x7) catch {
+    // Map bootstrap page into user space address space (non-executable)
+    task_loader.mapPageInAddressSpace(task.cr3, hhdm_offset, task_loader.USER_BOOTSTRAP_VADDR, descriptor.bootstrap_page_phys, task_loader.USER_DATA_PAGE_FLAGS) catch {
         main.serialWrite("service_manager: task_loader.mapPageInAddressSpace failed\n");
         return error.LaunchFailed;
     };

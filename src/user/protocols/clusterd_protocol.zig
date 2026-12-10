@@ -1081,7 +1081,7 @@ pub fn authorizeMgmtRequest(
         req.token.epoch,
         req.token.expiry_seq,
     );
-    if (!std.mem.eql(u8, &req.token.signature, &expected_sig)) {
+    if (!std.crypto.timing_safe.eql([32]u8, req.token.signature, expected_sig)) {
         return .unauthorized;
     }
     if (!isRolePermitted(req.token.role, req.action)) {

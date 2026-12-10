@@ -27,8 +27,13 @@ pub fn build(b: *std.Build) void {
     });
     // Unified OS Version & Metadata
     opts.addOption([]const u8, "os_version_str", b.option([]const u8, "os_version_str", "Override OS version string") orelse "0.1.0");
-    const commit_id = b.run(&[_][]const u8{ "git", "rev-parse", "--short", "HEAD" });
-    opts.addOption([]const u8, "commit_id", std.mem.trim(u8, commit_id, " \n\r"));
+    const commit_id = blk: {
+        var exit_code: u8 = 0;
+        const out = b.runAllowFail(&[_][]const u8{ "git", "rev-parse", "--short", "HEAD" }, &exit_code, .ignore) catch break :blk "unknown";
+        if (exit_code != 0) break :blk "unknown";
+        break :blk std.mem.trim(u8, out, " \n\r");
+    };
+    opts.addOption([]const u8, "commit_id", commit_id);
 
     // Unified OS Service & VMM Options
     opts.addOption(bool, "services_active", b.option(bool, "services_active", "Enable Ring-3 service manager and auto-launch") orelse true);
@@ -42,6 +47,9 @@ pub fn build(b: *std.Build) void {
     const production_mode = b.option(bool, "production", "Enforce production hardening (requires explicit non-default -Dcluster_secret)") orelse false;
     if (production_mode and std.mem.eql(u8, cluster_secret, DEFAULT_CLUSTER_SECRET)) {
         @panic("Production build (-Dproduction=true) requires an explicit -Dcluster_secret");
+    }
+    if (production_mode and !strict_secure_boot) {
+        @panic("Production build (-Dproduction=true) requires -Dstrict_secure_boot=true");
     }
     opts.addOption([]const u8, "cluster_secret", cluster_secret);
     opts.addOption(bool, "strict_secure_boot", strict_secure_boot);
@@ -144,6 +152,11 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
+    const host_syscall_abi_mod = b.createModule(.{
+        .root_source_file = b.path("src/syscall_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const kernel_tests = b.addTest(.{
         .name = "kernel_tests",
         .root_module = b.createModule(.{
@@ -153,6 +166,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     kernel_tests.root_module.addOptions("build_options", opts);
+    kernel_tests.root_module.addImport("syscall_abi", host_syscall_abi_mod);
 
     if (arch == .x86_64) {
         kernel_tests.use_llvm = true;

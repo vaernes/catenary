@@ -12,8 +12,12 @@ const PAGE_SIZE: u64 = 4096;
 const ENTRY_USER: u64 = 1 << 2;
 const ENTRY_WRITE: u64 = 1 << 1;
 const ENTRY_PRESENT: u64 = 1 << 0;
+const ENTRY_NX: u64 = 1 << 63;
 
 pub const USER_PAGE_FLAGS: u64 = ENTRY_USER | ENTRY_WRITE | ENTRY_PRESENT;
+pub const USER_DATA_PAGE_FLAGS: u64 = ENTRY_USER | ENTRY_WRITE | ENTRY_PRESENT | ENTRY_NX;
+pub const USER_CODE_PAGE_FLAGS: u64 = ENTRY_USER | ENTRY_PRESENT;
+pub const USER_RODATA_PAGE_FLAGS: u64 = ENTRY_USER | ENTRY_PRESENT | ENTRY_NX;
 pub const USER_STACK_TOP_VADDR: u64 = 0x0000_7FFF_FFFF_0000;
 pub const USER_BOOTSTRAP_VADDR: u64 = USER_STACK_TOP_VADDR - (64 * PAGE_SIZE);
 
@@ -78,8 +82,23 @@ pub fn loadElfIntoNewSpace(elf_bytes: []const u8, hhdm_offset: u64) LoadError!Lo
         const ph: *const elf_loader.Elf64_Phdr = @ptrCast(@alignCast(&elf_bytes[ph_offset]));
 
         if (ph.type == .LOAD) {
+            const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+            if (ph.vaddr >= USER_LIMIT or ph.memsz > USER_LIMIT - ph.vaddr) {
+                return error.ElfParseError;
+            }
             const start_vaddr = ph.vaddr & ~(PAGE_SIZE - 1);
             const end_vaddr = (ph.vaddr + ph.memsz + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+            if (end_vaddr > USER_LIMIT) return error.ElfParseError;
+
+            // Enforce W^X on Ring-3 ELF PT_LOAD segments.
+            const is_exec = ph.flags.X;
+            const is_write = ph.flags.W;
+            const seg_flags: u64 = if (is_write)
+                USER_DATA_PAGE_FLAGS
+            else if (is_exec)
+                USER_CODE_PAGE_FLAGS
+            else
+                USER_RODATA_PAGE_FLAGS;
 
             var vaddr = start_vaddr;
             while (vaddr < end_vaddr) : (vaddr += PAGE_SIZE) {
@@ -88,7 +107,7 @@ pub fn loadElfIntoNewSpace(elf_bytes: []const u8, hhdm_offset: u64) LoadError!Lo
                     user_frame = existing_frame & ~(PAGE_SIZE - 1);
                 } else {
                     user_frame = pmm.allocPage() orelse return error.OutOfMemory;
-                    paging.mapUserPage(hhdm_offset, pml4_phys, vaddr, user_frame, USER_PAGE_FLAGS) catch return error.MappingFailed;
+                    paging.mapUserPage(hhdm_offset, pml4_phys, vaddr, user_frame, seg_flags) catch return error.MappingFailed;
                     const frame_ptr: [*]u8 = @ptrFromInt(user_frame + hhdm_offset);
                     for (0..4096) |byte_idx| frame_ptr[byte_idx] = 0;
                 }
@@ -129,13 +148,13 @@ pub fn loadElfIntoNewSpace(elf_bytes: []const u8, hhdm_offset: u64) LoadError!Lo
         }
     }
 
-    // 5. Setup a user stack.
+    // 5. Setup a user stack (non-executable).
     const stack_pages = 32; // 128KB stack
     const stack_top_vaddr = USER_STACK_TOP_VADDR;
     for (0..stack_pages) |i| {
         const stack_frame = pmm.allocPage() orelse return error.OutOfMemory;
         const vaddr = stack_top_vaddr - ((i + 1) * PAGE_SIZE);
-        paging.mapUserPage(hhdm_offset, pml4_phys, vaddr, stack_frame, USER_PAGE_FLAGS) catch {
+        paging.mapUserPage(hhdm_offset, pml4_phys, vaddr, stack_frame, USER_DATA_PAGE_FLAGS) catch {
             main.serialWrite("task_loader: stack map failed\n");
             return error.MappingFailed;
         };

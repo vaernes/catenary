@@ -416,6 +416,8 @@ pub fn decryptEnvelope(
     var ct: [512]u8 = undefined;
     const pt_len = ct_hex.len / 2;
     if (!decodeHex(&nonce, nonce_hex)) return null;
+    // Enforce disjoint client->server (bit 7 == 0) vs server->client (bit 7 == 1) nonce domains.
+    if ((nonce[0] & 0x80) != 0) return null;
     if (!decodeHex(&tag, tag_hex)) return null;
     if (!decodeHex(ct[0..pt_len], ct_hex)) return null;
 
@@ -438,7 +440,7 @@ pub fn formatEncryptedResponseJson(
 ) []const u8 {
     if (plain_json.len == 0 or plain_json.len > 512) return "";
     var resp_nonce = req_nonce.*;
-    resp_nonce[0] ^= 0x80;
+    resp_nonce[0] |= 0x80;
     var ct: [512]u8 = undefined;
     var tag: [16]u8 = undefined;
     const aad = computeEnvelopeAad("CATENARY-MGMT-RSP-V1", seq);

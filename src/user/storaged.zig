@@ -199,7 +199,9 @@ fn isAuthorizedVmDiskAdmin(
     src_endpoint: u64,
     src_node: *const [16]u8,
 ) bool {
-    return (src_endpoint == CONFIGD_ENDPOINT or src_endpoint == CLUSTERD_ENDPOINT) and isLoopbackOrLinkLocal(src_node);
+    const loopback = lib.Ipv6Addr.loopback();
+    return (src_endpoint == CONFIGD_ENDPOINT or src_endpoint == CLUSTERD_ENDPOINT) and
+        std.mem.eql(u8, src_node, &loopback.bytes);
 }
 
 fn isAuthorizedVmIoClient(
@@ -378,16 +380,23 @@ var g_sw_keyring: span_weave_crypto.VolumeKeyring = .{};
 
 const SW_SECTOR_MAGIC: [4]u8 = .{ 'C', 'S', 'W', '1' };
 
+var g_sw_next_gen: u64 = 1;
+
 fn sealAndPersistSpanWeaveExtent(generation: u64, is_repair: bool) bool {
     if (!g_controller_identified or g_sw_dma_phys == 0) return false;
+
+    // Enforce a strictly monotonic effective generation so stage and repair
+    // never reuse a ChaCha20-Poly1305 (key, nonce) pair across different plaintexts.
+    const effective_gen = @max(generation, g_sw_next_gen);
+    g_sw_next_gen = effective_gen + 1;
 
     var plain_buf: [64]u8 = undefined;
     const prefix = if (is_repair) "catenary-sw-repair-v1:" else "catenary-sw-extent-v1:";
     @memcpy(plain_buf[0..prefix.len], prefix);
-    std.mem.writeInt(u64, plain_buf[prefix.len..][0..8], generation, .little);
+    std.mem.writeInt(u64, plain_buf[prefix.len..][0..8], effective_gen, .little);
     const plain = plain_buf[0 .. prefix.len + 8];
 
-    const sealed = span_weave_crypto.sealExtent(&g_sw_keyring, 1, 1, 1, generation, plain) catch return false;
+    const sealed = span_weave_crypto.sealExtent(&g_sw_keyring, 1, 1, 1, effective_gen, plain) catch return false;
     if (sealed.ciphertext_len > 256) return false;
 
     const sector_buf: [*]u8 = lib.ptrFrom([*]u8, SW_DMA_VA);
@@ -408,7 +417,7 @@ fn sealAndPersistSpanWeaveExtent(generation: u64, is_repair: bool) bool {
     @memcpy(sector_buf[34..66], &sealed.sealed_sha256);
     @memcpy(sector_buf[66..][0..sealed.ciphertext_len], sealed.ciphertext[0..sealed.ciphertext_len]);
 
-    const lba = partition_metadata.SPAN_WEAVE_EXTENT_LBA_BASE + (generation % 64);
+    const lba = partition_metadata.SPAN_WEAVE_EXTENT_LBA_BASE + (effective_gen % 64);
     if (doWrite(lba, 1, g_sw_dma_phys) != 0) return false;
     if (doFlush() != 0) return false;
 
@@ -900,6 +909,11 @@ pub export fn umain() noreturn {
         lib.serialWrite("storaged: DMA alloc failed\n");
         while (true) lib.cpuRelax();
     }
+    // Zero all queue DMA pages before enabling the controller so no stale phase bits remain.
+    @memset(lib.ptrFrom([*]u8, ADM_SQ_VA)[0..PAGE_SIZE], 0);
+    @memset(lib.ptrFrom([*]u8, ADM_CQ_VA)[0..PAGE_SIZE], 0);
+    @memset(lib.ptrFrom([*]u8, IO_SQ_VA)[0..PAGE_SIZE], 0);
+    @memset(lib.ptrFrom([*]u8, IO_CQ_VA)[0..PAGE_SIZE], 0);
 
     // ----- Disable + reset controller -----
     nvmeW32(NVME_REG_CC, nvmeR32(NVME_REG_CC) & ~NVME_CC_EN);

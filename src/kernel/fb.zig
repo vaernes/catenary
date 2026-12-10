@@ -18,15 +18,20 @@ pub fn init(request: *limine.FramebufferRequest, serialWrite: fn ([]const u8) vo
 
 pub fn drawRect(x: u32, y: u32, w: u32, h: u32, color: u32) void {
     const fb = framebuffer orelse return;
+    const width = @as(u32, @truncate(fb.width));
+    const height = @as(u32, @truncate(fb.height));
+    if (x >= width or y >= height or w == 0 or h == 0) return;
+    const clamped_w = @min(w, width - x);
+    const clamped_h = @min(h, height - y);
     const fb_addr = @intFromPtr(fb.address);
     const stride = @as(usize, @truncate(fb.pitch)) / 4;
 
     var dy: u32 = 0;
-    while (dy < h) : (dy += 1) {
+    while (dy < clamped_h) : (dy += 1) {
         const row_offset = @as(usize, y + dy) * stride + x;
         const row_ptr: [*]u32 = @ptrFromInt(fb_addr + row_offset * 4);
         var dx: u32 = 0;
-        while (dx < w) : (dx += 1) {
+        while (dx < clamped_w) : (dx += 1) {
             row_ptr[dx] = color;
         }
     }

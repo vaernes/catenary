@@ -271,7 +271,7 @@ const OverlayPeerSlot = struct {
     used: bool = false,
     peer_ip: [16]u8 = @splat(0),
     peer_node_id: u32 = 0,
-    session: net_overlay.OverlaySession = .{ .session_key = @splat(0) },
+    session: net_overlay.OverlaySession = .{},
 };
 var g_overlay_peers: [PEER_TABLE_SIZE]OverlayPeerSlot = @splat(.{});
 var g_flow_table: net_overlay.FlowTable = .{};
@@ -1270,16 +1270,12 @@ fn handleLocalNetdMessage(page_hdr: *align(1) const lib.PageHeader, recv_va: u64
             acquireOverlayLock();
             for (&g_overlay_peers) |*slot| {
                 if (!slot.used) continue;
-                slot.session.session_epoch +%= 1;
-                slot.session.session_key = net_overlay.deriveSessionKey(
+                slot.session.rekey(
                     &g_overlay_psk,
                     OVERLAY_CLUSTER_ID,
                     @as(u32, g_our_ipv6[15]),
                     slot.peer_node_id,
-                    slot.session.session_epoch,
                 );
-                slot.session.tx_seq = 0;
-                slot.session.replay = .{};
             }
             releaseOverlayLock();
             lib.serialWrite("netd: overlay_rekey epoch rotated\n");
@@ -1391,6 +1387,8 @@ fn e1000ReadEeprom(word_addr: u8) ?u16 {
     return null;
 }
 
+var g_e1000_tx_issued: bool = false;
+
 fn e1000TxFrame(frame: []const u8) void {
     if (frame.len == 0 or frame.len > 1514 or g_e1000_mmio_va == 0) return;
     acquireTxLock();
@@ -1398,6 +1396,16 @@ fn e1000TxFrame(frame: []const u8) void {
 
     const descs: [*]volatile E1000TxDesc = lib.ptrFrom([*]volatile E1000TxDesc, E1000_TX_DESC_VA);
     const idx = g_e1000_tx_tail;
+    // Wait for the PREVIOUS descriptor's DD bit before reusing the shared TXBUF_VA,
+    // so we never overwrite a frame that the NIC is still DMA-reading.
+    if (g_e1000_tx_issued) {
+        const prev_idx = (idx + E1000_NUM_TX - 1) % E1000_NUM_TX;
+        var prev_spin: u32 = 200_000;
+        while ((descs[prev_idx].status & 0x01) == 0 and prev_spin > 0) : (prev_spin -= 1) {
+            lib.cpuRelax();
+        }
+        if ((descs[prev_idx].status & 0x01) == 0) return;
+    }
     var spin: u32 = 100_000;
     while ((descs[idx].status & 0x01) == 0 and spin > 0) : (spin -= 1) {
         lib.cpuRelax();
@@ -1413,7 +1421,13 @@ fn e1000TxFrame(frame: []const u8) void {
         .css = 0,
         .special = 0,
     };
+    if (comptime @import("builtin").cpu.arch == .x86_64) {
+        asm volatile ("sfence" ::: .{ .memory = true });
+    } else if (comptime @import("builtin").cpu.arch == .aarch64) {
+        asm volatile ("dmb ishst" ::: .{ .memory = true });
+    }
     g_e1000_tx_tail = (idx + 1) % E1000_NUM_TX;
+    g_e1000_tx_issued = true;
     e1000RegW(0x3818, @intCast(g_e1000_tx_tail)); // TDT
 }
 
@@ -2710,13 +2724,19 @@ fn handleFrame(frame_va: u64, frame_len: u32, token: u64) void {
 fn pollRx(token: u64) void {
     const used = rxUsed();
     while (used.idx != g_rx_last_used) {
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            asm volatile ("lfence" ::: .{ .memory = true });
+        } else if (comptime @import("builtin").cpu.arch == .aarch64) {
+            asm volatile ("dmb ishld" ::: .{ .memory = true });
+        }
         const elem = used.ring[@as(usize, g_rx_last_used % QUEUE_SIZE)];
         g_rx_last_used +%= 1;
+        if (elem.id >= NUM_RX_BUFS) continue;
         const desc_idx = @as(u16, @intCast(elem.id));
         const buf_phys = g_rxbuf_phys + @as(u64, desc_idx) * RX_BUF_SIZE;
         const buf_va = RXBUF_VA + @as(u64, desc_idx) * RX_BUF_SIZE;
         _ = buf_phys;
-        if (elem.len > VIRTIO_NET_HDR_SIZE) {
+        if (elem.len > VIRTIO_NET_HDR_SIZE and elem.len <= RX_BUF_SIZE) {
             const frame_va = buf_va + VIRTIO_NET_HDR_SIZE;
             const frame_len = elem.len - @as(u32, VIRTIO_NET_HDR_SIZE);
             handleFrame(frame_va, frame_len, token);

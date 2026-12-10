@@ -370,21 +370,36 @@ fn setMsrBitmapBit(msr: u32, intercept_read: bool, intercept_write: bool) void {
     if (intercept_write) vmx_msr_bitmap[write_base + byte_index] |= @as(u8, 1) << bit;
 }
 
+fn clearMsrBitmapBit(msr: u32, allow_read: bool, allow_write: bool) void {
+    const is_high = msr >= 0xC000_0000 and msr <= 0xC000_1FFF;
+    const is_low = msr <= 0x1FFF;
+    if (!is_low and !is_high) return;
+
+    const bit_index: usize = if (is_low) msr else msr - 0xC000_0000;
+    const byte_index = bit_index >> 3;
+    const bit = @as(u3, @truncate(bit_index & 7));
+    const read_base: usize = if (is_low) 0 else 1024;
+    const write_base: usize = if (is_low) 2048 else 3072;
+
+    if (allow_read) vmx_msr_bitmap[read_base + byte_index] &= ~(@as(u8, 1) << bit);
+    if (allow_write) vmx_msr_bitmap[write_base + byte_index] &= ~(@as(u8, 1) << bit);
+}
+
 fn configureMsrBitmap() VmxError!void {
-    @memset(vmx_msr_bitmap[0..], 0);
+    // Default-deny: intercept all MSR reads and writes unless explicitly allowlisted.
+    @memset(vmx_msr_bitmap[0..], 0xFF);
 
-    setMsrBitmapBit(IA32_BIOS_SIGN_ID, true, false);
-    setMsrBitmapBit(IA32_MTRRCAP, true, false);
-    setMsrBitmapBit(IA32_ARCH_CAPABILITIES, true, false);
-    setMsrBitmapBit(IA32_MISC_ENABLE, true, false);
-
-    setMsrBitmapBit(MSR_CORE_PERF_FIXED_CTR_CTRL, true, true);
-    setMsrBitmapBit(MSR_CORE_PERF_GLOBAL_STATUS, true, false);
-    setMsrBitmapBit(MSR_CORE_PERF_GLOBAL_CTRL, true, true);
-    setMsrBitmapBit(MSR_CORE_PERF_GLOBAL_OVF_CTRL, true, true);
-    setMsrBitmapBit(MSR_SNB_UNC_PERF_GLOBAL_CTRL, true, true);
-    setMsrBitmapBit(MSR_SNB_UNC_FIXED_CTR_CTRL, true, true);
-    setMsrBitmapBit(MSR_SNB_UNC_FIXED_CTR, true, false);
+    // Allowlist VMCS-isolated guest segment bases and Linux syscall/TLS MSRs
+    // (Catenary Ring 0 uses int $0x80, not SYSCALL/SYSRET).
+    clearMsrBitmapBit(IA32_FS_BASE, true, true);
+    clearMsrBitmapBit(IA32_GS_BASE, true, true);
+    clearMsrBitmapBit(IA32_PAT, true, true);
+    clearMsrBitmapBit(0xC000_0081, true, true); // IA32_STAR
+    clearMsrBitmapBit(0xC000_0082, true, true); // IA32_LSTAR
+    clearMsrBitmapBit(0xC000_0083, true, true); // IA32_CSTAR
+    clearMsrBitmapBit(0xC000_0084, true, true); // IA32_FMASK
+    clearMsrBitmapBit(0xC000_0102, true, true); // IA32_KERNEL_GS_BASE
+    clearMsrBitmapBit(0xC000_0103, true, true); // IA32_TSC_AUX
 
     const bitmap_hpa = translateHostVirtToPhys(@intFromPtr(&vmx_msr_bitmap)) orelse return error.Unsupported;
     try vmwriteChecked(VMCS_CTRL_MSR_BITMAPS, bitmap_hpa);
@@ -2011,7 +2026,8 @@ fn loadGuestState(launch: *const GuestLaunchState) VmxError!void {
     try vmwriteChecked(VMCS_GUEST_CR0, guest_cr0);
     try vmwriteChecked(VMCS_GUEST_CR3, launch.guest_cr3);
     try vmwriteChecked(VMCS_GUEST_CR4, guest_cr4);
-    try vmwriteChecked(VMCS_CTRL_CR0_GUEST_HOST_MASK, 0);
+    // Trap CR0.CD (bit 30) and CR0.NW (bit 29) so a guest cannot disable host CPU caches.
+    try vmwriteChecked(VMCS_CTRL_CR0_GUEST_HOST_MASK, (1 << 30) | (1 << 29));
     try vmwriteChecked(VMCS_CTRL_CR4_GUEST_HOST_MASK, guest_cr4_mask);
     try vmwriteChecked(VMCS_CTRL_CR0_READ_SHADOW, guest_cr0);
     try vmwriteChecked(VMCS_CTRL_CR4_READ_SHADOW, guest_cr4_shadow);
@@ -2123,11 +2139,27 @@ fn handleCpuid(regs: *GuestRegs) void {
     advanceGuestRip();
 }
 
+fn isCanonicalAddress(addr: u64) bool {
+    const top = addr >> 47;
+    return top == 0 or top == 0x1FFFF;
+}
+
+fn injectGuestGp0() void {
+    // Valid (bit 31) | Hardware Exception (type 3 << 8) | Deliver Error Code (bit 11) | Vector 13 (#GP)
+    const info: u64 = (1 << 31) | (1 << 11) | (3 << 8) | 13;
+    const VMCS_VM_ENTRY_EXCEPTION_ERR_CODE: u64 = 0x4018;
+    _ = vmwrite(VMCS_VM_ENTRY_INTR_INFO, info);
+    _ = vmwrite(VMCS_VM_ENTRY_EXCEPTION_ERR_CODE, 0);
+}
+
 fn handleMsrRead(regs: *GuestRegs) void {
     const msr = @as(u32, @truncate(regs.rcx));
     const value: u64 = switch (msr) {
         IA32_APIC_BASE => guest_apic_base,
-        IA32_EFER, IA32_PAT, IA32_FS_BASE, IA32_GS_BASE => cpu.rdmsr(msr),
+        IA32_FS_BASE => vmread(VMCS_GUEST_FS_BASE) orelse 0,
+        IA32_GS_BASE => vmread(VMCS_GUEST_GS_BASE) orelse 0,
+        IA32_EFER => vmread(VMCS_GUEST_IA32_EFER) orelse 0,
+        IA32_PAT => cpu.rdmsr(IA32_PAT),
         IA32_BIOS_SIGN_ID,
         IA32_MTRRCAP,
         IA32_ARCH_CAPABILITIES,
@@ -2166,7 +2198,29 @@ fn handleMsrWrite(regs: *GuestRegs) void {
         IA32_APIC_BASE => {
             guest_apic_base = (value & 0x0000_0000_FFFF_FD00) | 0x0000_0000_FEE0_0000;
         },
-        IA32_FS_BASE, IA32_GS_BASE, IA32_EFER => cpu.wrmsr(msr, value),
+        IA32_FS_BASE => {
+            if (!isCanonicalAddress(value)) {
+                injectGuestGp0();
+                return;
+            }
+            _ = vmwrite(VMCS_GUEST_FS_BASE, value);
+        },
+        IA32_GS_BASE => {
+            if (!isCanonicalAddress(value)) {
+                injectGuestGp0();
+                return;
+            }
+            _ = vmwrite(VMCS_GUEST_GS_BASE, value);
+        },
+        IA32_EFER => {
+            // Only allow SCE (0), LME (8), LMA (10), NXE (11) to prevent reserved-bit #GP in host.
+            const allowed_efer_mask: u64 = (1 << 0) | (1 << 8) | (1 << 10) | (1 << 11);
+            if ((value & ~allowed_efer_mask) != 0) {
+                injectGuestGp0();
+                return;
+            }
+            _ = vmwrite(VMCS_GUEST_IA32_EFER, value);
+        },
         MSR_CORE_PERF_FIXED_CTR_CTRL,
         MSR_CORE_PERF_GLOBAL_CTRL,
         MSR_CORE_PERF_GLOBAL_OVF_CTRL,
@@ -2366,16 +2420,19 @@ fn handleIoExit(regs: *GuestRegs) void {
     advanceGuestRip();
 }
 
-fn decodeMmioWrite(rip_ptr: [*]const u8, regs: *GuestRegs) u32 {
+fn decodeMmioWrite(rip_ptr: [*]const u8, max_len: usize, regs: *GuestRegs) u32 {
+    if (max_len == 0) return @as(u32, @truncate(regs.rax));
     var i: usize = 0;
     var rex_r = false;
     if (rip_ptr[i] >= 0x40 and rip_ptr[i] <= 0x4F) {
         if ((rip_ptr[i] & 0x04) != 0) rex_r = true;
         i += 1;
     }
+    if (i >= max_len) return @as(u32, @truncate(regs.rax));
     var reg_idx: u8 = 0;
     if (rip_ptr[i] == 0x89) {
         i += 1;
+        if (i >= max_len) return @as(u32, @truncate(regs.rax));
         const modrm = rip_ptr[i];
         reg_idx = (modrm >> 3) & 7;
         if (rex_r) {
@@ -2453,7 +2510,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
             if (guestPagePtr(rip_gpa & 0x000F_FFFF_FFFF_F000)) |page| {
                 const rip_off = rip_gpa & 0xFFF;
                 const rip_ptr: [*]const u8 = page + rip_off;
-                val = decodeMmioWrite(rip_ptr, regs);
+                val = decodeMmioWrite(rip_ptr, @as(usize, @intCast(4096 - rip_off)), regs);
             }
         }
     }
@@ -2601,8 +2658,12 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         break :blk @min(window_pages, @as(usize, @intCast(remaining_pages)));
     };
 
+    const map_base = if (gpa >= guest_ram_bytes)
+        (gpa & ~@as(u64, 0xFFF))
+    else
+        window_base;
     for (0..pages_to_map) |i| {
-        const page_gpa = window_base + (@as(u64, @intCast(i)) * pmm.PAGE_SIZE);
+        const page_gpa = map_base + (@as(u64, @intCast(i)) * pmm.PAGE_SIZE);
         _ = ensureGuestPage(page_gpa) catch |err| {
             serialWrite("VMX: ept-violation map failed err=0x");
             printHex(@intFromError(err));
@@ -3270,6 +3331,16 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
             const eax = @as(u32, @truncate(regs.rax));
             const edx = @as(u32, @truncate(regs.rdx));
             const val = (@as(u64, edx) << 32) | eax;
+            // Validate XCR0 write before executing in Ring 0 to prevent host #GP crash.
+            const guest_cpl = (vmread(VMCS_GUEST_CS_SELECTOR) orelse 0) & 3;
+            const supported = cpu.cpuid(0x0D, 0);
+            const host_xcr0_mask = (@as(u64, supported.edx) << 32) | supported.eax;
+            const valid_xcr0 = guest_cpl == 0 and ecx == 0 and (val & 1) != 0 and
+                ((val & 4) == 0 or (val & 2) != 0) and (val & ~host_xcr0_mask) == 0;
+            if (!valid_xcr0) {
+                injectGuestGp0();
+                return true;
+            }
             cpu.xsetbv(ecx, val);
             advanceGuestRip();
             return true;

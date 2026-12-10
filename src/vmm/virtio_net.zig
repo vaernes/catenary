@@ -341,17 +341,23 @@ fn processQueueEx(inst: *DeviceInstance, qidx: u8) void {
     }
 }
 
+const TxDescSnapshot = struct {
+    addr: u64,
+    len: u32,
+};
+
 fn processDescriptorChain(inst: *DeviceInstance, qidx: u8, head_idx: u16) void {
     const q = &inst.queues[qidx];
     if (!isQueueValid(q) or !isDescriptorIndexValid(q, head_idx)) return;
 
-    // First pass: validate the entire descriptor chain and compute total TX byte length.
+    // First pass: validate and snapshot the entire descriptor chain to prevent TOCTOU.
     var curr_idx = head_idx;
-    var descriptors_seen: u32 = 0;
+    var descriptors_seen: usize = 0;
     var total_len: usize = 0;
     var terminated = false;
+    var snapshot: [virtio_queue_size_max]TxDescSnapshot = undefined;
 
-    while (descriptors_seen < q.num) : (descriptors_seen += 1) {
+    while (descriptors_seen < q.num) {
         const desc = readDescriptor(inst.vmid, q, curr_idx) orelse break;
         if ((desc.flags & VIRTQ_DESC_F_INDIRECT) != 0) break;
         if ((desc.flags & VIRTQ_DESC_F_WRITE) != 0) break; // TX descriptors must be device-readable
@@ -361,6 +367,8 @@ fn processDescriptorChain(inst: *DeviceInstance, qidx: u8, head_idx: u16) void {
         if (new_total > dipc.MAX_PAYLOAD) break;
         if (!validateGuestSpan(inst.vmid, desc.addr, desc_len)) break;
 
+        snapshot[descriptors_seen] = .{ .addr = desc.addr, .len = desc.len };
+        descriptors_seen += 1;
         total_len = new_total;
         if ((desc.flags & VIRTQ_DESC_F_NEXT) == 0) {
             terminated = true;
@@ -371,27 +379,22 @@ fn processDescriptorChain(inst: *DeviceInstance, qidx: u8, head_idx: u16) void {
     }
 
     if (terminated and qidx == 1 and total_len > 0) {
-        dispatchTxChain(inst, q, head_idx, total_len);
+        dispatchTxChain(inst, snapshot[0..descriptors_seen], total_len);
     }
 
     markUsed(inst, qidx, head_idx, 0);
 }
 
-fn dispatchTxChain(inst: *DeviceInstance, q: *const QueueState, head_idx: u16, total_len: usize) void {
+fn dispatchTxChain(inst: *DeviceInstance, descs: []const TxDescSnapshot, total_len: usize) void {
     const table = system_endpoint_table orelse return;
     var stage: [dipc.MAX_PAYLOAD]u8 = undefined;
 
-    var curr_idx = head_idx;
     var offset: usize = 0;
-    var steps: u32 = 0;
-    while (steps < q.num) : (steps += 1) {
-        const desc = readDescriptor(inst.vmid, q, curr_idx) orelse return;
+    for (descs) |desc| {
         const dlen = @as(usize, desc.len);
         if (offset + dlen > total_len) return;
         if (dlen > 0 and !readGuestBytes(inst.vmid, desc.addr, stage[offset .. offset + dlen])) return;
         offset += dlen;
-        if ((desc.flags & VIRTQ_DESC_F_NEXT) == 0) break;
-        curr_idx = desc.next;
     }
     if (offset != total_len) return;
 

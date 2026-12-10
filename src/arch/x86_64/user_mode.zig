@@ -316,20 +316,34 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
         serialByte('.');
     }
 
-    // --- Syscall allow-list enforcement ---
+    // --- Syscall allow-list & thread-bound identity enforcement ---
     // Skip legacy nop ops (0x1000..0x1004) since they are harmless.
+    const caller_thread_sid = scheduler.get_current_thread().sid;
     if (op < 0x1000 or op > 0x1004) {
-        // Look up the calling service's kind to check the allow-list.
-        if (service_registry.serviceIdForCapability(token)) |sid| {
-            if (service_registry.getServiceKind(sid)) |kind| {
-                if (!service_bootstrap.isSyscallAllowed(kind, op)) {
-                    serialWrite("[SECURITY] syscall op=0x");
-                    printHex(op);
-                    serialWrite(" denied for service kind=0x");
-                    printHex(@backingInt(kind));
-                    serialWrite("\n");
-                    return 0xFFFFFFFF;
-                }
+        if (op == abi.SYS_SERIAL_WRITE) {
+            // SYS_SERIAL_WRITE may be called with token=0 from lib.serialWrite;
+            // authenticate against the kernel-owned thread sid.
+            if (caller_thread_sid != 0) {
+                const kind = service_registry.getServiceKind(caller_thread_sid) orelse return 0xFFFFFFFF;
+                if (!service_bootstrap.isSyscallAllowed(kind, op)) return 0xFFFFFFFF;
+            }
+        } else {
+            const sid = service_registry.serviceIdForCapability(token) orelse {
+                serialWrite("[SECURITY] syscall denied: invalid capability token\n");
+                return 0xFFFFFFFF;
+            };
+            if (caller_thread_sid != 0 and sid != caller_thread_sid) {
+                serialWrite("[SECURITY] syscall denied: capability token does not match calling service\n");
+                return 0xFFFFFFFF;
+            }
+            const kind = service_registry.getServiceKind(sid) orelse return 0xFFFFFFFF;
+            if (!service_bootstrap.isSyscallAllowed(kind, op)) {
+                serialWrite("[SECURITY] syscall op=0x");
+                printHex(op);
+                serialWrite(" denied for service kind=0x");
+                printHex(@backingInt(kind));
+                serialWrite("\n");
+                return 0xFFFFFFFF;
             }
         }
     }
@@ -419,9 +433,12 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             return 0;
         },
         abi.SYS_RECV => {
-            _ = service_registry.serviceIdForCapability(token) orelse return 0;
+            const sid3 = service_registry.serviceIdForCapability(token) orelse return 0;
             const msg = scheduler.receive();
-            if (msg) |m| return m;
+            if (msg) |m| {
+                service_registry.recordDeliveredRecvPage(sid3, m);
+                return m;
+            }
             // No message yet. Park the service thread until a sender wakes it
             // through scheduler.send/sendToService rather than sleeping inside
             // the syscall handler on the kernel stack.
@@ -449,9 +466,11 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
                     pmm.freePage(recv_phys);
                     service_registry.releaseDipcSlot(sid4);
                 }
-            } else {
+            } else if (service_registry.consumeDeliveredRecvPage(sid4, arg0)) {
                 pmm.freePage(arg0);
                 service_registry.releaseDipcSlot(sid4);
+            } else {
+                serialWrite("[SECURITY] SYS_FREE_PAGE denied: page not owned by caller\n");
             }
             return 0;
         },
@@ -469,7 +488,7 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             };
             const num5 = @as(u32, @truncate(arg0));
             const slot5 = @as(u32, @truncate(arg1));
-            if (num5 == 0 or num5 > 16 or slot5 + num5 > 16) {
+            if (num5 == 0 or num5 > 16 or slot5 >= 16 or num5 > 16 - slot5) {
                 serialWrite("dma_alloc: invalid page count or DMA window slot\n");
                 return 0;
             }
@@ -485,11 +504,13 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             while (idx5 < num5) : (idx5 += 1) {
                 const dma_va: u64 = 0x0000_7D00_0000_0000 + (@as(u64, slot5 + idx5)) * pmm.PAGE_SIZE;
                 host_paging.unmapUserPage(hhdm_offset, pml4_5, dma_va) catch {};
-                const dma_flags: u64 = task_loader.USER_PAGE_FLAGS | (1 << 3) | (1 << 4);
-                task_loader.mapPageInAddressSpace(pml4_5, hhdm_offset, dma_va, phys5 + @as(u64, idx5) * pmm.PAGE_SIZE, dma_flags) catch {
+                const dma_flags: u64 = task_loader.USER_DATA_PAGE_FLAGS | (1 << 3) | (1 << 4);
+                const page_phys = phys5 + @as(u64, idx5) * pmm.PAGE_SIZE;
+                task_loader.mapPageInAddressSpace(pml4_5, hhdm_offset, dma_va, page_phys, dma_flags) catch {
                     serialWrite("dma_alloc: failed to map DMA window\n");
                     return 0;
                 };
+                service_registry.recordDmaSlot(sid5, slot5 + idx5, page_phys);
             }
             cpu.writeCr3(pml4_5);
             {
@@ -520,8 +541,8 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             }
             defer service_registry.releaseDipcSlot(sid6);
             const src_phys = arg0;
-            if (src_phys == 0 or (src_phys & 0xFFF) != 0) {
-                serialWrite("[SEND_PAGE] Bad physical address\n");
+            if (src_phys == 0 or (src_phys & 0xFFF) != 0 or !service_registry.ownsDmaPage(sid6, src_phys)) {
+                serialWrite("[SEND_PAGE] Bad or unowned physical address\n");
                 return 1;
             }
             const src_hdr: *const dipc.PageHeader = @ptrFromInt(src_phys + hhdm_offset);
@@ -629,9 +650,19 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             const phys7 = arg0 & ~@as(u64, 0xFFF);
             const num7 = @as(u32, @truncate(arg1));
             if (num7 == 0 or num7 > 256) return 0;
+            const total_bytes = @as(u64, num7) * pmm.PAGE_SIZE;
+            if (phys7 < 0x10_0000 or phys7 > std.math.maxInt(u64) - total_bytes) return 0;
+            // Reject mapping PMM-managed usable RAM via SYS_MAP_MMIO.
+            var chk7: u32 = 0;
+            while (chk7 < num7) : (chk7 += 1) {
+                if (pmm.isManagedRam(phys7 + @as(u64, chk7) * pmm.PAGE_SIZE)) {
+                    serialWrite("[SECURITY] SYS_MAP_MMIO denied: target overlaps usable RAM\n");
+                    return 0;
+                }
+            }
             const IO_VA: u64 = 0x0000_7E00_0000_0000;
-            // PWT|PCD bits for uncached MMIO access (bits 3 and 4 of PTE flags).
-            const io_flags: u64 = task_loader.USER_PAGE_FLAGS | (1 << 3) | (1 << 4);
+            // PWT|PCD bits for uncached MMIO access (bits 3 and 4 of PTE flags), non-executable.
+            const io_flags: u64 = task_loader.USER_DATA_PAGE_FLAGS | (1 << 3) | (1 << 4);
             var idx7: u32 = 0;
             while (idx7 < num7) : (idx7 += 1) {
                 task_loader.mapPageInAddressSpace(
@@ -654,7 +685,7 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             if (kind != .windowd) return 0;
             const vsh = @import("../../kernel/varde_shell.zig");
             const page = arg0;
-            if (page == 0) return 0;
+            if (page == 0 or (page & 0xFFF) != 0 or !service_registry.ownsDmaPage(sid, page)) return 0;
             const len = @min(vsh.history_pos, 4095);
             const dest: [*]u8 = @ptrFromInt(page + hhdm_offset);
             @memcpy(dest[0..len], vsh.history_buf[0..len]);
@@ -667,7 +698,7 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             // Only windowd and dashd (for legacy fallback) can draw
             if (kind != .windowd and kind != .dashd) return 0;
             const page16 = arg0;
-            if (page16 == 0) return 0;
+            if (page16 == 0 or (page16 & 0xFFF) > (4096 - 256) or !service_registry.ownsDmaPage(sid, page16)) return 0;
             const row16 = @as(u32, @truncate(arg1 >> 32));
             const col16 = @as(u32, @truncate(arg1 & 0xFFFF_FFFF));
             const text: [*]const u8 = @ptrFromInt(page16 + hhdm_offset);
@@ -691,8 +722,12 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             const sid17 = service_registry.serviceIdForCapability(token) orelse return 0;
             const pml4_17 = service_registry.getTaskBoundAddressSpace(sid17) orelse return 0;
             if (page17 == 0 or (page17 & 0xFFF) != 0) return 0;
+            if (!service_registry.consumeDeliveredRecvPage(sid17, page17)) {
+                serialWrite("[SECURITY] SYS_MAP_RECV denied: page not delivered to caller\n");
+                return 0;
+            }
             host_paging.unmapUserPage(hhdm_offset, pml4_17, RECV_VA) catch {};
-            task_loader.mapPageInAddressSpace(pml4_17, hhdm_offset, RECV_VA, page17, task_loader.USER_PAGE_FLAGS) catch {
+            task_loader.mapPageInAddressSpace(pml4_17, hhdm_offset, RECV_VA, page17, task_loader.USER_DATA_PAGE_FLAGS) catch {
                 serialWrite("[SYS_MAP_RECV] mapPageInAddressSpace failed\n");
                 return 0;
             };
@@ -713,7 +748,7 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             const page18 = arg0 & 0xFF_FFFF_FFFF;
             const bg18_req = @as(u32, @truncate(arg0 >> 40));
             const bg18 = if (bg18_req == 0) @import("../../kernel/fb.zig").ColorSeaGray else bg18_req;
-            if (page18 == 0) return 0;
+            if (page18 == 0 or (page18 & 0xFFF) > (4096 - 256) or !service_registry.ownsDmaPage(sid18, page18)) return 0;
             // arg1 high 32 bits: (row16 << 16) | col16
             const packed18 = @as(u32, @truncate(arg1 >> 32));
             const row18 = @as(u32, packed18 >> 16);
@@ -752,8 +787,11 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
         // Returns physical page address of the next queued DIPC message, or 0 if none.
         // Unlike SYS_RECV, does NOT park the calling thread.
         abi.SYS_TRY_RECV => {
-            _ = service_registry.serviceIdForCapability(token) orelse return 0;
-            if (scheduler.receive()) |m| return m;
+            const sid20 = service_registry.serviceIdForCapability(token) orelse return 0;
+            if (scheduler.receive()) |m| {
+                service_registry.recordDeliveredRecvPage(sid20, m);
+                return m;
+            }
             return 0;
         },
         abi.SYS_PCI_READ_CONFIG, abi.SYS_PCI_WRITE_CONFIG => {
@@ -805,22 +843,29 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             return 0;
         },
         // SYS_SERIAL_WRITE: atomically write a user-space buffer to COM1.
-        // INT gate has IF=0, so output is non-interleaved across services.
+        // Validates user VA range and copies to a kernel stack buffer before acquiring serial_lock.
         // arg0 = pointer to buffer (user VA), arg1 = length.
         abi.SYS_SERIAL_WRITE => {
             const ptr = arg0;
             const len = arg1;
-            if (ptr != 0 and len > 0 and len <= 4096) {
-                userSerialAcquire();
-                defer userSerialRelease();
-                const smap_active = (cpu.readCr4() & (1 << 21)) != 0;
+            if (ptr == 0 or len == 0 or len > 4096 or !accessOk(ptr, len)) {
+                return 0xFFFFFFFF;
+            }
+            const smap_active = (cpu.readCr4() & (1 << 21)) != 0;
+            var kbuf: [512]u8 = undefined;
+            var offset: usize = 0;
+            const total: usize = @intCast(len);
+            while (offset < total) {
+                const chunk = @min(total - offset, kbuf.len);
                 if (smap_active) cpu.stac();
-                const buf: [*]const u8 = @ptrFromInt(ptr);
-                var j: usize = 0;
-                while (j < len) : (j += 1) {
-                    serialByte(buf[j]);
-                }
+                const src: [*]const u8 = @ptrFromInt(ptr + offset);
+                @memcpy(kbuf[0..chunk], src[0..chunk]);
                 if (smap_active) cpu.clac();
+
+                userSerialAcquire();
+                for (kbuf[0..chunk]) |b| serialByte(b);
+                userSerialRelease();
+                offset += chunk;
             }
             return 0;
         },
@@ -896,7 +941,7 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             const kind = service_registry.getServiceKind(sid) orelse return 0;
             if (kind != .windowd) return 0;
             const page = arg0;
-            if (page == 0) return 0;
+            if (page == 0 or (page & 0xFFF) != 0 or !service_registry.ownsDmaPage(sid, page)) return 0;
             const raw_vmid = @as(u32, @truncate(arg1));
             const vmid = if (raw_vmid == 0) 1 else raw_vmid;
             if (vmid > microvm_registry.TARGET_INSTANCES) return 0;
@@ -923,10 +968,10 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             }
             return 0;
         },
-        else => {},
+        else => {
+            return 0xFFFFFFFF;
+        },
     }
-    current_user_state.demo_status = .syscall;
-    return 0;
 }
 
 pub export fn breakpointIsr() callconv(.naked) void {

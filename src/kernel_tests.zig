@@ -3,7 +3,11 @@ test {
     _ = @import("kernel/suballoc.zig");
     _ = @import("kernel/scheduler.zig");
     _ = @import("services/service_registry.zig");
+    _ = @import("services/service_bootstrap.zig");
+    _ = @import("ipc/identity.zig");
+    _ = @import("ipc/dipc.zig");
     _ = @import("ipc/router.zig");
+    _ = @import("vmm/microvm_registry.zig");
     _ = @import("vmm/virtio_blk.zig");
     _ = @import("vmm/virtio_net.zig");
     _ = @import("vmm/microvm_bridge.zig");
@@ -14,6 +18,10 @@ test {
     _ = @import("vmm/vm_snapshot.zig");
     _ = @import("vmm/nested_vmx.zig");
     _ = @import("vmm/buffer_grant.zig");
+    _ = @import("user/protocols/virtual_switch.zig");
+    _ = @import("user/protocols/tcp.zig");
+    _ = @import("user/protocols/netd_protocol.zig");
+    _ = @import("user/protocols/partition_metadata.zig");
     _ = @import("user/protocols/clusterd_protocol.zig");
     _ = @import("user/protocols/span_weave.zig");
     _ = @import("user/protocols/span_weave_crypto.zig");
@@ -24,5 +32,6 @@ test {
     _ = @import("arch/x86_64/vmx.zig");
     _ = @import("user/tui/tui_tests.zig");
     _ = @import("user/tui/stress_tests.zig");
+    _ = @import("user/tui/geometry_stress_test.zig");
     _ = @import("kernel/varde_shell_tests.zig");
 }

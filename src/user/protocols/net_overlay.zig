@@ -117,8 +117,31 @@ pub const ReplayWindow = struct {
     }
 };
 
-/// Derive a 32-byte symmetric overlay session key via HKDF-SHA256 bound to
-/// cluster ID, canonicalized peer node IDs, and session epoch.
+/// Derive a 32-byte directional overlay session key via HKDF-SHA256 bound to
+/// cluster ID, ordered (sender_node_id -> receiver_node_id), and session epoch.
+/// Using ordered directional keys prevents bidirectional ChaCha20-Poly1305 nonce reuse
+/// when both peers start at (session_epoch=1, seq=1).
+pub fn deriveDirectionalSessionKey(
+    psk: []const u8,
+    cluster_id: u64,
+    sender_node_id: u32,
+    receiver_node_id: u32,
+    session_epoch: u64,
+) [32]u8 {
+    const prk = HkdfSha256.extract("CATENARY-OVERLAY-SALT-V1", psk);
+
+    var ctx: [20]u8 = undefined;
+    std.mem.writeInt(u64, ctx[0..8], cluster_id, .big);
+    std.mem.writeInt(u32, ctx[8..12], sender_node_id, .big);
+    std.mem.writeInt(u32, ctx[12..16], receiver_node_id, .big);
+    std.mem.writeInt(u32, ctx[16..20], @truncate(session_epoch), .big);
+
+    var key: [32]u8 = undefined;
+    HkdfSha256.expand(&key, &ctx, prk);
+    return key;
+}
+
+/// Legacy symmetric helper retained for compatibility; prefer `deriveDirectionalSessionKey`.
 pub fn deriveSessionKey(
     psk: []const u8,
     cluster_id: u64,
@@ -126,19 +149,7 @@ pub fn deriveSessionKey(
     peer_node_id: u32,
     session_epoch: u64,
 ) [32]u8 {
-    const prk = HkdfSha256.extract("CATENARY-OVERLAY-SALT-V1", psk);
-    const min_node = @min(local_node_id, peer_node_id);
-    const max_node = @max(local_node_id, peer_node_id);
-
-    var ctx: [20]u8 = undefined;
-    std.mem.writeInt(u64, ctx[0..8], cluster_id, .big);
-    std.mem.writeInt(u32, ctx[8..12], min_node, .big);
-    std.mem.writeInt(u32, ctx[12..16], max_node, .big);
-    std.mem.writeInt(u32, ctx[16..20], @truncate(session_epoch), .big);
-
-    var key: [32]u8 = undefined;
-    HkdfSha256.expand(&key, &ctx, prk);
-    return key;
+    return deriveDirectionalSessionKey(psk, cluster_id, local_node_id, peer_node_id, session_epoch);
 }
 
 fn buildNonce(session_epoch: u64, seq: u64) [12]u8 {
@@ -164,7 +175,8 @@ pub const DecapResult = struct {
 };
 
 pub const OverlaySession = struct {
-    session_key: [32]u8,
+    tx_key: [32]u8 = @splat(0),
+    rx_key: [32]u8 = @splat(0),
     session_epoch: u64 = 1,
     tx_seq: u64 = 0,
     replay: ReplayWindow = .{},
@@ -181,10 +193,25 @@ pub const OverlaySession = struct {
         underlay_pmtu: u16,
     ) OverlaySession {
         return .{
-            .session_key = deriveSessionKey(psk, cluster_id, local_node_id, peer_node_id, session_epoch),
+            .tx_key = deriveDirectionalSessionKey(psk, cluster_id, local_node_id, peer_node_id, session_epoch),
+            .rx_key = deriveDirectionalSessionKey(psk, cluster_id, peer_node_id, local_node_id, session_epoch),
             .session_epoch = session_epoch,
             .underlay_pmtu = underlay_pmtu,
         };
+    }
+
+    pub fn rekey(
+        self: *OverlaySession,
+        psk: []const u8,
+        cluster_id: u64,
+        local_node_id: u32,
+        peer_node_id: u32,
+    ) void {
+        self.session_epoch +%= 1;
+        self.tx_key = deriveDirectionalSessionKey(psk, cluster_id, local_node_id, peer_node_id, self.session_epoch);
+        self.rx_key = deriveDirectionalSessionKey(psk, cluster_id, peer_node_id, local_node_id, self.session_epoch);
+        self.tx_seq = 0;
+        self.replay = .{};
     }
 
     pub fn encapsulate(
@@ -231,7 +258,7 @@ pub const OverlaySession = struct {
         const ct_slice = out_buf[@sizeOf(OverlayHeader) .. @sizeOf(OverlayHeader) + plaintext_frame.len];
         var tag: [AEAD_TAG_LEN]u8 = undefined;
         const nonce = buildNonce(self.session_epoch, hdr.seq_num);
-        ChaCha20Poly1305.encrypt(ct_slice, &tag, plaintext_frame, hdr_bytes, nonce, self.session_key);
+        ChaCha20Poly1305.encrypt(ct_slice, &tag, plaintext_frame, hdr_bytes, nonce, self.tx_key);
         @memcpy(out_buf[@sizeOf(OverlayHeader) + plaintext_frame.len .. total_len], &tag);
 
         self.counters.tx_ok += 1;
@@ -291,7 +318,7 @@ pub const OverlaySession = struct {
         @memcpy(&tag, packet[@sizeOf(OverlayHeader) + payload_len ..]);
 
         const nonce = buildNonce(self.session_epoch, hdr.seq_num);
-        ChaCha20Poly1305.decrypt(out_frame[0..payload_len], ct_slice, tag, hdr_bytes, nonce, self.session_key) catch {
+        ChaCha20Poly1305.decrypt(out_frame[0..payload_len], ct_slice, tag, hdr_bytes, nonce, self.rx_key) catch {
             self.counters.auth_failures += 1;
             return error.AuthenticationFailed;
         };
@@ -936,4 +963,44 @@ test "net_overlay: phase23 full cross-node vSwitch + AEAD + flow + fragment pipe
     const stateful = flows_a.matchRemoteReturnForPort(rev_key, 1, gen_a, sw_a.policyRevision(1, gen_a).?);
     try t.expect(stateful);
     try t.expectEqual(@as(usize, 1), sw_a.decideRemoteIngress(1, rev_frame[0..46], stateful).count);
+}
+
+test "net_overlay: directional session keys prevent bidirectional nonce reuse" {
+    const t = std.testing;
+    var a = OverlaySession.init("test-psk-directional-key-material", 7, 1, 2, 1, 1500);
+    var b = OverlaySession.init("test-psk-directional-key-material", 7, 2, 1, 1, 1500);
+
+    // A->B and B->A must use distinct keys so seq=1 in both directions never reuses (key, nonce).
+    try t.expect(!std.mem.eql(u8, &a.tx_key, &b.tx_key));
+    try t.expectEqualSlices(u8, &a.tx_key, &b.rx_key);
+    try t.expectEqualSlices(u8, &b.tx_key, &a.rx_key);
+
+    var wire_ab: [256]u8 = undefined;
+    var wire_ba: [256]u8 = undefined;
+    const msg = "same-plaintext-both-directions";
+    const len_ab = try a.encapsulate(.{
+        .cluster_id = 7,
+        .segment_id = 1,
+        .src_node_id = 1,
+        .src_port_id = 1,
+        .attachment_gen = 1,
+        .policy_revision = 1,
+    }, msg, &wire_ab);
+    const len_ba = try b.encapsulate(.{
+        .cluster_id = 7,
+        .segment_id = 1,
+        .src_node_id = 2,
+        .src_port_id = 2,
+        .attachment_gen = 1,
+        .policy_revision = 1,
+    }, msg, &wire_ba);
+
+    // Ciphertexts at seq=1 must differ even for identical plaintexts.
+    try t.expect(!std.mem.eql(u8, wire_ab[@sizeOf(OverlayHeader)..len_ab], wire_ba[@sizeOf(OverlayHeader)..len_ba]));
+
+    var out: [256]u8 = undefined;
+    const dec_ab = try b.decapsulate(7, 1, 1, 1, 1, wire_ab[0..len_ab], &out);
+    try t.expectEqualSlices(u8, msg, out[0..dec_ab.frame_len]);
+    const dec_ba = try a.decapsulate(7, 2, 1, 2, 1, wire_ba[0..len_ba], &out);
+    try t.expectEqualSlices(u8, msg, out[0..dec_ba.frame_len]);
 }

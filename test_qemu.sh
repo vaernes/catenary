@@ -1501,6 +1501,11 @@ if [ "${ok}" -eq 1 ]; then
         echo "[!] SMOKE FAIL: storage writes continued after corrupt journal"
         exit 1
     fi
+    if grep -Eq "FATAL: kernel|DOUBLE FAULT|VMEXIT: TRIPLE FAULT|VMEXIT: VM-entry failure" qemu_serial.log; then
+        echo "[!] SMOKE FAIL: fatal kernel fault or unexpected VM-exit observed in qemu_serial.log:"
+        grep -nE "FATAL: kernel|DOUBLE FAULT|VMEXIT: TRIPLE FAULT|VMEXIT: VM-entry failure" qemu_serial.log | head -n 20 || true
+        exit 1
+    fi
     if [ "${post_flush_pass}" -eq 1 ]; then
         echo "[+] SMOKE PASS: observed milestones after final serial flush"
         exit 0

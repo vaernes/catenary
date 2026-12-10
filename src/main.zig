@@ -282,6 +282,7 @@ export fn memcpy(dest: [*]u8, src: [*]const u8, n: usize) [*]u8 {
         serialWrite(" src=0x");
         printHex(@intFromPtr(src));
         serialWrite("\n");
+        while (true) arch.cpu.halt();
     }
     for (0..n) |i| {
         dest[i] = src[i];

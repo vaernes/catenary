@@ -38,6 +38,11 @@ pub const Slot = struct {
     /// Physical address of the DIPC page currently mapped at the service's
     /// receive window VA (0x7F00_0000_0000). Cleared when the page is freed.
     receive_page_phys: u64 = 0,
+    /// Physical pages delivered to this service via SYS_RECV/SYS_TRY_RECV
+    /// awaiting SYS_MAP_RECV or SYS_FREE_PAGE.
+    pending_recv_pages: [16]u64 = @splat(0),
+    /// Physical pages owned by this service in its 16-slot DMA window.
+    dma_pages: [16]u64 = @splat(0),
     /// Number of DIPC pages currently in-flight from this service.
     /// Used for rate limiting to prevent resource exhaustion.
     inflight_dipc_pages: u32 = 0,
@@ -112,10 +117,12 @@ fn ensureInit() void {
 
 pub fn registerRemoteService(service_id: u32, kind_val: u16, state: u8, remote_node: dipc.Ipv6Addr) bool {
     ensureInit();
+    const parsed_state = std.enums.fromInt(ServiceState, state) orelse return false;
+    const parsed_kind = std.enums.fromInt(service_bootstrap.ServiceKind, kind_val) orelse return false;
     // Try to find if we already track this remote service
     for (0..MAX_SERVICES) |i| {
         if (slots[i].in_use and slots[i].service_id == service_id and slots[i].is_remote) {
-            slots[i].state = @fromBackingInt(@intCast(state));
+            slots[i].state = parsed_state;
             slots[i].remote_node = remote_node;
             return true;
         }
@@ -127,9 +134,9 @@ pub fn registerRemoteService(service_id: u32, kind_val: u16, state: u8, remote_n
                 .in_use = true,
                 .is_remote = true,
                 .service_id = service_id,
-                .kind = @fromBackingInt(@intCast(kind_val)),
+                .kind = parsed_kind,
                 .remote_node = remote_node,
-                .state = @fromBackingInt(@intCast(state)),
+                .state = parsed_state,
             };
             return true;
         }
@@ -350,6 +357,53 @@ pub fn clearRecvPage(service_id: u32) u64 {
     return old;
 }
 
+/// Record a physical page delivered to this service via SYS_RECV/SYS_TRY_RECV.
+pub fn recordDeliveredRecvPage(service_id: u32, phys: u64) void {
+    if (phys == 0) return;
+    const slot = findMutable(service_id) orelse return;
+    for (&slot.pending_recv_pages) |*p| {
+        if (p.* == phys) return;
+    }
+    for (&slot.pending_recv_pages) |*p| {
+        if (p.* == 0) {
+            p.* = phys;
+            return;
+        }
+    }
+    slot.pending_recv_pages[0] = phys;
+}
+
+/// Consume a previously delivered receive page owned by this service.
+pub fn consumeDeliveredRecvPage(service_id: u32, phys: u64) bool {
+    if (phys == 0) return false;
+    const slot = findMutable(service_id) orelse return false;
+    for (&slot.pending_recv_pages) |*p| {
+        if (p.* == phys) {
+            p.* = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Record a DMA physical page mapped into `slot_idx` (0..15) for this service.
+pub fn recordDmaSlot(service_id: u32, slot_idx: u32, phys: u64) void {
+    if (slot_idx >= 16) return;
+    const slot = findMutable(service_id) orelse return;
+    slot.dma_pages[slot_idx] = phys & ~@as(u64, 0xFFF);
+}
+
+/// Returns true iff `phys_page` (page-aligned) is a DMA page owned by `service_id`.
+pub fn ownsDmaPage(service_id: u32, phys_page: u64) bool {
+    if (phys_page == 0) return false;
+    const aligned = phys_page & ~@as(u64, 0xFFF);
+    const slot = findMutable(service_id) orelse return false;
+    for (slot.dma_pages) |p| {
+        if (p != 0 and p == aligned) return true;
+    }
+    return false;
+}
+
 /// Return the slot at index `i` (0 … MAX_SERVICES-1) by value, or null if
 /// the index is out of range. The shell and diagnostics code uses this to
 /// iterate all slots without exposing the raw array.
@@ -391,4 +445,23 @@ test "registerRemoteService stores remote node address" {
     const slot = lookup(77) orelse return error.TestUnexpectedResult;
     try std.testing.expect(slot.is_remote);
     try std.testing.expect(dipc.Ipv6Addr.eql(slot.remote_node, remote_node));
+}
+
+test "DMA and delivered recv page ownership tracking rejects foreign physical pages" {
+    init();
+    const sid = reserve(.windowd, .core) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!ownsDmaPage(sid, 0x200000));
+    recordDmaSlot(sid, 0, 0x200000);
+    try std.testing.expect(ownsDmaPage(sid, 0x200000));
+    try std.testing.expect(!ownsDmaPage(sid, 0x201000));
+
+    try std.testing.expect(!consumeDeliveredRecvPage(sid, 0x300000));
+    recordDeliveredRecvPage(sid, 0x300000);
+    try std.testing.expect(consumeDeliveredRecvPage(sid, 0x300000));
+    try std.testing.expect(!consumeDeliveredRecvPage(sid, 0x300000));
+
+    // Reject invalid remote enum values safely.
+    const zero_node = dipc.Ipv6Addr{ .bytes = @splat(0) };
+    try std.testing.expect(!registerRemoteService(99, 9999, 0, zero_node));
+    try std.testing.expect(!registerRemoteService(99, @backingInt(service_bootstrap.ServiceKind.netd), 255, zero_node));
 }

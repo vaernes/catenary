@@ -35,14 +35,38 @@ var next_search_page: usize = 1;
 
 var pmm_lock: bool = false;
 
-fn pmmAcquire() void {
+fn pmmAcquire() u64 {
+    var flags: u64 = 0;
+    if (comptime @import("builtin").cpu.arch == .x86_64 and !@import("builtin").is_test) {
+        asm volatile (
+            \\pushfq
+            \\popq %[flags]
+            \\cli
+            : [flags] "=r" (flags),
+        );
+    }
     while (@atomicRmw(bool, &pmm_lock, .Xchg, true, .seq_cst)) {
         @import("../arch.zig").cpu.pause();
     }
+    return flags;
 }
 
-fn pmmRelease() void {
+fn pmmRelease(flags: u64) void {
     @atomicStore(bool, &pmm_lock, false, .seq_cst);
+    if (comptime @import("builtin").cpu.arch == .x86_64 and !@import("builtin").is_test) {
+        asm volatile (
+            \\pushq %[flags]
+            \\popfq
+            :
+            : [flags] "r" (flags),
+        );
+    }
+}
+
+/// Returns true if `phys_addr` falls within PMM-managed physical RAM.
+pub fn isManagedRam(phys_addr: u64) bool {
+    if (!initialized) return false;
+    return (phys_addr / PAGE_SIZE) < highest_page;
 }
 
 pub fn init(memmap: *limine.MemmapResponse, hhdm_offset: u64) void {
@@ -137,8 +161,8 @@ pub fn testBit(bit: usize) bool {
 }
 
 pub fn allocPage() ?u64 {
-    pmmAcquire();
-    defer pmmRelease();
+    const flags = pmmAcquire();
+    defer pmmRelease(flags);
     if (!initialized) return null;
 
     var page = next_search_page;
@@ -169,8 +193,8 @@ pub fn allocPage() ?u64 {
 }
 
 pub fn allocContiguousAligned(n_pages: u64, alignment_pages: u64) ?u64 {
-    pmmAcquire();
-    defer pmmRelease();
+    const flags = pmmAcquire();
+    defer pmmRelease(flags);
     if (!initialized) return null;
     if (n_pages == 0) return null;
     if (alignment_pages == 0) return null;
@@ -212,8 +236,8 @@ pub fn allocContiguousAligned(n_pages: u64, alignment_pages: u64) ?u64 {
 }
 
 pub fn allocContiguous(n_pages: u64) ?u64 {
-    pmmAcquire();
-    defer pmmRelease();
+    const flags = pmmAcquire();
+    defer pmmRelease(flags);
     if (!initialized) return null;
     if (n_pages == 0) return null;
 
@@ -269,11 +293,12 @@ fn serialWriteSecurity(s: []const u8) void {
 }
 
 pub fn freePage(phys_addr: u64) void {
-    pmmAcquire();
-    defer pmmRelease();
+    if (phys_addr == 0 or (phys_addr & (PAGE_SIZE - 1)) != 0) return;
+    const flags = pmmAcquire();
+    defer pmmRelease(flags);
     if (!initialized) return;
     const page = phys_addr / PAGE_SIZE;
-    if (page >= highest_page) return;
+    if (page == 0 or page >= highest_page) return;
 
     // Double-free detection: if the page is already free, log and bail.
     if (!testBit(page)) {
@@ -319,8 +344,8 @@ pub const GuardedRegion = struct {
 };
 
 fn reserveContiguous(pages: usize) ?usize {
-    pmmAcquire();
-    defer pmmRelease();
+    const flags = pmmAcquire();
+    defer pmmRelease(flags);
     if (!initialized or pages == 0) return null;
     if (pages >= highest_page) return null;
 
@@ -376,8 +401,8 @@ pub fn allocGuardedRegion(n_pages: usize) ?GuardedRegion {
 
 /// Free a previously allocated guarded region (guards + data pages).
 pub fn freeGuardedRegion(region: GuardedRegion) void {
-    pmmAcquire();
-    defer pmmRelease();
+    const flags = pmmAcquire();
+    defer pmmRelease(flags);
     if (!initialized) return;
 
     // Zero the data pages (not the guard pages — they're unmapped).
@@ -446,8 +471,8 @@ pub fn getTotalPages() usize {
 }
 
 pub fn getFreePages() usize {
-    pmmAcquire();
-    defer pmmRelease();
+    const flags = pmmAcquire();
+    defer pmmRelease(flags);
     if (!initialized) return 0;
     var free_count: usize = 0;
     var page: usize = 1;

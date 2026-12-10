@@ -36,11 +36,8 @@ pub inline fn cpuRelax() void {
 }
 
 pub inline fn cpuHalt() void {
-    switch (builtin.cpu.arch) {
-        .x86_64 => asm volatile ("hlt" ::: .{ .memory = true }),
-        .aarch64 => asm volatile ("wfi" ::: .{ .memory = true }),
-        else => {},
-    }
+    // Ring 3 cannot execute privileged `hlt`/`wfi` without raising #GP/#EL0 trap.
+    cpuRelax();
 }
 
 pub inline fn syscall(op: u64, arg0: u64, arg1: u64, token: u64) u64 {

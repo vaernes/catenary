@@ -112,7 +112,8 @@ pub fn verifyClusterTag(hhdm_offset: u64, page_phys: u64) bool {
     if (@as(usize, hdr.payload_len) > MAX_PAYLOAD) return false;
     const payload_ptr: [*]const u8 = @ptrFromInt(page_phys + hhdm_offset + HEADER_SIZE);
     const payload = payload_ptr[0..@as(usize, hdr.payload_len)];
-    return hdr.auth_tag == computeClusterTag(hdr.src, hdr.dst.endpoint, payload);
+    const expected = computeClusterTag(hdr.src, hdr.dst.endpoint, payload);
+    return std.crypto.timing_safe.eql([8]u8, u64le(hdr.auth_tag), u64le(expected));
 }
 
 pub fn computeAuthTag(src: Address, dst: Address, payload: []const u8) u64 {
@@ -144,7 +145,7 @@ pub fn verifyPageAuth(hhdm_offset: u64, page_phys: u64) bool {
     const payload_ptr: [*]const u8 = @ptrFromInt(page_phys + hhdm_offset + HEADER_SIZE);
     const payload = payload_ptr[0..@as(usize, hdr.payload_len)];
     const expected = computeAuthTag(hdr.src, hdr.dst, payload);
-    return hdr.auth_tag == expected;
+    return std.crypto.timing_safe.eql([8]u8, u64le(hdr.auth_tag), u64le(expected));
 }
 
 pub fn allocPageMessage(hhdm_offset: u64, src: Address, dst: Address, payload: []const u8) AllocError!u64 {

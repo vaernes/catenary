@@ -213,6 +213,9 @@ export fn apEntry(ap_idx: u64) callconv(.c) noreturn {
     cr4 |= (1 << 9) | (1 << 10); // OSFXSR | OSXMMEXCPT
     cpu.writeCr4(cr4);
 
+    // 5b. Enable NXE, SMEP, SMAP, UMIP on AP cores to match BSP baseline
+    _ = @import("hardening.zig").applyBaseline();
+
     // 6. Thread-safe serial logging: must match "smp: AP core"
     serialAcquire();
     serialWrite("smp: AP core ");
@@ -463,7 +466,7 @@ pub fn getCpuCount() usize {
 }
 
 pub fn isBsp() bool {
-    return cpus[0].is_bsp;
+    return getCurrentCpuId() == 0;
 }
 
 pub fn getCurrentCpuId() usize {
