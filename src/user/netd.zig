@@ -518,8 +518,22 @@ fn localPeerFlags() u16 {
     return flags;
 }
 
+var g_table_lock: bool = false;
+
+fn acquireTableLock() void {
+    while (@atomicRmw(bool, &g_table_lock, .Xchg, true, .seq_cst)) {
+        lib.cpuRelax();
+    }
+}
+
+fn releaseTableLock() void {
+    @atomicStore(bool, &g_table_lock, false, .seq_cst);
+}
+
 fn learnObservedPeer(ipv6: *const [16]u8, mac: *const [6]u8) void {
     if (isLocalNode(ipv6) or ipv6[0] == 0xFF) return;
+    acquireTableLock();
+    defer releaseTableLock();
 
     const ensured = ensurePeerMutable(ipv6);
     const entry = ensured.entry;
@@ -532,15 +546,18 @@ fn learnObservedPeer(ipv6: *const [16]u8, mac: *const [6]u8) void {
 
 fn applyPeerAnnouncement(payload: *align(1) const netd_proto.PeerAnnouncementPayload) bool {
     if (isLocalNode(&payload.node_addr) or payload.node_addr[0] == 0xFF) return false;
+    acquireTableLock();
+    defer releaseTableLock();
 
     const ensured = ensurePeerMutable(&payload.node_addr);
     const entry = ensured.entry;
     entry.service_mask = payload.service_mask;
     entry.mtu = if (payload.mtu != 0) payload.mtu else DEFAULT_LINK_MTU;
-    entry.flags = payload.flags | netd_proto.PEER_FLAG_HAS_NETD;
+    // Strip untrusted PEER_FLAG_TRUSTED from remote announcements.
+    entry.flags = (payload.flags & ~netd_proto.PEER_FLAG_TRUSTED) | netd_proto.PEER_FLAG_HAS_NETD;
     if (!isZeroMac(&payload.mac)) {
         @memcpy(&entry.mac, &payload.mac);
-        learnNeighbor(&payload.node_addr, &payload.mac);
+        learnNeighborUnlocked(&payload.node_addr, &payload.mac);
     }
     if (isUnspecifiedIpv6(&entry.next_hop)) @memcpy(&entry.next_hop, &payload.node_addr);
     return ensured.is_new;
@@ -1098,6 +1115,12 @@ fn lookupNeighbor(ipv6: *const [16]u8) ?[6]u8 {
 }
 
 fn learnNeighbor(ipv6: *const [16]u8, mac: *const [6]u8) void {
+    acquireTableLock();
+    defer releaseTableLock();
+    learnNeighborUnlocked(ipv6, mac);
+}
+
+fn learnNeighborUnlocked(ipv6: *const [16]u8, mac: *const [6]u8) void {
     // Skip link-local multicast and unspecified
     if (ipv6[0] == 0xff) return;
     // Update existing entry
@@ -1753,6 +1776,11 @@ var g_isn_seed: u32 = 0x51A7_8C3D;
 var g_tcp_tx_frame: [1514]u8 = undefined;
 
 fn nextIsn() u32 {
+    if (g_token != 0) {
+        const ns = lib.clockNs(g_token);
+        g_isn_seed ^= @as(u32, @truncate(ns)) ^ @as(u32, @truncate(ns >> 32));
+        if (g_isn_seed == 0) g_isn_seed = 0x51A7_8C3D;
+    }
     g_isn_seed ^= g_isn_seed << 13;
     g_isn_seed ^= g_isn_seed >> 17;
     g_isn_seed ^= g_isn_seed << 5;
@@ -2262,6 +2290,7 @@ fn processTcpSegment(
                         );
                         if (sock.owner_endpoint != 0 and copy_len > 0) {
                             sendTcpRecvToOwner(sock, payload[0..copy_len]);
+                            sock.rx_len -= copy_len;
                         }
                     }
                 }
@@ -2291,6 +2320,7 @@ fn processTcpSegment(
                     );
                     if (sock.owner_endpoint != 0 and copy_len > 0) {
                         sendTcpRecvToOwner(sock, payload[0..copy_len]);
+                        sock.rx_len -= copy_len;
                     }
                 }
                 if (flags & tcp.Flags.FIN != 0) {
@@ -2438,19 +2468,35 @@ fn handleTcpFrame(f: []const u8, frame_len: usize, token: u64) void {
 
     if (!ipv6Eq(dst_ip, &g_our_ipv6) and !isLoopbackIpv6(dst_ip)) return;
 
+    const ip6_payload_len: usize = be16(f[18..20]);
+    const tcp_end = 54 + ip6_payload_len;
+    if (tcp_end > frame_len or ip6_payload_len < tcp.TCP_HEADER_MIN_SIZE) return;
+
     const src_port = be16(f[54..56]);
     const dst_port = be16(f[56..58]);
     const seq_num = be32(f[58..62]);
     const ack_num = be32(f[62..66]);
     const data_offset_words: u8 = (f[66] >> 4) & 0x0F;
     const tcp_hdr_len: usize = @as(usize, data_offset_words) * 4;
-    if (tcp_hdr_len < 20 or frame_len < 54 + tcp_hdr_len) return;
+    if (tcp_hdr_len < 20 or 54 + tcp_hdr_len > tcp_end) return;
     const flags = f[67];
     const window = be16(f[68..70]);
-    const payload = f[54 + tcp_hdr_len .. frame_len];
+    const payload = f[54 + tcp_hdr_len .. tcp_end];
 
     learnNeighbor(src_ip, src_mac);
     processTcpSegment(src_mac, src_ip, false, src_port, dst_port, seq_num, ack_num, flags, window, payload);
+}
+
+fn ipv4HeaderChecksumValid(hdr: []const u8) bool {
+    var sum: u32 = 0;
+    var i: usize = 0;
+    while (i + 1 < hdr.len) : (i += 2) {
+        sum += (@as(u32, hdr[i]) << 8) | hdr[i + 1];
+    }
+    while ((sum >> 16) != 0) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return @as(u16, @truncate(~sum)) == 0;
 }
 
 fn handleIpv4TcpFrame(f: []const u8, frame_len: usize) void {
@@ -2460,6 +2506,9 @@ fn handleIpv4TcpFrame(f: []const u8, frame_len: usize) void {
     if ((f[14] >> 4) != 4) return;
     const ihl: usize = @as(usize, f[14] & 0x0F) * 4;
     if (ihl < 20 or frame_len < 14 + ihl + tcp.TCP_HEADER_MIN_SIZE) return;
+    if (!ipv4HeaderChecksumValid(f[14 .. 14 + ihl])) return;
+    // Reject fragmented IPv4 TCP segments (MF bit or non-zero fragment offset).
+    if ((be16(f[20..22]) & 0x3FFF) != 0) return;
     const total_len: usize = be16(f[16..18]);
     if (total_len < ihl + tcp.TCP_HEADER_MIN_SIZE or 14 + total_len > frame_len) return;
     if (f[23] != tcp.TCP_PROTOCOL_NUMBER) return;

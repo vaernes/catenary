@@ -1,6 +1,21 @@
-# Project: Catenary OS - Phases 30–31 (Multi-vCPU VMX SMP Guests, Intel e1000 NIC Driver, Persistent NVMe GPT/FAT32 ESP Boot & AArch64 Parity)
+# Project: Catenary OS — Hardened Core (Milestones 0–4) & Phases 30–31
 
-> **Scope and evidence:** QEMU with KVM/nested-VMX is the project's acceptance environment; physical-host acceptance and broader isolation testing are out of scope, not release gates. Phases 15 through 31 are complete against their declared QEMU/KVM scope. External third-party guest OS installation ISOs (such as Ubuntu or Windows) remain user-supplied and are not bundled with this repository. Note that QEMU verification does not establish physical power-loss durability on real storage media or physical-host hardware behavior.
+> **Scope and evidence:** QEMU with KVM/nested-VMX is the project's acceptance environment; physical-host acceptance and broader isolation testing remain out of scope, not release gates. External third-party guest OS installation ISOs (Ubuntu, Windows) are user-supplied and not bundled. Note that `src/vmm/uefi_firmware.zig` is a 12 KiB self-test guest image (not full OVMF firmware), `nested_vmx.zig` is an L0 state-machine model, and `containerd.zig` is currently a partition-journal boot smoke service rather than a full OCI image unpacker.
+
+## Hardening & Bare-Metal Platform Milestones (0–4 — Verified)
+1. **Milestone 0 — Kernel, VMX & Crypto Isolation Hardening (`9be4da3`)**:
+   - Fail-closed syscall dispatch bound to `current_thread.sid`, per-service DMA & delivered-recv page ownership tracking (`SYS_MAP_RECV`/`SYS_FREE_PAGE`/`SYS_SEND_PAGE`/`SYS_FB_DRAW*`/`SYS_GET_VARDE_LOG`/`SYS_GET_VM_CONSOLE_LOG`), `SYS_SERIAL_WRITE` `accessOk` + kernel-stack copy, `SYS_MAP_MMIO` RAM-overlap rejection, and `fb.drawRect` bounds clamping.
+   - Ring-3 ELF W^X (`PF_W`/`PF_X` + `ENTRY_NX`), AP core NXE/SMEP/SMAP/UMIP parity, IRQ-safe PMM locks, default-deny VMX MSR bitmap (`0xFF`) with VMCS guest MSR emulation, validated `XSETBV` (`#GP(0)`), trapped `CR0.CD`/`CR0.NW`, `decodeMmioWrite` page-boundary bounds, Virtio-Net TX descriptor snapshotting, directional `tx_key`/`rx_key` overlay AEAD, disjoint HTTP c2s/s2c nonce domains, constant-time MAC comparisons, and GitHub Actions CI (`.github/workflows/ci.yml`).
+2. **Milestone 1 — Host x86_64 Platform & Context Switching (`9be4da3`)**:
+   - Host ACPI table parser (`src/arch/x86_64/acpi.zig`: RSDP/XSDT/MADT/HPET/MCFG/DMAR), real MADT APIC ID bring-up, lower-half RWX `0x8000` trampoline unmap, PIT-calibrated TSC + per-AP 100 Hz LAPIC preemption timers (`0xEF`), calibrated `SYS_CLOCK_NS = 30`, host IOAPIC driver (`ioapic.zig`), dynamic MSI/IOAPIC IRQ broker (`irq_broker.zig`, vectors `0x40..0x4F`), PCIe ECAM `MCFG` config access, 64-op syscall mask (`SYS_MMAP = 31`, `SYS_IRQ_BIND = 32`, `SYS_IRQ_WAIT = 33`), Ring-3 fault resource cleanup, and per-thread `FXSAVE`/`FXRSTOR` preservation across cooperative switches.
+3. **Milestone 2 — Raft Consensus Safety & NVMe Hardening (`0a68c2d`)**:
+   - Raft §5.4.1 log up-to-date voting, `AppendEntries` §5.3 conflicting-suffix truncation, HMAC-SHA256 authenticated consensus RPCs (`signRpc`/`verifyRpc` via `@offsetOf`), loopback-only `storaged` disk admin, and NVMe `CAP.DSTRD` dynamic doorbells + `CID` verification + `sfence`.
+4. **Milestone 3 — Real IPv6 `FragmentGuard`, NVMe Snapshots/Audit & VT-d `DMAR` (`e4c9f21`)**:
+   - Bounded IPv6 extension-header/Fragment (`44`) walker in `net_overlay.zig`, ICMPv6 1-byte OOB fix in `netd.zig`, real 4 KiB chunked NVMe sector copy in `BLK_SNAPSHOT_VM_DISK`/`BLK_RESTORE_VM_DISK`, real NVMe AEAD readback verification in `BLK_SW_AUDIT_EXTENT`, ACPI `DMAR`/DRHD parser, and 3-node failover cluster convergence (`./test_qemu_cluster_3node.sh` PASS).
+5. **Milestone 4 — `netd` TCP/SMP Hardening, `clusterd` Source Validation & Hygiene**:
+   - Spinlock protection for `netd` neighbor/peer tables, TCP RX draining (>2 KiB connections), IPv4 header checksum & fragment rejection, IPv6 `payload_len` enforcement, calibrated-clock TCP ISN seeding, `clusterd` DIPC header bounds & loopback/local `netd` source enforcement, and repo hygiene (`guest_init` untracked).
+
+---
 
 ## Architecture & Subsystems
 Catenary OS is a distributed exokernel operating system and Type-1 bare-metal hypervisor written in Zig (targeting Zig 0.17.1).

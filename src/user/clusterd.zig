@@ -2121,6 +2121,12 @@ fn dispatchDipcMessage(
     recv_va: u64,
 ) void {
     const in_header: *align(1) const lib.PageHeader = @ptrFromInt(recv_va);
+    if (in_header.magic != lib.WireMagic or
+        in_header.header_len != lib.DIPC_HEADER_SIZE or
+        in_header.payload_len > (4096 - lib.DIPC_HEADER_SIZE))
+    {
+        return;
+    }
     if (isLoopback(g_local_node) and !isLoopback(in_header.dst.node) and in_header.dst.node.bytes[0] != 0xff) {
         g_local_node = in_header.dst.node;
         g_local_node_id = @as(u32, g_local_node.bytes[15]);
@@ -2142,8 +2148,8 @@ fn dispatchDipcMessage(
         payload_len >= lib.CONTROL_HEADER_SIZE)
     {
         handleStoragedReply(bs, dipc_phys, DMA_BASE_VA, token, recv_va);
-    } else if (in_header.src.endpoint == @backingInt(lib.ReservedEndpoint.netd) or
-        (payload_len >= 4 and std.mem.readInt(u32, payload_ptr[0..4], .little) == netd_proto.MAGIC))
+    } else if (in_header.src.endpoint == @backingInt(lib.ReservedEndpoint.netd) and
+        (isLoopback(in_header.src.node) or ipv6Eq(in_header.src.node, g_local_node)))
     {
         handleNetdProtocol(bs, dipc_phys, DMA_BASE_VA, token, recv_va);
     } else if (payload_len >= 4 and std.mem.readInt(u32, payload_ptr[0..4], .little) == clusterd_proto.MAGIC) {

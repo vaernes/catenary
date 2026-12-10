@@ -29,6 +29,7 @@ test_disk.img
 # Local build byproducts and scratch output
 kernel.elf
 kernel.asm
+guest_init
 *.orig
 
 # One-off local helper scripts / scratch files
@@ -49,3 +50,4 @@ generate_*.py
 Thumbs.db
 build_log.txt
 .agents/teamwork/
+*.img
