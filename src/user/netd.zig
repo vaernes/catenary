@@ -2534,7 +2534,7 @@ fn handleFrame(frame_va: u64, frame_len: u32, token: u64) void {
         learnNeighbor(src_ip, src_mac);
         learnObservedPeer(src_ip, src_mac);
 
-        if (next_hdr == 0x3A and frame_len >= 54 + payload_len) {
+        if (next_hdr == 0x3A and payload_len >= 1 and frame_len >= 54 + payload_len) {
             // ICMPv6
             const icmp_type = f[54];
             // Neighbor Solicitation (type 135)

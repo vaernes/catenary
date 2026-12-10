@@ -58,6 +58,10 @@ pub const PlatformTopology = struct {
     ecam_end_bus: u8 = 0,
     dmar_present: bool = false,
     dmar_phys: u64 = 0,
+    dmar_host_addr_width: u8 = 0,
+    dmar_flags: u8 = 0,
+    drhd_bases: [4]u64 = @splat(0),
+    drhd_count: usize = 0,
 };
 
 var g_topology: PlatformTopology = .{};
@@ -177,6 +181,37 @@ pub fn parseMcfgBytes(mcfg_bytes: []const u8, out: *PlatformTopology) bool {
     return true;
 }
 
+pub fn parseDmarBytes(dmar_bytes: []const u8, out: *PlatformTopology) bool {
+    // ACPI DMAR header: 36B SDT + 1B Host Address Width + 1B Flags + 10B Reserved = 48 bytes.
+    if (dmar_bytes.len < 48) return false;
+    if (!validateChecksum(dmar_bytes)) return false;
+    if (!std.mem.eql(u8, dmar_bytes[0..4], "DMAR")) return false;
+    const tbl_len = std.mem.readInt(u32, dmar_bytes[4..8], .little);
+    if (tbl_len < 48 or tbl_len > dmar_bytes.len) return false;
+
+    out.dmar_present = true;
+    out.dmar_host_addr_width = dmar_bytes[36];
+    out.dmar_flags = dmar_bytes[37];
+    out.drhd_count = 0;
+
+    var off: usize = 48;
+    while (off + 4 <= tbl_len) {
+        const entry_type = std.mem.readInt(u16, dmar_bytes[off..][0..2], .little);
+        const entry_len = std.mem.readInt(u16, dmar_bytes[off + 2 ..][0..2], .little);
+        if (entry_len < 4 or off + entry_len > tbl_len) break;
+        // Type 0: DRHD (DMA Remapping Hardware Unit Definition), reg base at offset +8
+        if (entry_type == 0 and entry_len >= 16 and out.drhd_count < out.drhd_bases.len) {
+            const reg_base = std.mem.readInt(u64, dmar_bytes[off + 8 ..][0..8], .little);
+            if (reg_base != 0) {
+                out.drhd_bases[out.drhd_count] = reg_base;
+                out.drhd_count += 1;
+            }
+        }
+        off += entry_len;
+    }
+    return true;
+}
+
 fn physToPtr(phys: u64, hhdm_offset: u64) [*]const u8 {
     return @ptrFromInt(phys + hhdm_offset);
 }
@@ -195,8 +230,7 @@ fn inspectTable(table_phys: u64, hhdm_offset: u64, out: *PlatformTopology) void 
     } else if (std.mem.eql(u8, &sdt.signature, "MCFG")) {
         _ = parseMcfgBytes(bytes, out);
     } else if (std.mem.eql(u8, &sdt.signature, "DMAR")) {
-        if (validateChecksum(bytes)) {
-            out.dmar_present = true;
+        if (parseDmarBytes(bytes, out)) {
             out.dmar_phys = table_phys;
         }
     }
@@ -350,4 +384,24 @@ test "acpi: HPET and MCFG table parsers extract MMIO/ECAM bases" {
     try std.testing.expectEqual(@as(?u64, 0xB000_0000 + (2 << 20) + (3 << 15) + (1 << 12) + 0x10), ecamPhysAddr(2, 3, 1, 0x10));
     try std.testing.expectEqual(@as(?u64, null), ecamPhysAddr(0, 32, 0, 0));
     g_topology = .{};
+}
+
+test "acpi: DMAR parser extracts Intel VT-d host address width and DRHD register bases" {
+    var dmar: [48 + 16]u8 = @splat(0);
+    @memcpy(dmar[0..4], "DMAR");
+    std.mem.writeInt(u32, dmar[4..8], dmar.len, .little);
+    dmar[36] = 38; // 39-bit host address width (N+1)
+    dmar[37] = 1; // INTR_REMAP
+    // DRHD entry (type=0, len=16, register base = 0xFED9_0000)
+    std.mem.writeInt(u16, dmar[48..50], 0, .little);
+    std.mem.writeInt(u16, dmar[50..52], 16, .little);
+    std.mem.writeInt(u64, dmar[56..64], 0xFED9_0000, .little);
+    finalizeChecksum(&dmar, 9);
+
+    var topo = PlatformTopology{};
+    try std.testing.expect(parseDmarBytes(&dmar, &topo));
+    try std.testing.expect(topo.dmar_present);
+    try std.testing.expectEqual(@as(u8, 38), topo.dmar_host_addr_width);
+    try std.testing.expectEqual(@as(usize, 1), topo.drhd_count);
+    try std.testing.expectEqual(@as(u64, 0xFED9_0000), topo.drhd_bases[0]);
 }

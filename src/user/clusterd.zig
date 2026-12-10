@@ -1432,6 +1432,9 @@ fn handleClusterdProtocol(
                     peer.current_epoch = ack.cluster_epoch;
                     peer.last_seen_tick = g_consensus_ticks;
                     lib.serialWrite("clusterd: enrollment handshake confirmed\n");
+                    if (g_consensus.role == .leader and g_sw_replicated and g_sw_last_commit.generation > 0) {
+                        _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .sw_extent_commit, std.mem.asBytes(&g_sw_last_commit));
+                    }
                 }
             }
         },
@@ -2330,7 +2333,7 @@ pub export fn umain() noreturn {
                 }
             } else if (g_consensus.role == .follower and g_consensus.leader_node_id != null) {
                 g_follower_silent_ticks +%= 1;
-                const failover_timeout: u32 = 260 + ((g_local_node_id % 7) * 70);
+                const failover_timeout: u32 = 520 + ((g_local_node_id % 7) * 90);
                 if (g_follower_silent_ticks >= failover_timeout) {
                     const old_leader = g_consensus.leader_node_id.?;
                     for (&g_peers) |*p| {
@@ -2488,7 +2491,7 @@ pub export fn umain() noreturn {
                 } else if (g_sw_repair_completed and g_sw_repair_resends < 5 and g_consensus_ticks % 60 == 0) {
                     g_sw_repair_resends += 1;
                     broadcastClusterdAllPeers(dipc_phys, DMA_BASE_VA, token, .sw_repair_commit, std.mem.asBytes(&g_sw_repair_commit));
-                } else if (g_sw_replicated and g_sw_last_commit.generation > 0 and g_sw_commit_resends < 5 and g_consensus_ticks % 60 == 0) {
+                } else if (g_sw_replicated and g_sw_last_commit.generation > 0 and g_sw_commit_resends < 15 and g_consensus_ticks % 60 == 0) {
                     g_sw_commit_resends += 1;
                     broadcastClusterdAllPeers(dipc_phys, DMA_BASE_VA, token, .sw_extent_commit, std.mem.asBytes(&g_sw_last_commit));
                 }

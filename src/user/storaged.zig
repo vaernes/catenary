@@ -381,6 +381,54 @@ var g_sw_keyring: span_weave_crypto.VolumeKeyring = .{};
 const SW_SECTOR_MAGIC: [4]u8 = .{ 'C', 'S', 'W', '1' };
 
 var g_sw_next_gen: u64 = 1;
+var g_sw_last_lba: u64 = 0;
+
+/// Copy `sectors` from `src_lba` to `dst_lba` via `g_data_buf_phys` in 4 KiB (8-sector) chunks, then flush.
+fn copyDiskExtent(src_lba: u64, dst_lba: u64, sectors: u64) bool {
+    if (!g_controller_identified or g_data_buf_phys == 0 or sectors == 0) return false;
+    if (src_lba >= g_ns_lba_count or sectors > g_ns_lba_count - src_lba) return false;
+    if (dst_lba >= g_ns_lba_count or sectors > g_ns_lba_count - dst_lba) return false;
+
+    const chunk_sectors: u64 = PAGE_SIZE / SECTOR_SIZE; // 8 sectors = 4096 bytes
+    var copied: u64 = 0;
+    while (copied < sectors) {
+        const nlb: u32 = @intCast(@min(chunk_sectors, sectors - copied));
+        if (doRead(src_lba + copied, nlb, g_data_buf_phys) != 0) return false;
+        if (doWrite(dst_lba + copied, nlb, g_data_buf_phys) != 0) return false;
+        copied += nlb;
+    }
+    return doFlush() == 0;
+}
+
+/// Read back the most recently persisted Span-Weave extent from NVMe and verify its AEAD tag + SHA-256.
+fn auditLastSpanWeaveExtent() bool {
+    if (!g_controller_identified or g_sw_dma_phys == 0) return false;
+    if (g_sw_last_lba == 0) return true; // No extent staged yet; controller healthy.
+
+    const sector_buf: [*]u8 = lib.ptrFrom([*]u8, SW_DMA_VA);
+    @memset(sector_buf[0..512], 0);
+    if (doRead(g_sw_last_lba, 1, g_sw_dma_phys) != 0) return false;
+    if (!std.mem.eql(u8, sector_buf[0..4], &SW_SECTOR_MAGIC)) return false;
+
+    const ct_len = std.mem.readInt(u16, sector_buf[16..18], .little);
+    if (ct_len == 0 or ct_len > 256) return false;
+
+    var verify_sealed = span_weave_crypto.SealedExtent{
+        .group_id = 1,
+        .volume_id = 1,
+        .key_version = std.mem.readInt(u32, sector_buf[4..8], .little),
+        .extent_id = 1,
+        .generation = std.mem.readInt(u64, sector_buf[8..16], .little),
+        .ciphertext_len = ct_len,
+    };
+    @memcpy(&verify_sealed.tag, sector_buf[18..34]);
+    @memcpy(&verify_sealed.sealed_sha256, sector_buf[34..66]);
+    @memcpy(verify_sealed.ciphertext[0..ct_len], sector_buf[66..][0..ct_len]);
+
+    var dec_buf: [256]u8 = undefined;
+    _ = span_weave_crypto.unsealExtent(&g_sw_keyring, &verify_sealed, &dec_buf) catch return false;
+    return true;
+}
 
 fn sealAndPersistSpanWeaveExtent(generation: u64, is_repair: bool) bool {
     if (!g_controller_identified or g_sw_dma_phys == 0) return false;
@@ -443,7 +491,11 @@ fn sealAndPersistSpanWeaveExtent(generation: u64, is_repair: bool) bool {
 
     var dec_buf: [64]u8 = undefined;
     const recovered = span_weave_crypto.unsealExtent(&g_sw_keyring, &verify_sealed, &dec_buf) catch return false;
-    return std.mem.eql(u8, recovered, plain);
+    if (std.mem.eql(u8, recovered, plain)) {
+        g_sw_last_lba = lba;
+        return true;
+    }
+    return false;
 }
 
 var g_adm_sq_tail: u16 = 0;
@@ -1092,8 +1144,10 @@ pub export fn umain() noreturn {
                 } else if (req_type == BLK_SW_AUDIT_EXTENT) {
                     if (g_node_storage_fenced) {
                         lib.serialWrite("storaged: Span-Weave audit rejected (storage fenced)\n");
-                    } else {
+                    } else if (auditLastSpanWeaveExtent()) {
                         lib.serialWrite("storaged: Span-Weave sentinel audit completed\n");
+                    } else {
+                        lib.serialWrite("storaged: Span-Weave sentinel audit FAILED (AEAD/NVMe mismatch)\n");
                     }
                 } else if (req_type == BLK_SW_REPAIR_EXTENT) {
                     if (g_node_storage_fenced) {
@@ -1118,8 +1172,9 @@ pub export fn umain() noreturn {
                     const gen: u32 = @truncate(sector);
                     const snap_lba = partition_metadata.vmSnapshotStartLba(vmid, gen);
                     const base_lba = partition_metadata.vmDiskStartLba(vmid);
-                    if (snap_lba != null and base_lba != null and g_vm_disks[vmid - 1].attached) {
-                        _ = doFlush();
+                    if (snap_lba != null and base_lba != null and g_vm_disks[vmid - 1].attached and
+                        copyDiskExtent(base_lba.?, snap_lba.?, g_vm_disks[vmid - 1].sectors))
+                    {
                         lib.serialWrite("storaged: per-VM disk snapshot committed\n");
                     } else {
                         lib.serialWrite("storaged: per-VM disk snapshot rejected\n");
@@ -1127,8 +1182,10 @@ pub export fn umain() noreturn {
                 } else if (req_type == BLK_RESTORE_VM_DISK) {
                     const gen: u32 = @truncate(sector);
                     const snap_lba = partition_metadata.vmSnapshotStartLba(vmid, gen);
-                    if (snap_lba != null and g_vm_disks[vmid - 1].attached) {
-                        _ = doFlush();
+                    const base_lba = partition_metadata.vmDiskStartLba(vmid);
+                    if (snap_lba != null and base_lba != null and g_vm_disks[vmid - 1].attached and
+                        copyDiskExtent(snap_lba.?, base_lba.?, g_vm_disks[vmid - 1].sectors))
+                    {
                         lib.serialWrite("storaged: per-VM disk restored from snapshot\n");
                     } else {
                         lib.serialWrite("storaged: per-VM disk restore rejected\n");

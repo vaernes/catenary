@@ -568,13 +568,46 @@ pub fn extractFragmentMeta(frame: []const u8) ?FragmentMeta {
         const p = frame[14..];
         if (p.len < 40 or (p[0] >> 4) != 6) return null;
         const plen = std.mem.readInt(u16, p[4..6], .big);
-        if (40 + @as(usize, plen) > p.len) return null;
+        const end = 40 + @as(usize, plen);
+        if (end > p.len) return null;
+
+        var next_hdr: u8 = p[6];
+        var off: usize = 40;
+        var ext_count: u8 = 0;
+        var frag_offset: u16 = 0;
+        var more_fragments: bool = false;
+
+        // Walk IPv6 extension headers (Hop-by-Hop=0, Routing=43, Fragment=44, DestOpts=60)
+        // with bounded iterations so oversized chains are caught by FragmentGuard.
+        var steps: u8 = 0;
+        while (steps < MAX_EXT_HEADER_CHAIN + 2) : (steps += 1) {
+            if (next_hdr == 44) {
+                if (off + 8 > end) return null;
+                const frag_field = std.mem.readInt(u16, p[off + 2 ..][0..2], .big);
+                frag_offset = (frag_field >> 3) & 0x1FFF;
+                more_fragments = (frag_field & 0x0001) != 0;
+                next_hdr = p[off];
+                off += 8;
+                ext_count += 1;
+                break;
+            } else if (next_hdr == 0 or next_hdr == 43 or next_hdr == 60) {
+                if (off + 8 > end) return null;
+                const hdr_len = (@as(usize, p[off + 1]) + 1) * 8;
+                if (off + hdr_len > end) return null;
+                next_hdr = p[off];
+                off += hdr_len;
+                ext_count += 1;
+            } else {
+                break;
+            }
+        }
+
         return .{
             .ip_version = 6,
-            .frag_offset = 0,
-            .more_fragments = false,
-            .payload_len = plen,
-            .ext_header_count = 0,
+            .frag_offset = frag_offset,
+            .more_fragments = more_fragments,
+            .payload_len = @intCast(end - off),
+            .ext_header_count = ext_count,
         };
     }
     return null;
@@ -1003,4 +1036,32 @@ test "net_overlay: directional session keys prevent bidirectional nonce reuse" {
     try t.expectEqualSlices(u8, msg, out[0..dec_ab.frame_len]);
     const dec_ba = try a.decapsulate(7, 2, 1, 2, 1, wire_ba[0..len_ba], &out);
     try t.expectEqualSlices(u8, msg, out[0..dec_ba.frame_len]);
+}
+
+test "net_overlay: IPv6 FragmentGuard detects fragment header 44 and excessive extension chains" {
+    const t = std.testing;
+    var fg = FragmentGuard{};
+
+    // 1. IPv6 packet with Fragment header (next_hdr = 44), non-zero fragment offset -> drop_ambiguous_non_initial
+    var frag_frame: [14 + 40 + 8 + 16]u8 = @splat(0);
+    std.mem.writeInt(u16, frag_frame[12..14], 0x86DD, .big);
+    frag_frame[14] = 0x60; // IPv6
+    std.mem.writeInt(u16, frag_frame[18..20], 8 + 16, .big); // payload len
+    frag_frame[20] = 44; // Fragment header
+    frag_frame[54] = 17; // Next header: UDP
+    std.mem.writeInt(u16, frag_frame[56..58], (8 << 3) | 1, .big); // offset=8, M=1
+    try t.expectEqual(FragmentDecision.drop_ambiguous_non_initial, fg.inspectFrame(&frag_frame));
+
+    // 2. IPv6 packet with 5 Hop-by-Hop/DestOpts extension headers (> MAX_EXT_HEADER_CHAIN=4) -> drop_excessive_ext_headers
+    var chain_frame: [14 + 40 + 5 * 8 + 8]u8 = @splat(0);
+    std.mem.writeInt(u16, chain_frame[12..14], 0x86DD, .big);
+    chain_frame[14] = 0x60;
+    std.mem.writeInt(u16, chain_frame[18..20], 5 * 8 + 8, .big);
+    chain_frame[20] = 0; // Hop-by-Hop
+    for (0..5) |i| {
+        const off = 54 + i * 8;
+        chain_frame[off] = if (i + 1 < 5) 60 else 17; // chain DestOpts -> UDP
+        chain_frame[off + 1] = 0; // 8 bytes each
+    }
+    try t.expectEqual(FragmentDecision.drop_excessive_ext_headers, fg.inspectFrame(&chain_frame));
 }
