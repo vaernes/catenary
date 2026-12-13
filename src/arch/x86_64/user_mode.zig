@@ -270,6 +270,7 @@ fn reclaimFaultedServiceResources(sid: u32, fault_code: u64, fault_addr: u64) vo
         pmm.freePage(recv_phys);
         service_registry.releaseDipcSlot(sid);
     }
+    smp.broadcastTlbShootdown(0x0000_7F00_0000_0000);
     var pending: [16]u64 = @splat(0);
     const count = service_registry.drainPendingRecvPages(sid, &pending);
     for (pending[0..count]) |p| {
@@ -477,6 +478,7 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
                     cpu.writeCr3(pml4_4);
                     host_paging.unmap(hhdm_offset, RECV_VA) catch {};
                     cpu.writeCr3(old_cr3_4);
+                    smp.broadcastTlbShootdown(RECV_VA);
                     pmm.freePage(recv_phys);
                     service_registry.releaseDipcSlot(sid4);
                 }
@@ -1011,6 +1013,10 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
         },
         abi.SYS_CLOCK_NS => {
             return @import("timer.zig").monotonicNs();
+        },
+        abi.SYS_SLEEP_NS => {
+            scheduler.sleepNs(arg0);
+            return 0;
         },
         abi.SYS_MMAP => {
             const sid31 = service_registry.serviceIdForCapability(token) orelse return 0;

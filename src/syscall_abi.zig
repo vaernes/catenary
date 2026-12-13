@@ -195,3 +195,7 @@ pub const SYS_IRQ_BIND: u64 = 32;
 /// Atomically consume pending interrupts for a bound IRQ vector (`arg0 = vector`).
 /// Returns pending interrupt count (u64), or 0xFFFFFFFF if unauthorized. Restricted to netd/storaged.
 pub const SYS_IRQ_WAIT: u64 = 33;
+
+/// Sleep the calling Ring-3 thread for at least `arg0` nanoseconds (capped at 60s).
+/// Returns 0 once woken by the scheduler timer or an inbound DIPC message.
+pub const SYS_SLEEP_NS: u64 = 34;

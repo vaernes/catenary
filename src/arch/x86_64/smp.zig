@@ -152,10 +152,96 @@ const TIMER_INIT: usize = 0x380;
 const TIMER_CURR: usize = 0x390;
 const TIMER_DIV: usize = 0x3E0;
 pub const LAPIC_TIMER_VECTOR: u8 = 0xEF;
+pub const TLB_SHOOTDOWN_VECTOR: u8 = 0xEE;
+
+var tlb_shootdown_lock: bool = false;
+var tlb_shootdown_vaddr: u64 = 0;
+var tlb_shootdown_acks: u32 = 0;
 
 pub fn lapicEoi() void {
     if (g_lapic_va != 0) {
         lapicWrite(EOI, 0);
+    }
+}
+
+pub export fn catenary_tlbShootdownBridge() void {
+    if (comptime builtin.cpu.arch == .x86_64 and !builtin.is_test) {
+        const va = @atomicLoad(u64, &tlb_shootdown_vaddr, .seq_cst);
+        if (va == 0) {
+            cpu.writeCr3(cpu.readCr3());
+        } else {
+            asm volatile ("invlpg (%[va])"
+                :
+                : [va] "r" (va),
+                : .{ .memory = true });
+        }
+    }
+    _ = @atomicRmw(u32, &tlb_shootdown_acks, .Add, 1, .seq_cst);
+    lapicEoi();
+}
+
+pub fn tlbShootdownInterrupt() callconv(.naked) void {
+    asm volatile (
+        \\pushq %rax
+        \\pushq %rcx
+        \\pushq %rdx
+        \\pushq %rsi
+        \\pushq %rdi
+        \\pushq %r8
+        \\pushq %r9
+        \\pushq %r10
+        \\pushq %r11
+        \\cld
+        \\pushq %rbp
+        \\movq %rsp, %rbp
+        \\andq $-16, %rsp
+        \\callq catenary_tlbShootdownBridge
+        \\movq %rbp, %rsp
+        \\popq %rbp
+        \\popq %r11
+        \\popq %r10
+        \\popq %r9
+        \\popq %r8
+        \\popq %rdi
+        \\popq %rsi
+        \\popq %rdx
+        \\popq %rcx
+        \\popq %rax
+        \\iretq
+    );
+}
+
+/// Broadcast a TLB shootdown IPI (`TLB_SHOOTDOWN_VECTOR`) to all other online CPUs.
+/// `vaddr == 0` triggers a full CR3 flush; non-zero invalidates that single page via `invlpg`.
+/// Uses bounded waiting so a peer CPU currently inside an IRQ-disabled syscall cannot deadlock.
+pub fn broadcastTlbShootdown(vaddr: u64) void {
+    if (builtin.is_test or comptime builtin.cpu.arch != .x86_64) return;
+    if (g_lapic_va == 0) return;
+    const online = @atomicLoad(usize, &cpu_count, .seq_cst);
+    if (online <= 1) return;
+
+    var lock_spin: u32 = 0;
+    while (@atomicRmw(bool, &tlb_shootdown_lock, .Xchg, true, .seq_cst)) {
+        lock_spin += 1;
+        if (lock_spin > 50_000) return;
+        asm volatile ("pause");
+    }
+    defer @atomicStore(bool, &tlb_shootdown_lock, false, .seq_cst);
+
+    @atomicStore(u64, &tlb_shootdown_vaddr, vaddr, .seq_cst);
+    @atomicStore(u32, &tlb_shootdown_acks, 0, .seq_cst);
+
+    // ICR_LOW: Destination Shorthand = 11b (All Excluding Self), Level = Assert (1<<14),
+    // Delivery Mode = Fixed (000b), Vector = TLB_SHOOTDOWN_VECTOR (0xEE).
+    lapicWaitIdle();
+    lapicWrite(ICR_HIGH, 0);
+    lapicWrite(ICR_LOW, (3 << 18) | (1 << 14) | @as(u32, TLB_SHOOTDOWN_VECTOR));
+    lapicWaitIdle();
+
+    const expected: u32 = @intCast(online - 1);
+    var ack_spin: u32 = 0;
+    while (@atomicLoad(u32, &tlb_shootdown_acks, .seq_cst) < expected and ack_spin < 50_000) : (ack_spin += 1) {
+        asm volatile ("pause");
     }
 }
 

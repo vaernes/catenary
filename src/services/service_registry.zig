@@ -30,6 +30,8 @@ pub const Slot = struct {
     bootstrap_page_phys: u64 = 0,
     capability_token: u64 = 0,
     capability_revoked: bool = false,
+    generation: u32 = 1,
+    fault_count: u32 = 0,
     last_exit_code: u64 = 0,
     last_fault_code: u64 = 0,
     last_fault_addr: u64 = 0,
@@ -293,8 +295,25 @@ pub fn markFaulted(service_id: u32, fault_code: u64, fault_addr: u64) bool {
     const slot = findMutable(service_id) orelse return false;
     slot.last_fault_code = fault_code;
     slot.last_fault_addr = fault_addr;
+    slot.fault_count +|= 1;
+    slot.capability_revoked = true;
     slot.state = .faulted;
     return true;
+}
+
+/// Prepare a `.faulted` or `.exited` service slot for supervisor restart:
+/// increments its generation, clears stale IPC accounting, rotates to a fresh
+/// capability token, and resets state to `.reserved`.
+pub fn prepareRestart(service_id: u32) ?u64 {
+    ensureInit();
+    const slot = findMutable(service_id) orelse return null;
+    if (slot.state != .faulted and slot.state != .exited) return null;
+    slot.generation +|= 1;
+    slot.inflight_dipc_pages = 0;
+    slot.receive_page_phys = 0;
+    slot.pending_recv_pages = @splat(0);
+    slot.state = .reserved;
+    return rotateCapability(service_id);
 }
 
 pub fn lookup(service_id: u32) ?Slot {
@@ -499,4 +518,31 @@ test "DMA and delivered recv page ownership tracking rejects foreign physical pa
     try std.testing.expectEqual(h0 + 4 * 4096, h1);
     try std.testing.expectEqual(@as(?u64, null), reserveHeapRange(sid, 0));
     try std.testing.expectEqual(@as(?u64, null), reserveHeapRange(sid, 65));
+}
+
+test "service fault revokes capability and prepareRestart bumps generation with fresh token" {
+    init();
+    const res = reserveWithToken(.netd, .core) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(markRegistered(res.service_id));
+    try std.testing.expect(updateServiceState(res.service_id, .active));
+    // Healthy active service cannot be restarted
+    try std.testing.expectEqual(@as(?u64, null), prepareRestart(res.service_id));
+
+    // Faulting revokes the capability token immediately and increments fault_count
+    try std.testing.expect(markFaulted(res.service_id, 0x0E, 0xDEADBEEF));
+    try std.testing.expect(!verifyCapability(res.service_id, res.capability_token));
+    try std.testing.expectEqual(@as(?u32, null), serviceIdForCapability(res.capability_token));
+    const faulted = lookup(res.service_id).?;
+    try std.testing.expectEqual(ServiceState.faulted, faulted.state);
+    try std.testing.expectEqual(@as(u32, 1), faulted.fault_count);
+    try std.testing.expectEqual(@as(u32, 1), faulted.generation);
+
+    // Supervisor restart rotates capability and increments generation
+    const new_token = prepareRestart(res.service_id) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(new_token != res.capability_token);
+    try std.testing.expect(!verifyCapability(res.service_id, res.capability_token));
+    try std.testing.expect(verifyCapability(res.service_id, new_token));
+    const restarted = lookup(res.service_id).?;
+    try std.testing.expectEqual(ServiceState.reserved, restarted.state);
+    try std.testing.expectEqual(@as(u32, 2), restarted.generation);
 }

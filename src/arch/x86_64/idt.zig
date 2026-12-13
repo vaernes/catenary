@@ -3,6 +3,7 @@ const cpu = @import("cpu.zig");
 const timer = @import("timer.zig");
 const keyboard = @import("keyboard.zig");
 const irq_broker = @import("irq_broker.zig");
+const smp = @import("smp.zig");
 
 const user_mode = @import("user_mode.zig");
 
@@ -198,6 +199,7 @@ pub fn init() void {
     setGate(0x80, user_mode.syscallIsr, 0xEE);
     setGate(0x20, timer.timerInterrupt, 0x8E);
     setGate(0x21, keyboard.keyboardInterrupt, 0x8E);
+    setGate(smp.TLB_SHOOTDOWN_VECTOR, smp.tlbShootdownInterrupt, 0x8E);
     setGate(0xEF, timer.lapicTimerInterrupt, 0x8E);
     for (0..irq_broker.IRQ_SLOT_COUNT) |i| {
         setGate(irq_broker.IRQ_VECTOR_BASE + @as(u8, @intCast(i)), irq_broker.irq_stubs[i], 0x8E);

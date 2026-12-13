@@ -44,6 +44,8 @@ pub const Thread = struct {
     /// Per-thread x87/SSE/MXCSR save area (512 bytes, 16-byte aligned) preserved across switches.
     fpu_state: [512]u8 align(16) = @splat(0),
     fpu_initialized: bool = false,
+    /// Monotonic nanosecond deadline for timed sleep (0 = not sleeping on a timer).
+    wake_at_ns: u64 = 0,
 
     pub const State = enum {
         Empty,
@@ -373,10 +375,51 @@ pub fn receiveOrPark() ?u64 {
         releaseScheduleLock();
         return msg;
     }
+    thread.wake_at_ns = 0;
     thread.state = .Waiting;
     releaseScheduleLock();
     schedule();
     return null;
+}
+
+const MAX_SLEEP_NS: u64 = 60 * 1_000_000_000;
+
+fn monotonicNowNs() u64 {
+    if (comptime builtin.cpu.arch == .x86_64 and !builtin.is_test) {
+        return @import("../arch/x86_64/timer.zig").monotonicNs();
+    }
+    return 0;
+}
+
+/// Park the calling thread until `monotonicNowNs() + duration_ns` (capped at 60s).
+pub fn sleepNs(duration_ns: u64) void {
+    if (duration_ns == 0) {
+        schedule();
+        return;
+    }
+    const capped = @min(duration_ns, MAX_SLEEP_NS);
+    const deadline = monotonicNowNs() +% capped;
+    acquireScheduleLock();
+    const thread = get_current_thread();
+    thread.wake_at_ns = if (deadline == 0) 1 else deadline;
+    thread.state = .Waiting;
+    releaseScheduleLock();
+    schedule();
+}
+
+/// Wake any `.Waiting` threads whose monotonic sleep deadline has expired.
+/// Caller must hold `schedule_spinlock` (or be in single-threaded unit tests).
+pub fn wakeExpiredSleepers(now_ns: u64) usize {
+    const max_runnable = THREAD_TARGET_COUNT - smp.MAX_CPUS;
+    var woken: usize = 0;
+    for (1..max_runnable) |idx| {
+        if (threads[idx].state == .Waiting and threads[idx].wake_at_ns != 0 and now_ns >= threads[idx].wake_at_ns) {
+            threads[idx].wake_at_ns = 0;
+            threads[idx].state = .Ready;
+            woken += 1;
+        }
+    }
+    return woken;
 }
 
 pub fn send(tid: u32, data: u64) bool {
@@ -386,7 +429,10 @@ pub fn send(tid: u32, data: u64) bool {
         if (threads[i].state != .Empty and threads[i].id == tid) {
             if (threads[i].mailbox.isFull()) return false;
             if (threads[i].mailbox.push(data)) {
-                if (threads[i].state == .Waiting) threads[i].state = .Ready;
+                if (threads[i].state == .Waiting) {
+                    threads[i].wake_at_ns = 0;
+                    threads[i].state = .Ready;
+                }
                 return true;
             }
         }
@@ -419,7 +465,10 @@ pub fn sendToService(sid: u32, data: u64) bool {
             !threads[i].mailbox.isFull())
         {
             if (threads[i].mailbox.push(data)) {
-                if (threads[i].state == .Waiting) threads[i].state = .Ready;
+                if (threads[i].state == .Waiting) {
+                    threads[i].wake_at_ns = 0;
+                    threads[i].state = .Ready;
+                }
                 return true;
             }
         }
@@ -685,6 +734,7 @@ pub fn schedule() void {
 
     // Normal runnable threads are in range [1 .. THREAD_TARGET_COUNT - smp.MAX_CPUS - 1]
     const max_runnable = THREAD_TARGET_COUNT - smp.MAX_CPUS;
+    _ = wakeExpiredSleepers(monotonicNowNs());
     var next_idx: ?usize = null;
     var i: usize = 0;
     while (i < max_runnable) : (i += 1) {
@@ -819,4 +869,25 @@ pub export fn catenary_vmx_guest_done() callconv(.c) noreturn {
         schedule();
         arch.cpu.pause();
     }
+}
+
+test "scheduler wakeExpiredSleepers wakes only due timers and clears wake_at_ns" {
+    init(0);
+    threads[1] = .{ .rsp = 0, .id = 1, .state = .Waiting, .wake_at_ns = 1_000 };
+    threads[2] = .{ .rsp = 0, .id = 2, .state = .Waiting, .wake_at_ns = 5_000 };
+    threads[3] = .{ .rsp = 0, .id = 3, .state = .Waiting, .wake_at_ns = 0 }; // parked without timer
+
+    try std.testing.expectEqual(@as(usize, 0), wakeExpiredSleepers(999));
+    try std.testing.expectEqual(Thread.State.Waiting, threads[1].state);
+
+    try std.testing.expectEqual(@as(usize, 1), wakeExpiredSleepers(1_000));
+    try std.testing.expectEqual(Thread.State.Ready, threads[1].state);
+    try std.testing.expectEqual(@as(u64, 0), threads[1].wake_at_ns);
+    try std.testing.expectEqual(Thread.State.Waiting, threads[2].state);
+    try std.testing.expectEqual(Thread.State.Waiting, threads[3].state);
+
+    try std.testing.expectEqual(@as(usize, 1), wakeExpiredSleepers(6_000));
+    try std.testing.expectEqual(Thread.State.Ready, threads[2].state);
+    try std.testing.expectEqual(@as(u64, 0), threads[2].wake_at_ns);
+    try std.testing.expectEqual(Thread.State.Waiting, threads[3].state);
 }
