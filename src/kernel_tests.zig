@@ -24,6 +24,8 @@ test {
     _ = @import("user/protocols/tcp.zig");
     _ = @import("user/protocols/netd_protocol.zig");
     _ = @import("user/protocols/storaged_protocol.zig");
+    _ = @import("user/protocols/oci_runtime.zig");
+    _ = @import("user/protocols/cow_volume.zig");
     _ = @import("user/protocols/partition_metadata.zig");
     _ = @import("user/protocols/clusterd_protocol.zig");
     _ = @import("user/protocols/span_weave.zig");
