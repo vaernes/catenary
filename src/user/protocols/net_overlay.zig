@@ -1,4 +1,5 @@
 const std = @import("std");
+const cluster_keys = @import("cluster_keys.zig");
 
 const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
@@ -200,6 +201,32 @@ pub const OverlaySession = struct {
             .revoked = false,
             .counters = .{},
         };
+    }
+
+    pub fn establishAuthenticatedSession(
+        is_initiator: bool,
+        cluster_id: u64,
+        session_epoch: u64,
+        ca_pub: [32]u8,
+        local_identity: *const cluster_keys.NodeIdentity,
+        remote_cert: *const cluster_keys.NodeCertificate,
+        local_ephemeral_secret: [32]u8,
+        remote_ephemeral_pub: [32]u8,
+        underlay_pmtu: u16,
+    ) OverlayError!OverlaySession {
+        if (!cluster_keys.verifyNodeCertificate(ca_pub, remote_cert)) {
+            return error.AuthenticationFailed;
+        }
+        const keys = cluster_keys.deriveAuthenticatedOverlayKeys(
+            is_initiator,
+            cluster_id,
+            session_epoch,
+            local_identity.dh_kp.secret_key,
+            remote_cert.x25519_pub,
+            local_ephemeral_secret,
+            remote_ephemeral_pub,
+        ) catch return error.AuthenticationFailed;
+        return initWithKeys(keys.tx_key, keys.rx_key, session_epoch, underlay_pmtu);
     }
 
     pub fn init(
@@ -1082,4 +1109,69 @@ test "net_overlay: IPv6 FragmentGuard detects fragment header 44 and excessive e
         chain_frame[off + 1] = 0; // 8 bytes each
     }
     try t.expectEqual(FragmentDecision.drop_excessive_ext_headers, fg.inspectFrame(&chain_frame));
+}
+
+test "net_overlay: establishAuthenticatedSession verifies Ed25519 cert and provides forward-secret AEAD" {
+    const t = std.testing;
+    const ca = try cluster_keys.ClusterCa.fromSeed(@splat(0x41));
+    const ca_pub = ca.publicKeyBytes();
+
+    const id_a = try cluster_keys.NodeIdentity.fromSeeds(1, @splat(0x11), @splat(0x21));
+    const id_b = try cluster_keys.NodeIdentity.fromSeeds(2, @splat(0x12), @splat(0x22));
+    const cert_a = try ca.issueCertificate(1, 1, id_a.sign_kp.public_key.toBytes(), id_a.dh_kp.public_key);
+    const cert_b = try ca.issueCertificate(2, 1, id_b.sign_kp.public_key.toBytes(), id_b.dh_kp.public_key);
+
+    const eph_a = std.crypto.dh.X25519.KeyPair.generateDeterministic(@splat(0xA1));
+    const eph_b = std.crypto.dh.X25519.KeyPair.generateDeterministic(@splat(0xB2));
+
+    var sess_a = try OverlaySession.establishAuthenticatedSession(
+        true,
+        0xCAFE_BEEF,
+        5,
+        ca_pub,
+        &id_a,
+        &cert_b,
+        eph_a.secret_key,
+        eph_b.public_key,
+        1500,
+    );
+    var sess_b = try OverlaySession.establishAuthenticatedSession(
+        false,
+        0xCAFE_BEEF,
+        5,
+        ca_pub,
+        &id_b,
+        &cert_a,
+        eph_b.secret_key,
+        eph_a.public_key,
+        1500,
+    );
+
+    var wire: [256]u8 = undefined;
+    const msg = "forward-secret-authenticated-overlay";
+    const wire_len = try sess_a.encapsulate(.{
+        .cluster_id = 0xCAFE_BEEF,
+        .segment_id = 3,
+        .src_node_id = 1,
+        .src_port_id = 10,
+        .attachment_gen = 1,
+        .policy_revision = 1,
+    }, msg, &wire);
+    var out: [256]u8 = undefined;
+    const dec = try sess_b.decapsulate(0xCAFE_BEEF, 1, 3, 10, 1, wire[0..wire_len], &out);
+    try t.expectEqualSlices(u8, msg, out[0..dec.frame_len]);
+
+    var forged_cert = cert_b;
+    forged_cert.ca_signature[0] ^= 0xFF;
+    try t.expectError(error.AuthenticationFailed, OverlaySession.establishAuthenticatedSession(
+        true,
+        0xCAFE_BEEF,
+        5,
+        ca_pub,
+        &id_a,
+        &forged_cert,
+        eph_a.secret_key,
+        eph_b.public_key,
+        1500,
+    ));
 }

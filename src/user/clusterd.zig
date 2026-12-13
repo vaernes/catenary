@@ -81,6 +81,8 @@ var g_audit: clusterd_proto.AuditLog = .{};
 var g_mgmt_key: [32]u8 = @splat(0);
 var g_enroll_key: [32]u8 = @splat(0);
 var g_mgmt_transport_key: [32]u8 = @splat(0);
+var g_node_identity: ?cluster_keys.NodeIdentity = null;
+var g_node_cert: ?cluster_keys.NodeCertificate = null;
 var g_election_initiated: bool = false;
 var g_consensus_ticks: u32 = 0;
 var g_follower_silent_ticks: u32 = 0;
@@ -2163,6 +2165,27 @@ pub export fn umain() noreturn {
     g_mgmt_key = cluster_keys.deriveMgmtKey(build_options.cluster_secret);
     g_enroll_key = cluster_keys.deriveEnrollmentKey(build_options.cluster_secret);
     g_mgmt_transport_key = cluster_keys.deriveMgmtTransportKey(build_options.cluster_secret);
+
+    if (cluster_keys.ClusterCa.fromSeed(g_enroll_key)) |ca| {
+        var id_seeds: [64]u8 = @splat(0);
+        const got_rnd = lib.getRandom(&id_seeds, token);
+        if (got_rnd < id_seeds.len) {
+            for (got_rnd..id_seeds.len) |i| id_seeds[i] = @truncate(i +% 1);
+        }
+        var ed_seed: [32]u8 = undefined;
+        var dh_seed: [32]u8 = undefined;
+        @memcpy(&ed_seed, id_seeds[0..32]);
+        @memcpy(&dh_seed, id_seeds[32..64]);
+        if (cluster_keys.NodeIdentity.fromSeeds(g_local_node_id, ed_seed, dh_seed)) |ident| {
+            if (ca.issueCertificate(g_local_node_id, 1, ident.sign_kp.public_key.toBytes(), ident.dh_kp.public_key)) |cert| {
+                if (cluster_keys.verifyNodeCertificate(ca.publicKeyBytes(), &cert)) {
+                    g_node_identity = ident;
+                    g_node_cert = cert;
+                    lib.serialWrite("clusterd: Ed25519/X25519 node identity verified\n");
+                }
+            } else |_| {}
+        } else |_| {}
+    } else |_| {}
 
     lib.serialWrite("clusterd: starting\n");
     _ = lib.syscall(SYS_REGISTER, 0, EP_CLUSTERD, token);
