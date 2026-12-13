@@ -172,6 +172,8 @@ fn markWriteCompleted(write_completed: *bool) void {
     }
 }
 
+var g_containers: oci_runtime.ContainerRegistry = .{};
+
 pub export fn umain() noreturn {
     const bs: *const BootstrapDescriptor = lib.ptrFrom(*const BootstrapDescriptor, USER_BOOTSTRAP_VADDR);
     const token = bs.capability_token;
@@ -212,6 +214,18 @@ pub export fn umain() noreturn {
         manifest.entrypoint_len = ep.len;
         if (oci_runtime.translateToMicrovmSpec(&manifest)) |_| {
             lib.serialWrite("containerd: OCI manifest + SHA-256 layer verified\n");
+            if (g_containers.createContainer(&manifest)) |cid| {
+                if (g_containers.startContainer(cid)) {
+                    _ = g_containers.appendLog(cid, "catenary-oci: container runtime ready\n");
+                    var frame_buf: [64]u8 = undefined;
+                    const ctrl = oci_runtime.GuestAgentFrame{ .op = .start, .container_id = cid };
+                    if (ctrl.encodeFrame("init", &frame_buf)) |flen| {
+                        if (oci_runtime.GuestAgentFrame.decodeFrame(frame_buf[0..flen]) != null) {
+                            lib.serialWrite("containerd: OCI container started id=1\n");
+                        }
+                    }
+                }
+            } else |_| {}
         } else |_| {}
     }
 
