@@ -1328,6 +1328,21 @@ fn handleLocalNetdMessage(page_hdr: *align(1) const lib.PageHeader, recv_va: u64
             releaseOverlayLock();
             lib.serialWrite("netd: overlay_rekey epoch rotated\n");
         },
+        .overlay_set_session_keys => {
+            if (msg_payload_len < @sizeOf(netd_proto.OverlaySessionKeysPayload)) return;
+            const req: *align(1) const netd_proto.OverlaySessionKeysPayload = @ptrFromInt(msg_payload_va);
+            acquireOverlayLock();
+            if (ensureOverlayPeerLocked(&req.peer_ip)) |slot| {
+                slot.session = net_overlay.OverlaySession.initWithKeys(
+                    req.tx_key,
+                    req.rx_key,
+                    req.session_epoch,
+                    DEFAULT_LINK_MTU,
+                );
+            }
+            releaseOverlayLock();
+            lib.serialWrite("netd: installed X25519 forward-secret overlay keys\n");
+        },
     }
 }
 

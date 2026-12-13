@@ -137,6 +137,10 @@ pub const Op = enum(u16) {
     /// Consolidated cluster management snapshot reply.
     /// Payload: MgmtSnapshotReply.
     mgmt_snapshot_reply = 28,
+
+    /// Peer Ed25519 certificate + ephemeral X25519 key exchange for forward-secret overlay.
+    /// Payload: OverlayKeyExchangePayload.
+    overlay_key_exchange = 29,
 };
 
 /// Header for clusterd service-to-service messages (not kernel_control messages).
@@ -305,6 +309,18 @@ pub const HeartbeatPayload = extern struct {
     seq: u64,
     timestamp: u64,
     signature: [32]u8,
+};
+
+pub const OverlayKeyExchangePayload = extern struct {
+    node_id: u32,
+    _pad0: u32 = 0,
+    session_epoch: u64,
+    cert_node_id: u32,
+    cert_key_epoch: u32,
+    ed25519_pub: [32]u8,
+    x25519_pub: [32]u8,
+    ca_signature: [64]u8,
+    ephemeral_x25519_pub: [32]u8,
 };
 
 pub const ReplayValidationError = error{

@@ -122,6 +122,9 @@ pub const Op = enum(u16) {
 
     /// Rotate session epoch / keys for an authenticated multi-node overlay peer.
     overlay_rekey = 29,
+
+    /// Install forward-secret Ed25519/X25519-derived session keys for an overlay peer.
+    overlay_set_session_keys = 30,
 };
 
 /// Header prepended to every netd DIPC message (after the PageHeader).
@@ -217,6 +220,13 @@ pub const PeerSnapshotReply = extern struct {
         .flags = 0,
         .mac = @splat(0),
     }),
+};
+
+pub const OverlaySessionKeysPayload = extern struct {
+    peer_ip: [16]u8,
+    tx_key: [32]u8,
+    rx_key: [32]u8,
+    session_epoch: u64,
 };
 
 // ---------------------------------------------------------------------------

@@ -48,6 +48,8 @@ const PeerState = struct {
     snapshot_requested: bool = false,
     launch_requested: bool = false,
     enroll_sent: bool = false,
+    overlay_kex_sent: bool = false,
+    overlay_kex_done: bool = false,
 };
 
 const PendingInboundLaunch = struct {
@@ -83,6 +85,33 @@ var g_enroll_key: [32]u8 = @splat(0);
 var g_mgmt_transport_key: [32]u8 = @splat(0);
 var g_node_identity: ?cluster_keys.NodeIdentity = null;
 var g_node_cert: ?cluster_keys.NodeCertificate = null;
+var g_ca_pub: [32]u8 = @splat(0);
+var g_ephemeral_dh: ?std.crypto.dh.X25519.KeyPair = null;
+
+fn sendOverlayKeyExchange(scratch_phys: u64, scratch_va: u64, token: u64, dst_node: lib.Ipv6Addr) void {
+    const ident = g_node_identity orelse return;
+    const eph = g_ephemeral_dh orelse return;
+    var cert = g_node_cert orelse return;
+    if (cert.node_id != g_local_node_id) {
+        if (cluster_keys.ClusterCa.fromSeed(g_enroll_key)) |ca| {
+            if (ca.issueCertificate(g_local_node_id, 1, ident.sign_kp.public_key.toBytes(), ident.dh_kp.public_key)) |updated| {
+                cert = updated;
+                g_node_cert = updated;
+            } else |_| return;
+        } else |_| return;
+    }
+    const payload = clusterd_proto.OverlayKeyExchangePayload{
+        .node_id = g_local_node_id,
+        .session_epoch = 1,
+        .cert_node_id = cert.node_id,
+        .cert_key_epoch = cert.key_epoch,
+        .ed25519_pub = cert.ed25519_pub,
+        .x25519_pub = cert.x25519_pub,
+        .ca_signature = cert.ca_signature,
+        .ephemeral_x25519_pub = eph.public_key,
+    };
+    _ = sendClusterdMessage(scratch_phys, scratch_va, token, dst_node, .overlay_key_exchange, std.mem.asBytes(&payload));
+}
 var g_election_initiated: bool = false;
 var g_consensus_ticks: u32 = 0;
 var g_follower_silent_ticks: u32 = 0;
@@ -1821,6 +1850,50 @@ fn handleClusterdProtocol(
             g_sw_repair_commit = commit.*;
             lib.serialWrite("clusterd: Span-Weave repair placement commit recorded\n");
         },
+        .overlay_key_exchange => {
+            if (msg_payload_len != @sizeOf(clusterd_proto.OverlayKeyExchangePayload)) return;
+            const peer = findPeer(src_node) orelse return;
+            if (peer.fenced) return;
+            peer.last_seen_tick = g_consensus_ticks;
+            const kex: *align(1) const clusterd_proto.OverlayKeyExchangePayload = @ptrFromInt(msg_payload_va);
+            const remote_cert = cluster_keys.NodeCertificate{
+                .node_id = kex.cert_node_id,
+                .key_epoch = kex.cert_key_epoch,
+                .ed25519_pub = kex.ed25519_pub,
+                .x25519_pub = kex.x25519_pub,
+                .ca_signature = kex.ca_signature,
+            };
+            if (!cluster_keys.verifyNodeCertificate(g_ca_pub, &remote_cert)) {
+                lib.serialWrite("clusterd: rejected invalid Ed25519 peer certificate\n");
+                return;
+            }
+            const ident = g_node_identity orelse return;
+            const eph = g_ephemeral_dh orelse return;
+            const keys = cluster_keys.deriveAuthenticatedOverlayKeys(
+                g_local_node_id < kex.node_id,
+                1,
+                kex.session_epoch,
+                ident.dh_kp.secret_key,
+                remote_cert.x25519_pub,
+                eph.secret_key,
+                kex.ephemeral_x25519_pub,
+            ) catch return;
+            const install = netd_proto.OverlaySessionKeysPayload{
+                .peer_ip = src_node.bytes,
+                .tx_key = keys.tx_key,
+                .rx_key = keys.rx_key,
+                .session_epoch = kex.session_epoch,
+            };
+            _ = sendNetdMessage(scratch_phys, scratch_va, token, .overlay_set_session_keys, std.mem.asBytes(&install));
+            if (!peer.overlay_kex_sent) {
+                sendOverlayKeyExchange(scratch_phys, scratch_va, token, src_node);
+                peer.overlay_kex_sent = true;
+            }
+            if (!peer.overlay_kex_done) {
+                peer.overlay_kex_done = true;
+                lib.serialWrite("clusterd: X25519 overlay session established with peer\n");
+            }
+        },
     }
 }
 
@@ -2167,15 +2240,19 @@ pub export fn umain() noreturn {
     g_mgmt_transport_key = cluster_keys.deriveMgmtTransportKey(build_options.cluster_secret);
 
     if (cluster_keys.ClusterCa.fromSeed(g_enroll_key)) |ca| {
-        var id_seeds: [64]u8 = @splat(0);
+        g_ca_pub = ca.publicKeyBytes();
+        var id_seeds: [96]u8 = @splat(0);
         const got_rnd = lib.getRandom(&id_seeds, token);
         if (got_rnd < id_seeds.len) {
             for (got_rnd..id_seeds.len) |i| id_seeds[i] = @truncate(i +% 1);
         }
         var ed_seed: [32]u8 = undefined;
         var dh_seed: [32]u8 = undefined;
+        var eph_seed: [32]u8 = undefined;
         @memcpy(&ed_seed, id_seeds[0..32]);
         @memcpy(&dh_seed, id_seeds[32..64]);
+        @memcpy(&eph_seed, id_seeds[64..96]);
+        g_ephemeral_dh = std.crypto.dh.X25519.KeyPair.generateDeterministic(eph_seed);
         if (cluster_keys.NodeIdentity.fromSeeds(g_local_node_id, ed_seed, dh_seed)) |ident| {
             if (ca.issueCertificate(g_local_node_id, 1, ident.sign_kp.public_key.toBytes(), ident.dh_kp.public_key)) |cert| {
                 if (cluster_keys.verifyNodeCertificate(ca.publicKeyBytes(), &cert)) {
@@ -2276,6 +2353,9 @@ pub export fn umain() noreturn {
                         _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .enrollment_request, std.mem.asBytes(&enroll));
                         p.enroll_sent = true;
                     }
+                } else if (!p.overlay_kex_done and (!p.overlay_kex_sent or g_consensus_ticks % 40 == 0)) {
+                    sendOverlayKeyExchange(dipc_phys, DMA_BASE_VA, token, p.node);
+                    p.overlay_kex_sent = true;
                 } else if (g_consensus_ticks % 80 == 0) {
                     g_auth_seq +%= 1;
                     const epoch = @max(g_consensus.fencing_epoch, 1);
