@@ -172,6 +172,33 @@ pub const VmGopState = struct {
     }
 };
 
+fn virtioCapDword(reg: u8) u32 {
+    return switch (reg) {
+        0x34 => 0x0000_0040, // Capabilities Pointer -> 0x40
+        // Cap 1: Common Config (type=1, bar=0, offset=0x0000, len=0x58)
+        0x40 => 0x0110_5009,
+        0x44 => 0x0000_0000,
+        0x48 => 0x0000_0000,
+        0x4C => 0x0000_0058,
+        // Cap 2: Notify (type=2, bar=0, offset=0x0050, len=0x04)
+        0x50 => 0x0214_6009,
+        0x54 => 0x0000_0000,
+        0x58 => 0x0000_0050,
+        0x5C => 0x0000_0004,
+        // Cap 3: ISR Status (type=3, bar=0, offset=0x0060, len=0x04)
+        0x60 => 0x0310_7009,
+        0x64 => 0x0000_0000,
+        0x68 => 0x0000_0060,
+        0x6C => 0x0000_0004,
+        // Cap 4: Device Config (type=4, bar=0, offset=0x0100, len=0x10)
+        0x70 => 0x0410_0009,
+        0x74 => 0x0000_0000,
+        0x78 => 0x0000_0100,
+        0x7C => 0x0000_0010,
+        else => 0,
+    };
+}
+
 pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
     if ((addr & 0x8000_0000) == 0) return 0xFFFF_FFFF;
 
@@ -206,7 +233,7 @@ pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
             0x10 => 0xFE00_0000, // Virtio-Net MMIO BAR0
             0x2C => 0x0001_1AF4,
             0x3C => 0x0000_010B, // IRQ 11, INTA#
-            else => 0,
+            else => virtioCapDword(reg),
         },
         3 => switch (reg) {
             0x00 => PCI_BLK_VENDOR_DEVICE,
@@ -215,7 +242,7 @@ pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
             0x10 => 0xFE00_1000, // Virtio-Blk MMIO BAR0
             0x2C => 0x0002_1AF4,
             0x3C => 0x0000_010E, // IRQ 14, INTA#
-            else => 0,
+            else => virtioCapDword(reg),
         },
         else => 0xFFFF_FFFF,
     };
@@ -440,4 +467,27 @@ test "MC146818 CMOS RTC and multi-device PCI bus enumeration" {
     try std.testing.expect(gop.active);
     try std.testing.expectEqual(@as(u32, 1), gop.frame_count);
     try std.testing.expectEqual(@as(u32, 0x005B_C0EB), gop.last_pixel);
+}
+
+test "pc_platform: Virtio-PCI v1.0 capability linked list exposes Common, Notify, ISR, and Device caps" {
+    var cmds: [4]u16 = @splat(0);
+    for ([_]u32{ 2, 3 }) |dev| {
+        const status_dw = pciReadDword(&cmds, 0x8000_0000 | (dev << 11) | 0x04);
+        try std.testing.expect((status_dw & (0x0010 << 16)) != 0);
+
+        var cap_off: u32 = pciReadDword(&cmds, 0x8000_0000 | (dev << 11) | 0x34) & 0xFF;
+        try std.testing.expectEqual(@as(u32, 0x40), cap_off);
+
+        var seen_types: [4]u8 = undefined;
+        var count: usize = 0;
+        while (cap_off != 0 and count < 4) : (count += 1) {
+            const cap0 = pciReadDword(&cmds, 0x8000_0000 | (dev << 11) | cap_off);
+            try std.testing.expectEqual(@as(u32, 0x09), cap0 & 0xFF);
+            seen_types[count] = @truncate((cap0 >> 24) & 0xFF);
+            cap_off = (cap0 >> 8) & 0xFF;
+        }
+        try std.testing.expectEqual(@as(usize, 4), count);
+        try std.testing.expectEqual(@as(u32, 0), cap_off);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, &seen_types);
+    }
 }

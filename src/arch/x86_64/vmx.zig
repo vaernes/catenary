@@ -17,6 +17,8 @@ const vtpm = @import("../../vmm/vtpm.zig");
 const uefi_firmware = @import("../../vmm/uefi_firmware.zig");
 const vlapic = @import("../../vmm/vlapic.zig");
 const vioapic = @import("../../vmm/vioapic.zig");
+const pflash = @import("../../vmm/pflash.zig");
+const fw_cfg = @import("../../vmm/fw_cfg.zig");
 const buffer_grant = @import("../../vmm/buffer_grant.zig");
 const dipc = @import("../../ipc/dipc.zig");
 const microvm_bridge = @import("../../vmm/microvm_bridge.zig");
@@ -2262,6 +2264,20 @@ fn handleIoExit(regs: *GuestRegs) void {
         return;
     }
 
+    if (port == fw_cfg.FW_CFG_PORT_SEL or port == fw_cfg.FW_CFG_PORT_DATA or port == fw_cfg.FW_CFG_PORT_DMA_HI or port == fw_cfg.FW_CFG_PORT_DMA_LO) {
+        if (active_vmid) |vmid| {
+            const guest_ram: u64 = if (maybe_inst) |inst| @as(u64, inst.mem_pages) * 4096 else 0;
+            if (is_in) {
+                const v = fw_cfg.ioRead(vmid, port);
+                regs.rax = (regs.rax & 0xFFFF_FFFF_FFFF_FF00) | (v & 0xFF);
+            } else {
+                fw_cfg.ioWrite(vmid, port, size, @truncate(regs.rax), guest_ram);
+            }
+        }
+        advanceGuestRip();
+        return;
+    }
+
     const serial_dlab = if (maybe_inst) |inst|
         (inst.devices.uart.lcr & 0x80) != 0
     else
@@ -2638,6 +2654,17 @@ fn handleEptViolation(regs: *GuestRegs) bool {
             vtpm.mmioWrite(vmid, offset, val);
         } else {
             regs.rax = vtpm.mmioRead(vmid, offset);
+        }
+        advanceGuestRip();
+        return true;
+    }
+    if (gpa >= pflash.PFLASH_MMIO_BASE and gpa < pflash.PFLASH_MMIO_BASE + pflash.PFLASH_MMIO_SIZE) {
+        const vmid = getCurrentInstanceId() orelse return false;
+        const offset = gpa - pflash.PFLASH_MMIO_BASE;
+        if (is_write) {
+            pflash.writeMmio(vmid, offset, val);
+        } else {
+            regs.rax = pflash.readMmio(vmid, offset);
         }
         advanceGuestRip();
         return true;
@@ -4545,6 +4572,8 @@ pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
     vtpm.resetInstance(instance.instance_id);
     vlapic.resetVm(instance.instance_id);
     vioapic.resetVm(instance.instance_id);
+    pflash.resetVm(instance.instance_id);
+    fw_cfg.resetVm(instance.instance_id);
     buffer_grant.releaseAllForVm(instance.instance_id);
     if (instance.instance_id >= 1 and instance.instance_id <= microvm_registry.TARGET_INSTANCES) {
         guest_syscall_msrs[instance.instance_id - 1] = @splat(.{});

@@ -24,6 +24,7 @@ test {
     _ = @import("vmm/vioapic.zig");
     _ = @import("vmm/pflash.zig");
     _ = @import("vmm/ramfb.zig");
+    _ = @import("vmm/fw_cfg.zig");
     _ = @import("user/protocols/virtual_switch.zig");
     _ = @import("user/protocols/tcp.zig");
     _ = @import("user/protocols/netd_protocol.zig");

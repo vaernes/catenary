@@ -1,8 +1,12 @@
 const std = @import("std");
+const microvm_registry = @import("microvm_registry.zig");
 
+pub const PFLASH_MMIO_BASE: u64 = 0xFFC0_0000;
 pub const FLASH_SIZE: usize = 64 * 1024;
+pub const PFLASH_MMIO_SIZE: u64 = FLASH_SIZE;
 pub const SECTOR_SIZE: usize = 4096;
 pub const SECTOR_COUNT: usize = FLASH_SIZE / SECTOR_SIZE;
+pub const TARGET_INSTANCES: usize = microvm_registry.TARGET_INSTANCES;
 
 pub const CMD_READ_ARRAY: u8 = 0xFF;
 pub const CMD_READ_ID: u8 = 0x90;
@@ -120,6 +124,30 @@ pub const PflashCfi = struct {
         }
     }
 };
+
+var vm_flashes: [TARGET_INSTANCES]PflashCfi = @splat(.{});
+
+fn flashForVm(vm_id: u32) ?*PflashCfi {
+    if (vm_id == 0 or vm_id > TARGET_INSTANCES) return null;
+    return &vm_flashes[vm_id - 1];
+}
+
+pub fn resetVm(vm_id: u32) void {
+    const f = flashForVm(vm_id) orelse return;
+    f.reset();
+}
+
+pub fn readMmio(vm_id: u32, offset: u64) u32 {
+    const f = flashForVm(vm_id) orelse return 0xFFFF_FFFF;
+    const off: usize = @intCast(offset);
+    return f.read8(off);
+}
+
+pub fn writeMmio(vm_id: u32, offset: u64, val: u32) void {
+    const f = flashForVm(vm_id) orelse return;
+    const off: usize = @intCast(offset);
+    f.write8(off, @truncate(val));
+}
 
 test "pflash: CFI query, byte program, NOR readback, and sector erase state machine" {
     const t = std.testing;
