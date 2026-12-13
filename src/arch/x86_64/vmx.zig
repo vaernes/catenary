@@ -3687,6 +3687,34 @@ pub export fn catenary_vmx_vmexit_bridge(regs: *GuestRegs) u8 {
     return 0;
 }
 
+const CleanFpuState = extern struct {
+    fcw: u16 = 0x037F,
+    fsw: u16 = 0,
+    ftw: u8 = 0,
+    reserved0: u8 = 0,
+    fop: u16 = 0,
+    fip: u64 = 0,
+    fdp: u64 = 0,
+    mxcsr: u32 = 0x1F80,
+    mxcsr_mask: u32 = 0xFFFF,
+    rest: [512 - 32]u8 = @splat(0),
+};
+
+comptime {
+    if (@sizeOf(CleanFpuState) != 512) @compileError("CleanFpuState must be 512 bytes");
+}
+
+pub export var catenary_vmx_clean_fpu: CleanFpuState align(16) = .{};
+
+fn loadCleanFpuState() void {
+    if (!@import("builtin").is_test) {
+        asm volatile ("fxrstor64 (%[buf])"
+            :
+            : [buf] "r" (&catenary_vmx_clean_fpu),
+            : .{ .memory = true });
+    }
+}
+
 pub export fn catenary_vmx_vmresume_failed() void {
     serialWrite("VMX: vmresume failed err=0x");
     printHex(vmread(VMCS_VM_INSTRUCTION_ERROR) orelse 0);
@@ -3710,10 +3738,21 @@ fn vmexitStub() callconv(.naked) noreturn {
         \\pushq %rcx
         \\pushq %rbx
         \\pushq %rax
+        \\cld
         \\movq %rsp, %rdi
+        \\pushq %rbp
+        \\movq %rsp, %rbp
+        \\andq $-16, %rsp
+        \\subq $512, %rsp
+        \\fxsave64 (%rsp)
+        \\leaq catenary_vmx_clean_fpu(%rip), %rax
+        \\fxrstor64 (%rax)
         \\callq catenary_vmx_vmexit_bridge
         \\testb %al, %al
         \\jz 2f
+        \\fxrstor64 (%rsp)
+        \\movq %rbp, %rsp
+        \\popq %rbp
         \\popq %rax
         \\popq %rbx
         \\popq %rcx
@@ -3732,11 +3771,15 @@ fn vmexitStub() callconv(.naked) noreturn {
         \\vmresume
         \\setna %al
         \\testb %al, %al
-        \\jz 2f
+        \\jz 3f
         \\andq $-16, %rsp
         \\callq catenary_vmx_vmresume_failed
+        \\jmp 3f
         \\2:
+        \\movq %rbp, %rsp
+        \\popq %rbp
         \\addq $120, %rsp
+        \\3:
         \\andq $-16, %rsp
         \\callq catenary_vmx_guest_done
     );
@@ -4051,6 +4094,7 @@ pub fn resumeInstanceVcpu(instance: *microvm_registry.Instance, vcpu_idx: u32) !
 
     const now = cpu.rdtsc();
     per_cpu_vmx_start_tsc[core_id] = now;
+    loadCleanFpuState();
     if (!vmlaunchWithGuestRsi(0)) {
         serialWrite("VMX: AP vmlaunch failed err=0x");
         printHex(vmread(VMCS_VM_INSTRUCTION_ERROR) orelse 0);
@@ -4096,6 +4140,7 @@ pub fn resumeInstance(instance: *microvm_registry.Instance) !void {
             per_cpu_vmx_start_tsc[core_id] = now;
         }
         vmx_start_tsc = now;
+        loadCleanFpuState();
         if (!vmlaunchWithGuestRsi(launch_rsi)) {
             serialWrite("VMX: vmlaunch failed err=0x");
             printHex(vmread(VMCS_VM_INSTRUCTION_ERROR) orelse 0);
@@ -4163,7 +4208,11 @@ fn freeEptHierarchy(instance: *microvm_registry.Instance, root_phys: u64) void {
             const pdpte = pdpt[idx3];
             if ((pdpte & 0x7) == 0) continue;
             if ((pdpte & (1 << 7)) != 0) {
-                freeInstancePoolPage(instance, pdpte & 0x000F_FFFF_C000_0000);
+                const base = pdpte & 0x000F_FFFF_C000_0000;
+                var page_i: u64 = 0;
+                while (page_i < 512 * 512) : (page_i += 1) {
+                    freeInstancePoolPage(instance, base + page_i * pmm.PAGE_SIZE);
+                }
                 continue;
             }
             const pd_phys = pdpte & 0x000F_FFFF_FFFF_F000;
@@ -4172,7 +4221,11 @@ fn freeEptHierarchy(instance: *microvm_registry.Instance, root_phys: u64) void {
                 const pde = pd[idx2];
                 if ((pde & 0x7) == 0) continue;
                 if ((pde & (1 << 7)) != 0) {
-                    freeInstancePoolPage(instance, pde & 0x000F_FFFF_FFE0_0000);
+                    const base = pde & 0x000F_FFFF_FFE0_0000;
+                    var page_i: u64 = 0;
+                    while (page_i < 512) : (page_i += 1) {
+                        freeInstancePoolPage(instance, base + page_i * pmm.PAGE_SIZE);
+                    }
                     continue;
                 }
                 const pt_phys = pde & 0x000F_FFFF_FFFF_F000;
@@ -4226,6 +4279,8 @@ pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
             }
         }
     }
+
+    microvm_bridge.clearInflightBlkForVm(instance.instance_id);
 
     if (instance.ept_pml4_phys) |root_phys| {
         if (!invalidateEptRoot(root_phys)) return false;

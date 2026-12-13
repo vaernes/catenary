@@ -146,11 +146,16 @@ pub fn keyboardInterrupt() callconv(.naked) void {
         \\pushq %r13
         \\pushq %r14
         \\pushq %r15
+        \\cld
+        \\pushq %rbp
+        \\movq %rsp, %rbp
+        \\andq $-16, %rsp
         \\subq $512, %rsp
         \\fxsave64 (%rsp)
         \\callq catenary_keyboardInterruptBridge
         \\fxrstor64 (%rsp)
-        \\addq $512, %rsp
+        \\movq %rbp, %rsp
+        \\popq %rbp
         \\popq %r15
         \\popq %r14
         \\popq %r13

@@ -8,6 +8,7 @@ const dipc = @import("../ipc/dipc.zig");
 const router = @import("../ipc/router.zig");
 const endpoint_table = @import("../ipc/endpoint_table.zig");
 const pmm = @import("../kernel/pmm.zig");
+const buffer_grant = @import("buffer_grant.zig");
 
 pub const QueueError = error{ Busy, InvalidGpa, InvalidDescriptor };
 
@@ -20,6 +21,19 @@ pub const Entry = struct {
 };
 
 const MAX_PENDING: usize = 8;
+
+const InflightBlkReq = struct {
+    active: bool = false,
+    vmid: u32 = 0,
+    head_idx: u16 = 0,
+    grant_id: u32 = 0,
+    status_addr: u64 = 0,
+    data_len: u32 = 0,
+    is_read: bool = false,
+};
+
+const MAX_INFLIGHT_BLK: usize = 32;
+var inflight_blk: [MAX_INFLIGHT_BLK]InflightBlkReq = @splat(.{});
 
 var buf: [MAX_PENDING]Entry = undefined;
 var head: u8 = 0;
@@ -69,6 +83,62 @@ pub fn init() void {
     head = 0;
     tail = 0;
     count = 0;
+    inflight_blk = @splat(.{});
+}
+
+fn recordInflightBlk(
+    vmid: u32,
+    head_idx: u16,
+    grant_id: u32,
+    status_addr: u64,
+    data_len: u32,
+    is_read: bool,
+) bool {
+    const flags = acquireLock();
+    defer releaseLock(flags);
+    var free_idx: ?usize = null;
+    for (&inflight_blk, 0..) |*slot, idx| {
+        if (slot.active) {
+            if (slot.vmid == vmid and slot.head_idx == head_idx) return false;
+        } else if (free_idx == null) {
+            free_idx = idx;
+        }
+    }
+    const idx = free_idx orelse return false;
+    inflight_blk[idx] = .{
+        .active = true,
+        .vmid = vmid,
+        .head_idx = head_idx,
+        .grant_id = grant_id,
+        .status_addr = status_addr,
+        .data_len = data_len,
+        .is_read = is_read,
+    };
+    return true;
+}
+
+fn takeInflightBlk(vmid: u32, head_idx: u16) ?InflightBlkReq {
+    const flags = acquireLock();
+    defer releaseLock(flags);
+    for (&inflight_blk) |*slot| {
+        if (slot.active and slot.vmid == vmid and slot.head_idx == head_idx) {
+            const copy = slot.*;
+            slot.* = .{};
+            return copy;
+        }
+    }
+    return null;
+}
+
+pub fn clearInflightBlkForVm(vmid: u32) void {
+    const flags = acquireLock();
+    for (&inflight_blk) |*slot| {
+        if (slot.active and slot.vmid == vmid) {
+            slot.* = .{};
+        }
+    }
+    releaseLock(flags);
+    buffer_grant.releaseAllForVm(vmid);
 }
 
 // Bring-up boundary for future MicroVM-local ingress.
@@ -124,8 +194,7 @@ pub fn dequeueForVm(microvm_id: identity.MicrovmId) ?Entry {
 }
 
 pub fn dropForVm(microvm_id: identity.MicrovmId) void {
-    const buffer_grant = @import("buffer_grant.zig");
-    buffer_grant.releaseAllForVm(microvm_id);
+    clearInflightBlkForVm(microvm_id);
     while (dequeueForVm(microvm_id)) |entry| {
         dipc.freePageMessage(entry.page_phys);
     }
@@ -470,7 +539,6 @@ fn pushUsedAndNotify(hhdm: u64, vmid: u32, inst: *virtio_blk.DeviceInstance, q: 
 }
 
 fn completeBlkRequestOnError(hhdm: u64, vmid: u32, inst: *virtio_blk.DeviceInstance, q: *virtio_blk.QueueState, head_idx: u16, err: anyerror) void {
-    const buffer_grant = @import("buffer_grant.zig");
     _ = buffer_grant.releaseGrantForChain(vmid, head_idx);
 
     if (!isDescriptorIndexValid(q, head_idx)) return;
@@ -493,14 +561,23 @@ fn processDescriptorChain(vmid: u32, inst: *virtio_blk.DeviceInstance, q: *virti
     const hhdm = bridge_hhdm_offset;
     const info = try decodeDescriptorChain(hhdm, vmid, q, chain_head);
 
+    var grant_id: u32 = 0;
     if (info.data_len > 0) {
-        const buffer_grant = @import("buffer_grant.zig");
         const dir: buffer_grant.GrantDirection = if (info.storaged_req_type == @backingInt(storaged_protocol.ReqType.read))
             .write
         else
             .read;
-        _ = buffer_grant.acquireGrant(vmid, chain_head, info.data_gpa, info.data_hpa, info.data_len, dir) orelse return error.GrantFailed;
+        grant_id = buffer_grant.acquireGrant(vmid, chain_head, info.data_gpa, info.data_hpa, info.data_len, dir) orelse return error.GrantFailed;
     }
+    errdefer if (grant_id != 0) {
+        _ = buffer_grant.releaseGrant(grant_id, vmid);
+    };
+
+    const is_read = (info.request.type == virtio_blk.VIRTIO_BLK_T_IN);
+    if (!recordInflightBlk(vmid, chain_head, grant_id, info.status_addr, info.data_len, is_read)) {
+        return error.Busy;
+    }
+    errdefer _ = takeInflightBlk(vmid, chain_head);
 
     // Allocate DIPC page for storaged
     const table = bridge_endpoint_table orelse return error.NoRoute;
@@ -571,27 +648,29 @@ pub fn broadcastTelemetry(hhdm: u64, table: *const endpoint_table.EndpointTable)
 }
 
 /// Receives block I/O completions from `storaged`.
+/// Uses the submit-time in-flight snapshot and validates+releases the associated
+/// `buffer_grant` instead of re-reading guest descriptors (preventing completion TOCTOU).
 pub fn handleVirtioBlkResponse(vmid: u32, head_idx: u16, io_status: u8) void {
     if (!microvm_registry.isRunning(vmid)) return;
     const hhdm = bridge_hhdm_offset;
 
-    const buffer_grant = @import("buffer_grant.zig");
-    _ = buffer_grant.releaseGrantForChain(vmid, head_idx);
+    const req = takeInflightBlk(vmid, head_idx) orelse return;
+    if (req.grant_id != 0) {
+        const expected_dir: buffer_grant.GrantDirection = if (req.is_read) .write else .read;
+        const grant_ok = buffer_grant.validateGrant(req.grant_id, vmid, req.data_len, expected_dir) != null;
+        _ = buffer_grant.releaseGrant(req.grant_id, vmid);
+        if (!grant_ok) return;
+    }
 
     const inst = virtio_blk.getInstance(vmid) orelse return;
     const q = &inst.queues[0];
     if (!validateQueueMemory(vmid, q, inst.hasEventIdx()) or !isDescriptorIndexValid(q, head_idx)) return;
 
-    const info = decodeDescriptorChain(hhdm, vmid, q, head_idx) catch {
-        completeBlkRequestOnError(hhdm, vmid, inst, q, head_idx, error.InvalidDescriptor);
-        return;
-    };
-
-    const wrote_status = writeGuestInt(u8, hhdm, vmid, info.status_addr, io_status);
+    const wrote_status = writeGuestInt(u8, hhdm, vmid, req.status_addr, io_status);
     const used_len: u32 = if (!wrote_status)
         0
-    else if (io_status == virtio_blk.VIRTIO_BLK_S_OK and info.request.type == virtio_blk.VIRTIO_BLK_T_IN)
-        info.data_len + 1
+    else if (io_status == virtio_blk.VIRTIO_BLK_S_OK and req.is_read)
+        req.data_len + 1
     else
         1;
 
@@ -722,6 +801,8 @@ test "virtio-blk cross-page rings, failure completion, and event-idx suppression
     // Now test handleVirtioBlkResponse with IOERR when used_event matches old_used_idx (1):
     // must report used_len = 1 (not 513!) and trigger IRQ!
     _ = writeGuestInt(u8, hhdm, vmid, 0x1400, 0xFF);
+    const gid = buffer_grant.acquireGrant(vmid, 0, 0x1200, 4 * pmm.PAGE_SIZE + 0x200, 512, .write).?;
+    try std.testing.expect(recordInflightBlk(vmid, 0, gid, 0x1400, 512, true));
     handleVirtioBlkResponse(vmid, 0, virtio_blk.VIRTIO_BLK_S_IOERR);
     try std.testing.expectEqual(@as(u8, virtio_blk.VIRTIO_BLK_S_IOERR), readGuestInt(u8, hhdm, vmid, 0x1400).?);
     try std.testing.expectEqual(@as(u16, 2), readGuestInt(u16, hhdm, vmid, q.device_addr + 2).?);
@@ -783,6 +864,7 @@ test "virtio-blk cross-page rings, failure completion, and event-idx suppression
     };
     _ = writeGuestInt(u16, hhdm, vmid, 0x1FE0 + 14, 2); // restore valid 2-descriptor FLUSH chain
     _ = writeGuestInt(u8, hhdm, vmid, 0x1400, 0xFF);
+    try std.testing.expect(recordInflightBlk(vmid, 0, 0, 0x1400, 0, false));
     const ok_page = try dipc.allocPageMessage(hhdm, storaged_src, dst_addr, &resp_buf);
     defer dipc.freePageMessage(ok_page);
     try control_handler.handleKernelControlPage(hhdm, &table, ok_page);
@@ -953,4 +1035,88 @@ test "m1: gdt per-core tssBaseForCpu" {
     try std.testing.expect(tss1 != 0);
     try std.testing.expect(tss0 != tss1);
     try std.testing.expectEqual(tss0, gdt_mod.tssBase());
+}
+
+test "virtio-blk completion uses submit-time snapshot and enforces buffer_grant against descriptor TOCTOU" {
+    const TestState = struct {
+        var backing: [4][4096]u8 align(4096) = undefined;
+        var irq_count: usize = 0;
+
+        fn translate(_: u32, gpa: u64) ?u64 {
+            const page = gpa & ~@as(u64, 0xFFF);
+            return switch (page) {
+                0x1000 => 0,
+                0x2000 => pmm.PAGE_SIZE,
+                else => null,
+            };
+        }
+
+        fn recordIrq(_: u32, _: u8) void {
+            irq_count += 1;
+        }
+    };
+
+    @memset(std.mem.asBytes(&TestState.backing), 0);
+    TestState.irq_count = 0;
+
+    init();
+    microvm_registry.init();
+    virtio_blk.init();
+
+    const name: [32]u8 = "blk-toctou".* ++ @as([22]u8, @splat(0));
+    const container: [32]u8 = @splat(0);
+    const vmid = microvm_registry.create(name, container, 1024, 1, 0, 0, 0, 0).?;
+    try std.testing.expect(microvm_registry.start(vmid));
+
+    const blk_inst = virtio_blk.getInstance(vmid).?;
+    blk_inst.queues[0] = .{
+        .num = 8,
+        .ready = true,
+        .desc_addr = 0x1000,
+        .driver_addr = 0x1400,
+        .device_addr = 0x1600,
+    };
+
+    const saved_hhdm = bridge_hhdm_offset;
+    bridge_hhdm_offset = @intFromPtr(&TestState.backing);
+    gpa_to_hpa_fn = TestState.translate;
+    inject_irq_fn = TestState.recordIrq;
+    defer {
+        bridge_hhdm_offset = saved_hhdm;
+        gpa_to_hpa_fn = null;
+        inject_irq_fn = null;
+    }
+
+    // Sentinel at original status_addr (0x1200) and forged TOCTOU target (0x1300)
+    TestState.backing[0][0x200] = 0xEE;
+    TestState.backing[0][0x300] = 0xAA;
+
+    const gid = buffer_grant.acquireGrant(vmid, 0, 0x2000, pmm.PAGE_SIZE, 512, .write).?;
+    try std.testing.expect(recordInflightBlk(vmid, 0, gid, 0x1200, 512, true));
+    // Duplicate submission of same in-flight head must be rejected
+    try std.testing.expect(!recordInflightBlk(vmid, 0, gid, 0x1300, 512, true));
+
+    // Malicious guest overwrites descriptor 2 in guest RAM to point status to 0x1300
+    _ = writeGuestInt(u64, bridge_hhdm_offset, vmid, 0x1020 + 0, 0x1300);
+    _ = writeGuestInt(u32, bridge_hhdm_offset, vmid, 0x1020 + 8, 1);
+    _ = writeGuestInt(u16, bridge_hhdm_offset, vmid, 0x1020 + 12, virtio_blk.VIRTQ_DESC_F_WRITE);
+    _ = writeGuestInt(u16, bridge_hhdm_offset, vmid, 0x1020 + 14, 0);
+
+    handleVirtioBlkResponse(vmid, 0, virtio_blk.VIRTIO_BLK_S_OK);
+
+    // Original submit-time status_addr was written; forged target remained untouched
+    try std.testing.expectEqual(virtio_blk.VIRTIO_BLK_S_OK, TestState.backing[0][0x200]);
+    try std.testing.expectEqual(@as(u8, 0xAA), TestState.backing[0][0x300]);
+    try std.testing.expectEqual(@as(usize, 0), buffer_grant.getActiveCountForVm(vmid));
+    try std.testing.expectEqual(@as(usize, 1), TestState.irq_count);
+
+    // Used ring recorded len = data_len + 1 = 513
+    const used_idx = std.mem.readInt(u16, TestState.backing[0][0x602..0x604], .little);
+    const used_len = std.mem.readInt(u32, TestState.backing[0][0x608..0x60C], .little);
+    try std.testing.expectEqual(@as(u16, 1), used_idx);
+    try std.testing.expectEqual(@as(u32, 513), used_len);
+
+    // Duplicate/unsolicited completion is ignored
+    handleVirtioBlkResponse(vmid, 0, virtio_blk.VIRTIO_BLK_S_OK);
+    try std.testing.expectEqual(@as(usize, 1), TestState.irq_count);
 }

@@ -133,10 +133,17 @@ fn acquireScheduleLock() void {
 
 fn releaseScheduleLock() void {
     const cpu_id = smp.getCurrentCpuId();
+    var should_restore_flags = false;
+    var flags: u64 = 0;
+    if (lock_depth[cpu_id] > 0) {
+        lock_depth[cpu_id] -= 1;
+        if (lock_depth[cpu_id] == 0) {
+            flags = saved_flags[cpu_id];
+            should_restore_flags = true;
+        }
+    }
     @atomicStore(bool, &schedule_spinlock, false, .seq_cst);
-    lock_depth[cpu_id] -= 1;
-    if (lock_depth[cpu_id] == 0) {
-        const flags = saved_flags[cpu_id];
+    if (should_restore_flags) {
         if (comptime builtin.cpu.arch == .x86_64) {
             asm volatile (
                 \\pushq %[flags]
@@ -354,6 +361,22 @@ pub fn receive() ?u64 {
     defer releaseScheduleLock();
     const thread = get_current_thread();
     return thread.mailbox.pop();
+}
+
+/// Atomically pops a mailbox message or marks the current thread `.Waiting`
+/// under `schedule_spinlock` before yielding, closing the SMP lost-wakeup
+/// window between an empty mailbox check and parking.
+pub fn receiveOrPark() ?u64 {
+    acquireScheduleLock();
+    const thread = get_current_thread();
+    if (thread.mailbox.pop()) |msg| {
+        releaseScheduleLock();
+        return msg;
+    }
+    thread.state = .Waiting;
+    releaseScheduleLock();
+    schedule();
+    return null;
 }
 
 pub fn send(tid: u32, data: u64) bool {

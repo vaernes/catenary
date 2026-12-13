@@ -453,16 +453,11 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
         },
         abi.SYS_RECV => {
             const sid3 = service_registry.serviceIdForCapability(token) orelse return 0;
-            const msg = scheduler.receive();
+            const msg = scheduler.receiveOrPark();
             if (msg) |m| {
                 service_registry.recordDeliveredRecvPage(sid3, m);
                 return m;
             }
-            // No message yet. Park the service thread until a sender wakes it
-            // through scheduler.send/sendToService rather than sleeping inside
-            // the syscall handler on the kernel stack.
-            scheduler.get_current_thread().state = .Waiting;
-            scheduler.schedule();
             return 0;
         },
         abi.SYS_FREE_PAGE => {
@@ -1117,6 +1112,7 @@ pub export fn gpIsr() callconv(.naked) void {
         \\movq 144(%rsp), %rcx
         \\movq 152(%rsp), %r8
         \\movq 160(%rsp), %r9
+        \\cld
         \\subq $8, %rsp
         \\callq userModeGpBridge
         \\addq $8, %rsp
@@ -1138,7 +1134,8 @@ pub export fn gpIsr() callconv(.naked) void {
         \\popq %rax
         \\addq $8, %rsp
         \\
-        \\movq 8(%rsp), %rax
+        \\pushq %rax
+        \\movq 16(%rsp), %rax
         \\andq $3, %rax
         \\cmpq $3, %rax
         \\jne 1f
@@ -1146,6 +1143,7 @@ pub export fn gpIsr() callconv(.naked) void {
         \\mov %ax, %ds
         \\mov %ax, %es
         \\1:
+        \\popq %rax
         \\iretq
     );
 }
@@ -1166,6 +1164,7 @@ pub export fn pfIsr() callconv(.naked) void {
         \\movq %cr2, %rsi
         \\movq 80(%rsp), %rdx
         \\movq 88(%rsp), %rcx
+        \\cld
         \\subq $8, %rsp
         \\callq userModePfBridge
         \\addq $8, %rsp
@@ -1181,7 +1180,8 @@ pub export fn pfIsr() callconv(.naked) void {
         \\popq %rax
         \\addq $8, %rsp
         \\
-        \\movq 8(%rsp), %rax
+        \\pushq %rax
+        \\movq 16(%rsp), %rax
         \\andq $3, %rax
         \\cmpq $3, %rax
         \\jne 1f
@@ -1189,6 +1189,7 @@ pub export fn pfIsr() callconv(.naked) void {
         \\mov %ax, %ds
         \\mov %ax, %es
         \\1:
+        \\popq %rax
         \\iretq
     );
 }
@@ -1217,6 +1218,7 @@ pub export fn syscallIsr() callconv(.naked) void {
         \\movq 120(%rsp), %rcx
         \\movq 72(%rsp), %r8
         \\
+        \\cld
         \\pushq %rbp
         \\movq %rsp, %rbp
         \\andq $-16, %rsp
