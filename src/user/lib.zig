@@ -97,6 +97,7 @@ pub const SYS_MMAP = abi.SYS_MMAP;
 pub const SYS_IRQ_BIND = abi.SYS_IRQ_BIND;
 pub const SYS_IRQ_WAIT = abi.SYS_IRQ_WAIT;
 pub const SYS_SLEEP_NS = abi.SYS_SLEEP_NS;
+pub const SYS_GETRANDOM = abi.SYS_GETRANDOM;
 
 pub const DIPC_RECV_VA: u64 = 0x0000_7F00_0000_0000;
 pub const DMA_BASE_VA: u64 = 0x0000_7D00_0000_0000;
@@ -201,6 +202,15 @@ pub fn clockNs(token: u64) u64 {
 /// Park this Ring-3 thread for at least `ns` nanoseconds (capped at 60s).
 pub fn sleepNs(ns: u64, token: u64) void {
     _ = syscall(SYS_SLEEP_NS, ns, 0, token);
+}
+
+/// Fill `out` (up to 256 bytes per call) with hardware-backed CSPRNG bytes from Ring 0.
+pub fn getRandom(out: []u8, token: u64) usize {
+    if (out.len == 0) return 0;
+    const req = @min(out.len, 256);
+    const res = syscall(SYS_GETRANDOM, @intFromPtr(out.ptr), req, token);
+    if (res == 0xFFFFFFFF) return 0;
+    return @intCast(@min(res, req));
 }
 
 /// Map `num_pages` (1..64) anonymous zeroed non-executable heap pages into this service.

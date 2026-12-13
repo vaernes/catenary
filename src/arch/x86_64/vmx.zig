@@ -10,6 +10,7 @@ const linux_boot = @import("../../vmm/linux_boot.zig");
 const microvm_registry = @import("../../vmm/microvm_registry.zig");
 const virtio_net = @import("../../vmm/virtio_net.zig");
 const virtio_blk = @import("../../vmm/virtio_blk.zig");
+const virtio_rng = @import("../../vmm/virtio_rng.zig");
 const pc_platform = @import("../../vmm/pc_platform.zig");
 const efi_vars = @import("../../vmm/efi_vars.zig");
 const vtpm = @import("../../vmm/vtpm.zig");
@@ -1615,6 +1616,7 @@ pub fn stageUefiFullVmForInstance(inst: *microvm_registry.Instance, is_warm_rebo
         vtpm.resetForReboot(inst.instance_id);
         virtio_blk.resetInstance(inst.instance_id);
         virtio_net.resetInstance(inst.instance_id);
+        virtio_rng.resetInstance(inst.instance_id);
         inst.devices.pic.reset();
         inst.devices.pit.reset();
         inst.devices.lapic.reset();
@@ -2540,6 +2542,21 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         }
         return true;
     }
+    if (gpa >= virtio_rng.MMIO_BASE_GPA and gpa < virtio_rng.MMIO_BASE_GPA + virtio_rng.MMIO_SIZE) {
+        const vmid = getCurrentInstanceId() orelse return false;
+        const offset = gpa - virtio_rng.MMIO_BASE_GPA;
+        if (is_write) {
+            if (virtio_rng.mmioWrite(vmid, offset, val)) {
+                if (virtio_rng.processQueue(vmx_hhdm_offset, vmid, translateGpaToHpa) > 0) {
+                    injectGuestInterrupt(vmid, 10);
+                }
+            }
+        } else {
+            regs.rax = virtio_rng.mmioRead(vmid, offset);
+        }
+        advanceGuestRip();
+        return true;
+    }
     if (gpa >= VIRTIO_BLK_MMIO_BASE and gpa < VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE) {
         const vmid = getCurrentInstanceId() orelse return false;
         const offset = gpa - VIRTIO_BLK_MMIO_BASE;
@@ -2686,6 +2703,21 @@ fn handleEptMisconfig(regs: *GuestRegs) bool {
             virtio_net.handleWrite(vmid, offset, @as(u32, @truncate(regs.rax)));
         } else {
             regs.rax = virtio_net.handleRead(vmid, offset);
+        }
+        advanceGuestRip();
+        return true;
+    }
+    if (gpa >= virtio_rng.MMIO_BASE_GPA and gpa < virtio_rng.MMIO_BASE_GPA + virtio_rng.MMIO_SIZE) {
+        const vmid = getCurrentInstanceId() orelse return false;
+        const offset = gpa - virtio_rng.MMIO_BASE_GPA;
+        if (is_write) {
+            if (virtio_rng.mmioWrite(vmid, offset, @as(u32, @truncate(regs.rax)))) {
+                if (virtio_rng.processQueue(vmx_hhdm_offset, vmid, translateGpaToHpa) > 0) {
+                    injectGuestInterrupt(vmid, 10);
+                }
+            }
+        } else {
+            regs.rax = virtio_rng.mmioRead(vmid, offset);
         }
         advanceGuestRip();
         return true;
@@ -3569,6 +3601,7 @@ fn performWarmReboot(inst: *microvm_registry.Instance, regs: *GuestRegs) void {
     } else {
         virtio_blk.resetInstance(inst.instance_id);
         virtio_net.resetInstance(inst.instance_id);
+        virtio_rng.resetInstance(inst.instance_id);
         inst.devices.pic.reset();
         inst.devices.pit.reset();
         inst.devices.lapic.reset();
@@ -4416,6 +4449,7 @@ pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
     microvm_bridge.dropForVm(instance.instance_id);
     virtio_net.resetInstance(instance.instance_id);
     virtio_blk.resetInstance(instance.instance_id);
+    virtio_rng.resetInstance(instance.instance_id);
     efi_vars.resetInstance(instance.instance_id);
     vtpm.resetInstance(instance.instance_id);
     buffer_grant.releaseAllForVm(instance.instance_id);

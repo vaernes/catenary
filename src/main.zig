@@ -19,6 +19,7 @@ const selftest = if (builtin.cpu.arch == .x86_64) @import("kernel/selftest.zig")
 };
 const varde_shell = @import("kernel/varde_shell.zig");
 const trust = @import("kernel/trust.zig");
+const entropy = @import("kernel/entropy.zig");
 const dipc = @import("ipc/dipc.zig");
 const manager = @import("ipc/manager.zig");
 const node_config = @import("ipc/node_config.zig");
@@ -385,11 +386,14 @@ pub export fn _kernel_main() callconv(.c) noreturn {
                 bootLog("Kernel address identified.\n");
             }
 
+            entropy.init(ent);
+            const boot_entropy = entropy.randomU64();
+            const cap_seed = entropy.randomU64();
             var manifest = trust.KernelManifest{
                 .kernel_base_physical = physical_base,
                 .kernel_size = kernel_size,
-                .boot_time_entropy = ent,
-                .capability_seed = ent ^ 0xC4A7_E2D1_5F30_9B6C,
+                .boot_time_entropy = boot_entropy,
+                .capability_seed = cap_seed,
                 .load_address_virtual = virtual_base,
                 .entry_point_virtual = virtual_base,
                 .kernel_hash = if (kfile_ptr) |ptr|

@@ -176,7 +176,8 @@ fn allowedSyscallMask(kind: ServiceKind) u64 {
         bit(abi.SYS_SPAWN_THREAD) |
         bit(abi.SYS_CLOCK_NS) |
         bit(abi.SYS_MMAP) |
-        bit(abi.SYS_SLEEP_NS);
+        bit(abi.SYS_SLEEP_NS) |
+        bit(abi.SYS_GETRANDOM);
 
     return switch (kind) {
         .netd => base_mask |

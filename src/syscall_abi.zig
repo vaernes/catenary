@@ -199,3 +199,8 @@ pub const SYS_IRQ_WAIT: u64 = 33;
 /// Sleep the calling Ring-3 thread for at least `arg0` nanoseconds (capped at 60s).
 /// Returns 0 once woken by the scheduler timer or an inbound DIPC message.
 pub const SYS_SLEEP_NS: u64 = 34;
+
+/// Fill a user-space buffer (`arg0` = VA, `arg1` = len, max 256 bytes) with conditioned
+/// cryptographic random bytes from the kernel CSPRNG (RDSEED/RDRAND/TSC-backed).
+/// Returns number of bytes written, or 0xFFFFFFFF on invalid buffer/length.
+pub const SYS_GETRANDOM: u64 = 35;

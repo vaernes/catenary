@@ -385,3 +385,57 @@ pub inline fn rdtsc() u64 {
     }
     return 0;
 }
+
+pub fn hasRdrand() bool {
+    if (comptime builtin.cpu.arch != .x86_64) return false;
+    return (cpuid(1, 0).ecx & (@as(u32, 1) << 30)) != 0;
+}
+
+pub fn hasRdseed() bool {
+    if (comptime builtin.cpu.arch != .x86_64) return false;
+    const max_leaf = cpuid(0, 0).eax;
+    if (max_leaf < 7) return false;
+    return (cpuid(7, 0).ebx & (@as(u32, 1) << 18)) != 0;
+}
+
+/// Hardware RNG via RDRAND (retries up to 10 times per Intel SDM Vol. 1 §7.3.17).
+pub fn rdrand64() ?u64 {
+    if (comptime builtin.cpu.arch != .x86_64) return null;
+    if (!hasRdrand()) return null;
+    var attempt: usize = 0;
+    while (attempt < 10) : (attempt += 1) {
+        var val: u64 = 0;
+        var ok: u8 = 0;
+        asm volatile (
+            \\rdrandq %[val]
+            \\setc %[ok]
+            : [val] "=r" (val),
+              [ok] "=r" (ok),
+            :
+            : .{ .cc = true }
+        );
+        if (ok != 0) return val;
+    }
+    return null;
+}
+
+/// Hardware entropy seed via RDSEED (retries up to 10 times).
+pub fn rdseed64() ?u64 {
+    if (comptime builtin.cpu.arch != .x86_64) return null;
+    if (!hasRdseed()) return null;
+    var attempt: usize = 0;
+    while (attempt < 10) : (attempt += 1) {
+        var val: u64 = 0;
+        var ok: u8 = 0;
+        asm volatile (
+            \\rdseedq %[val]
+            \\setc %[ok]
+            : [val] "=r" (val),
+              [ok] "=r" (ok),
+            :
+            : .{ .cc = true }
+        );
+        if (ok != 0) return val;
+    }
+    return null;
+}

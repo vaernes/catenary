@@ -1,5 +1,6 @@
 test {
     _ = @import("kernel/pmm.zig");
+    _ = @import("kernel/entropy.zig");
     _ = @import("kernel/suballoc.zig");
     _ = @import("kernel/scheduler.zig");
     _ = @import("services/service_registry.zig");
@@ -10,6 +11,7 @@ test {
     _ = @import("vmm/microvm_registry.zig");
     _ = @import("vmm/virtio_blk.zig");
     _ = @import("vmm/virtio_net.zig");
+    _ = @import("vmm/virtio_rng.zig");
     _ = @import("vmm/microvm_bridge.zig");
     _ = @import("vmm/pc_platform.zig");
     _ = @import("vmm/efi_vars.zig");

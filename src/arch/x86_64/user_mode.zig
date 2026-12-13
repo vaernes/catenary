@@ -1018,6 +1018,22 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             scheduler.sleepNs(arg0);
             return 0;
         },
+        abi.SYS_GETRANDOM => {
+            const ptr = arg0;
+            const len = arg1;
+            if (ptr == 0 or len == 0 or len > 256 or !accessOk(ptr, len)) {
+                return 0xFFFFFFFF;
+            }
+            var kbuf: [256]u8 = undefined;
+            const n: usize = @intCast(len);
+            @import("../../kernel/entropy.zig").fillBytes(kbuf[0..n]);
+            const smap_active = (cpu.readCr4() & (1 << 21)) != 0;
+            if (smap_active) cpu.stac();
+            const user_dst: [*]u8 = @ptrFromInt(ptr);
+            @memcpy(user_dst[0..n], kbuf[0..n]);
+            if (smap_active) cpu.clac();
+            return len;
+        },
         abi.SYS_MMAP => {
             const sid31 = service_registry.serviceIdForCapability(token) orelse return 0;
             const pml4_31 = service_registry.getTaskBoundAddressSpace(sid31) orelse return 0;
