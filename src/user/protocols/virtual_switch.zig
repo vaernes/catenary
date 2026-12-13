@@ -575,6 +575,118 @@ pub const Switch = struct {
         return REPLY_LEN;
     }
 
+    pub const GATEWAY_MAC = [6]u8{ 0x02, 0xCA, 0xFE, 0x00, 0x00, 0x01 };
+    pub const GATEWAY_LINK_LOCAL = [16]u8{ 0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0xCA, 0xFE, 0xFF, 0xFE, 0x00, 0x00, 0x01 };
+
+    /// Intercepts ARP requests targeting the virtual gateway IPv4 address for an attached port
+    /// and returns a 42-byte Ethernet + ARP Reply pointing at `GATEWAY_MAC`.
+    pub fn tryBuildGatewayArpReply(
+        self: *const Switch,
+        source_id: PortId,
+        source_generation: AttachmentGeneration,
+        frame: []const u8,
+        out_frame: []u8,
+    ) ?usize {
+        const ARP_FRAME_LEN: usize = 42;
+        if (out_frame.len < ARP_FRAME_LEN or frame.len < ARP_FRAME_LEN) return null;
+
+        const port = self.findPortConst(source_id) orelse return null;
+        if (port.generation != source_generation or port.config.ipv4_count == 0) return null;
+        if (!std.mem.eql(u8, frame[6..12], &port.config.mac)) return null;
+        if (std.mem.readInt(u16, frame[12..14], .big) != 0x0806) return null;
+        if (std.mem.readInt(u16, frame[14..16], .big) != 1) return null; // Ethernet
+        if (std.mem.readInt(u16, frame[16..18], .big) != 0x0800) return null; // IPv4
+        if (frame[18] != 6 or frame[19] != 4) return null;
+        if (std.mem.readInt(u16, frame[20..22], .big) != 1) return null; // ARP request
+
+        const guest_ip = port.config.ipv4_addresses[0];
+        const gw_ip = [4]u8{ guest_ip[0], guest_ip[1], guest_ip[2], if (guest_ip[3] == 1) 254 else 1 };
+        if (!std.mem.eql(u8, frame[38..42], &gw_ip)) return null;
+
+        @memcpy(out_frame[0..6], frame[6..12]);
+        @memcpy(out_frame[6..12], &GATEWAY_MAC);
+        std.mem.writeInt(u16, out_frame[12..14], 0x0806, .big);
+        std.mem.writeInt(u16, out_frame[14..16], 1, .big);
+        std.mem.writeInt(u16, out_frame[16..18], 0x0800, .big);
+        out_frame[18] = 6;
+        out_frame[19] = 4;
+        std.mem.writeInt(u16, out_frame[20..22], 2, .big); // ARP reply
+        @memcpy(out_frame[22..28], &GATEWAY_MAC);
+        @memcpy(out_frame[28..32], &gw_ip);
+        @memcpy(out_frame[32..38], frame[22..28]);
+        @memcpy(out_frame[38..42], frame[28..32]);
+        return ARP_FRAME_LEN;
+    }
+
+    /// Intercepts ICMPv6 Neighbor Solicitations targeting `GATEWAY_LINK_LOCAL` and returns
+    /// an ICMPv6 Neighbor Advertisement (type 136) with Target Link-Layer Address `GATEWAY_MAC`.
+    pub fn tryBuildGatewayNdpNaReply(
+        self: *const Switch,
+        source_id: PortId,
+        source_generation: AttachmentGeneration,
+        frame: []const u8,
+        out_frame: []u8,
+    ) ?usize {
+        const ICMP_LEN: usize = 24 + 8; // NA header (24B) + TLLAO (8B) = 32B
+        const REPLY_LEN: usize = 14 + 40 + ICMP_LEN; // 86B
+        if (out_frame.len < REPLY_LEN or frame.len < 14 + 40 + 24) return null;
+
+        const port = self.findPortConst(source_id) orelse return null;
+        if (port.generation != source_generation or port.config.ipv6_count == 0) return null;
+        if (!std.mem.eql(u8, frame[6..12], &port.config.mac)) return null;
+        if (std.mem.readInt(u16, frame[12..14], .big) != 0x86DD) return null;
+
+        const ip6 = frame[14..];
+        if ((ip6[0] >> 4) != 6 or ip6[6] != 58) return null;
+        const icmp = ip6[40..];
+        if (icmp[0] != 135 or icmp[1] != 0) return null; // Neighbor Solicitation
+        if (!std.mem.eql(u8, icmp[8..24], &GATEWAY_LINK_LOCAL)) return null;
+
+        const all_nodes = [16]u8{ 0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        const zero_v6: [16]u8 = @splat(0);
+        const src_unspec = std.mem.eql(u8, ip6[8..24], &zero_v6);
+        const dst_ip6 = if (src_unspec) all_nodes else ip6[8..24].*;
+
+        @memset(out_frame[0..REPLY_LEN], 0);
+        @memcpy(out_frame[0..6], &port.config.mac);
+        @memcpy(out_frame[6..12], &GATEWAY_MAC);
+        std.mem.writeInt(u16, out_frame[12..14], 0x86DD, .big);
+
+        const out_ip6 = out_frame[14..54];
+        out_ip6[0] = 0x60;
+        std.mem.writeInt(u16, out_ip6[4..6], @intCast(ICMP_LEN), .big);
+        out_ip6[6] = 58;
+        out_ip6[7] = 255;
+        @memcpy(out_ip6[8..24], &GATEWAY_LINK_LOCAL);
+        @memcpy(out_ip6[24..40], &dst_ip6);
+
+        const out_icmp = out_frame[54 .. 54 + ICMP_LEN];
+        out_icmp[0] = 136; // Neighbor Advertisement
+        out_icmp[1] = 0;
+        out_icmp[4] = if (src_unspec) 0xA0 else 0xE0; // Router + Override (+ Solicited)
+        @memcpy(out_icmp[8..24], &GATEWAY_LINK_LOCAL);
+        out_icmp[24] = 2; // Target Link-Layer Address option
+        out_icmp[25] = 1; // Length = 8 bytes
+        @memcpy(out_icmp[26..32], &GATEWAY_MAC);
+
+        var sum: u32 = 0;
+        var i: usize = 0;
+        while (i < 16) : (i += 2) {
+            sum += (@as(u32, GATEWAY_LINK_LOCAL[i]) << 8) | GATEWAY_LINK_LOCAL[i + 1];
+            sum += (@as(u32, dst_ip6[i]) << 8) | dst_ip6[i + 1];
+        }
+        sum += @as(u32, ICMP_LEN);
+        sum += 58;
+        i = 0;
+        while (i < ICMP_LEN) : (i += 2) {
+            sum += (@as(u32, out_icmp[i]) << 8) | out_icmp[i + 1];
+        }
+        while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+        std.mem.writeInt(u16, out_icmp[2..4], @truncate(~sum), .big);
+
+        return REPLY_LEN;
+    }
+
     /// Built-in segment-isolated DNSv4 responder (UDP port 53) for bound MicroVMs.
     /// Resolves `vm<N>` and `vm<N>.catenary.local` (A and AAAA) for ports on the
     /// same segment as the requester; returns NXDOMAIN for unknown or cross-segment names.
@@ -2583,4 +2695,71 @@ test "virtual_switch stateful NAT44 enforces default-deny, translates SNAT/DNAT,
     try std.testing.expect(sw.detach(9, gen));
     try std.testing.expectEqual(@as(?Nat44IngressResult, null), nat.translateIngress(&sw, ext_ip, &reply_in, &dnat_out, 30));
     try std.testing.expectEqual(@as(usize, 0), nat.activeCount());
+}
+
+test "virtual_switch: gateway ARP responder replies for gateway IP and ignores non-gateway" {
+    var sw = Switch{};
+    const vm_mac = [6]u8{ 0x02, 0xCA, 0x00, 0x00, 0x00, 0x05 };
+    const vm_ip = [4]u8{ 10, 88, 0, 5 };
+    const gen = sw.attach(.{
+        .id = 5,
+        .segment = 1,
+        .mac = vm_mac,
+        .ipv4_addresses = .{ vm_ip, @splat(0), @splat(0), @splat(0) },
+        .ipv4_count = 1,
+    }).?;
+
+    var out: [128]u8 = undefined;
+    var arp_req: [42]u8 = @splat(0);
+    @memset(arp_req[0..6], 0xFF);
+    @memcpy(arp_req[6..12], &vm_mac);
+    std.mem.writeInt(u16, arp_req[12..14], 0x0806, .big);
+    std.mem.writeInt(u16, arp_req[14..16], 1, .big);
+    std.mem.writeInt(u16, arp_req[16..18], 0x0800, .big);
+    arp_req[18] = 6;
+    arp_req[19] = 4;
+    std.mem.writeInt(u16, arp_req[20..22], 1, .big);
+    @memcpy(arp_req[22..28], &vm_mac);
+    @memcpy(arp_req[28..32], &vm_ip);
+    @memcpy(arp_req[38..42], &[4]u8{ 10, 88, 0, 1 });
+
+    const arp_len = sw.tryBuildGatewayArpReply(5, gen, &arp_req, &out) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 42), arp_len);
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, out[20..22], .big));
+    try std.testing.expectEqualSlices(u8, &Switch.GATEWAY_MAC, out[22..28]);
+
+    @memcpy(arp_req[38..42], &[4]u8{ 10, 88, 0, 6 });
+    try std.testing.expectEqual(@as(?usize, null), sw.tryBuildGatewayArpReply(5, gen, &arp_req, &out));
+}
+
+test "virtual_switch: gateway IPv6 NDP NA responder answers solicitations for GATEWAY_LINK_LOCAL" {
+    var sw = Switch{};
+    const vm_mac = [6]u8{ 0x02, 0xCA, 0x00, 0x00, 0x00, 0x05 };
+    const vm_ip6 = [16]u8{ 0xFD, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5 };
+    const gen = sw.attach(.{
+        .id = 5,
+        .segment = 1,
+        .mac = vm_mac,
+        .ipv6_addresses = .{ vm_ip6, @splat(0), @splat(0), @splat(0) },
+        .ipv6_count = 1,
+    }).?;
+
+    var out: [128]u8 = undefined;
+    var ns: [14 + 40 + 24]u8 = @splat(0);
+    @memcpy(ns[0..6], &Switch.GATEWAY_MAC);
+    @memcpy(ns[6..12], &vm_mac);
+    std.mem.writeInt(u16, ns[12..14], 0x86DD, .big);
+    ns[14] = 0x60;
+    std.mem.writeInt(u16, ns[18..20], 24, .big);
+    ns[20] = 58;
+    ns[21] = 255;
+    @memcpy(ns[22..38], &vm_ip6);
+    @memcpy(ns[38..54], &Switch.GATEWAY_LINK_LOCAL);
+    ns[54] = 135;
+    @memcpy(ns[62..78], &Switch.GATEWAY_LINK_LOCAL);
+
+    const na_len = sw.tryBuildGatewayNdpNaReply(5, gen, &ns, &out) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 86), na_len);
+    try std.testing.expectEqual(@as(u8, 136), out[54]);
+    try std.testing.expectEqualSlices(u8, &Switch.GATEWAY_MAC, out[80..86]);
 }

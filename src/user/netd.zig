@@ -1043,6 +1043,8 @@ fn handleGuestFrame(page_hdr: *align(1) const lib.PageHeader, frame: []const u8)
     };
     const maybe_reply_len = g_virtual_switch.tryBuildDhcpv4Reply(vmid, generation, frame, &bootstrap_reply) orelse
         g_virtual_switch.tryBuildSlaacRaReply(vmid, generation, frame, &bootstrap_reply) orelse
+        g_virtual_switch.tryBuildGatewayArpReply(vmid, generation, frame, &bootstrap_reply) orelse
+        g_virtual_switch.tryBuildGatewayNdpNaReply(vmid, generation, frame, &bootstrap_reply) orelse
         g_virtual_switch.tryBuildDnsReply(vmid, generation, frame, &bootstrap_reply);
     if (maybe_reply_len) |reply_len| {
         releaseSwitchLock();
