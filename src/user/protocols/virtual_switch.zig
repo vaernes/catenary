@@ -2256,3 +2256,331 @@ test "virtual_switch built-in ICMPv6 SLAAC RA and segment-isolated DNS A/AAAA re
     try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, reply[42 + 2 .. 42 + 4], .big) & 0x000F);
     try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, reply[42 + 6 .. 42 + 8], .big));
 }
+
+// ---------------------------------------------------------------------------
+// Policy-Enforced Stateful NAT44 Gateway (External Uplink Translation)
+// ---------------------------------------------------------------------------
+
+pub const MAX_NAT44_ENTRIES: usize = 64;
+
+pub const Nat44Entry = struct {
+    active: bool = false,
+    vmid: PortId = 0,
+    generation: AttachmentGeneration = 0,
+    proto: u8 = 0,
+    int_mac: [6]u8 = @splat(0),
+    int_ip: [4]u8 = @splat(0),
+    int_port: u16 = 0,
+    ext_port: u16 = 0,
+    remote_ip: [4]u8 = @splat(0),
+    remote_port: u16 = 0,
+    last_used_tick: u64 = 0,
+};
+
+pub const Nat44IngressResult = struct {
+    vmid: PortId,
+    len: usize,
+};
+
+fn computeIpv4Checksum(hdr: []const u8) u16 {
+    var sum: u32 = 0;
+    var i: usize = 0;
+    while (i + 1 < hdr.len) : (i += 2) {
+        if (i == 10) continue; // skip checksum field
+        sum += (@as(u32, hdr[i]) << 8) | hdr[i + 1];
+    }
+    while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+    return @truncate(~sum);
+}
+
+fn computeIpv4TransportChecksum(src_ip: [4]u8, dst_ip: [4]u8, proto: u8, payload: []const u8, csum_off: usize) u16 {
+    var sum: u32 = 0;
+    sum += (@as(u32, src_ip[0]) << 8) | src_ip[1];
+    sum += (@as(u32, src_ip[2]) << 8) | src_ip[3];
+    sum += (@as(u32, dst_ip[0]) << 8) | dst_ip[1];
+    sum += (@as(u32, dst_ip[2]) << 8) | dst_ip[3];
+    sum += @as(u32, proto);
+    sum += @as(u32, @intCast(payload.len));
+
+    var i: usize = 0;
+    while (i + 1 < payload.len) : (i += 2) {
+        if (i == csum_off) continue;
+        sum += (@as(u32, payload[i]) << 8) | payload[i + 1];
+    }
+    if ((payload.len & 1) != 0) {
+        sum += @as(u32, payload[payload.len - 1]) << 8;
+    }
+    while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+    const res: u16 = @truncate(~sum);
+    if (proto == 17 and res == 0) return 0xFFFF;
+    return res;
+}
+
+pub const Nat44Table = struct {
+    entries: [MAX_NAT44_ENTRIES]Nat44Entry = @splat(.{}),
+    next_port: u16 = 40000,
+
+    pub fn revokeVm(self: *Nat44Table, vmid: PortId) void {
+        for (&self.entries) |*e| {
+            if (e.active and e.vmid == vmid) e.* = .{};
+        }
+    }
+
+    pub fn activeCount(self: *const Nat44Table) usize {
+        var n: usize = 0;
+        for (self.entries) |e| {
+            if (e.active) n += 1;
+        }
+        return n;
+    }
+
+    fn allocPort(self: *Nat44Table, proto: u8) u16 {
+        var attempts: usize = 0;
+        while (attempts < 20000) : (attempts += 1) {
+            const candidate = self.next_port;
+            self.next_port = if (self.next_port >= 59999) 40000 else self.next_port + 1;
+            var in_use = false;
+            for (self.entries) |e| {
+                if (e.active and e.proto == proto and e.ext_port == candidate) {
+                    in_use = true;
+                    break;
+                }
+            }
+            if (!in_use) return candidate;
+        }
+        return self.next_port;
+    }
+
+    /// Policy-gated egress SNAT: only translates IPv4 UDP/TCP frames that pass
+    /// `sw.validateEgressForOverlay()` (default-deny enforced).
+    pub fn translateEgress(
+        self: *Nat44Table,
+        sw: *const Switch,
+        vmid: PortId,
+        generation: AttachmentGeneration,
+        ext_mac: [6]u8,
+        ext_ip: [4]u8,
+        gw_mac: [6]u8,
+        frame: []const u8,
+        out_frame: []u8,
+        now_tick: u64,
+    ) ?usize {
+        if (frame.len < 14 + 20 + 8 or frame.len > out_frame.len) return null;
+        const allow = switch (sw.validateEgressForOverlay(vmid, generation, frame)) {
+            .allow => |a| a,
+            .deny => return null,
+        };
+        if (allow.is_bootstrap or allow.ip_version != 4) return null;
+        if (allow.protocol != 6 and allow.protocol != 17) return null;
+
+        const ip = frame[14..];
+        const ihl = @as(usize, ip[0] & 0x0F) * 4;
+        const total_len: usize = std.mem.readInt(u16, ip[2..4], .big);
+        if (ihl < 20 or total_len < ihl + 8 or 14 + total_len > frame.len) return null;
+        if (ip[8] <= 1) return null; // TTL expired
+        const min_l4: usize = if (allow.protocol == 6) 20 else 8;
+        if (total_len < ihl + min_l4) return null;
+
+        const int_ip = ip[12..16].*;
+        const remote_ip = ip[16..20].*;
+        if (remote_ip[0] == 255 or (remote_ip[0] >= 224 and remote_ip[0] <= 239)) return null;
+        const l4 = ip[ihl..total_len];
+        const int_port = std.mem.readInt(u16, l4[0..2], .big);
+        const remote_port = std.mem.readInt(u16, l4[2..4], .big);
+        if (int_port == 0 or remote_port == 0) return null;
+
+        // Find existing mapping or allocate/evict oldest
+        var slot_idx: ?usize = null;
+        var oldest_idx: usize = 0;
+        var oldest_tick: u64 = std.math.maxInt(u64);
+        for (&self.entries, 0..) |*e, idx| {
+            if (e.active) {
+                if (e.vmid == vmid and e.generation == generation and e.proto == allow.protocol and
+                    std.mem.eql(u8, &e.int_ip, &int_ip) and e.int_port == int_port and
+                    std.mem.eql(u8, &e.remote_ip, &remote_ip) and e.remote_port == remote_port)
+                {
+                    e.last_used_tick = now_tick;
+                    slot_idx = idx;
+                    break;
+                }
+                if (e.last_used_tick < oldest_tick) {
+                    oldest_tick = e.last_used_tick;
+                    oldest_idx = idx;
+                }
+            } else if (slot_idx == null) {
+                slot_idx = idx;
+            }
+        }
+        const chosen = slot_idx orelse oldest_idx;
+        if (!self.entries[chosen].active or self.entries[chosen].vmid != vmid or self.entries[chosen].int_port != int_port or
+            self.entries[chosen].proto != allow.protocol or !std.mem.eql(u8, &self.entries[chosen].remote_ip, &remote_ip) or
+            self.entries[chosen].remote_port != remote_port)
+        {
+            self.entries[chosen] = .{
+                .active = true,
+                .vmid = vmid,
+                .generation = generation,
+                .proto = allow.protocol,
+                .int_mac = frame[6..12].*,
+                .int_ip = int_ip,
+                .int_port = int_port,
+                .ext_port = self.allocPort(allow.protocol),
+                .remote_ip = remote_ip,
+                .remote_port = remote_port,
+                .last_used_tick = now_tick,
+            };
+        }
+        const ext_port = self.entries[chosen].ext_port;
+
+        @memcpy(out_frame[0..frame.len], frame);
+        @memcpy(out_frame[0..6], &gw_mac);
+        @memcpy(out_frame[6..12], &ext_mac);
+        out_frame[14 + 8] = ip[8] - 1; // decrement TTL
+        @memcpy(out_frame[14 + 12 .. 14 + 16], &ext_ip);
+        std.mem.writeInt(u16, out_frame[14 + 10 .. 14 + 12], computeIpv4Checksum(out_frame[14 .. 14 + ihl]), .big);
+
+        const out_l4 = out_frame[14 + ihl .. 14 + total_len];
+        std.mem.writeInt(u16, out_l4[0..2], ext_port, .big);
+        const csum_off: usize = if (allow.protocol == 6) 16 else 6;
+        const l4_csum = computeIpv4TransportChecksum(ext_ip, remote_ip, allow.protocol, out_l4, csum_off);
+        std.mem.writeInt(u16, out_l4[csum_off..][0..2], l4_csum, .big);
+
+        return frame.len;
+    }
+
+    /// Stateful return DNAT for external IPv4 UDP/TCP replies matching an active NAT44 flow.
+    pub fn translateIngress(
+        self: *Nat44Table,
+        sw: *const Switch,
+        ext_ip: [4]u8,
+        frame: []const u8,
+        out_frame: []u8,
+        now_tick: u64,
+    ) ?Nat44IngressResult {
+        if (frame.len < 14 + 20 + 8 or frame.len > out_frame.len) return null;
+        if (std.mem.readInt(u16, frame[12..14], .big) != 0x0800) return null;
+        const ip = frame[14..];
+        const ihl = @as(usize, ip[0] & 0x0F) * 4;
+        const total_len: usize = std.mem.readInt(u16, ip[2..4], .big);
+        if ((ip[0] >> 4) != 4 or ihl < 20 or total_len < ihl + 8 or 14 + total_len > frame.len) return null;
+        const proto = ip[9];
+        if (proto != 6 and proto != 17) return null;
+        const min_l4: usize = if (proto == 6) 20 else 8;
+        if (total_len < ihl + min_l4) return null;
+        if (!std.mem.eql(u8, ip[16..20], &ext_ip)) return null;
+
+        const remote_ip = ip[12..16].*;
+        const l4 = ip[ihl..total_len];
+        const remote_port = std.mem.readInt(u16, l4[0..2], .big);
+        const dst_port = std.mem.readInt(u16, l4[2..4], .big);
+
+        for (&self.entries) |*e| {
+            if (!e.active or e.proto != proto or e.ext_port != dst_port) continue;
+            if (!std.mem.eql(u8, &e.remote_ip, &remote_ip) or e.remote_port != remote_port) continue;
+            if (sw.currentGeneration(e.vmid) != e.generation) {
+                e.* = .{};
+                return null;
+            }
+            e.last_used_tick = now_tick;
+
+            const gw_mac = [6]u8{ 0x02, 0xCA, 0xFE, 0x00, 0x00, 0x01 };
+            @memcpy(out_frame[0..frame.len], frame);
+            @memcpy(out_frame[0..6], &e.int_mac);
+            @memcpy(out_frame[6..12], &gw_mac);
+            if (out_frame[14 + 8] > 1) out_frame[14 + 8] -= 1;
+            @memcpy(out_frame[14 + 16 .. 14 + 20], &e.int_ip);
+            std.mem.writeInt(u16, out_frame[14 + 10 .. 14 + 12], computeIpv4Checksum(out_frame[14 .. 14 + ihl]), .big);
+
+            const out_l4 = out_frame[14 + ihl .. 14 + total_len];
+            std.mem.writeInt(u16, out_l4[2..4], e.int_port, .big);
+            const csum_off: usize = if (proto == 6) 16 else 6;
+            const l4_csum = computeIpv4TransportChecksum(remote_ip, e.int_ip, proto, out_l4, csum_off);
+            std.mem.writeInt(u16, out_l4[csum_off..][0..2], l4_csum, .big);
+
+            return .{ .vmid = e.vmid, .len = frame.len };
+        }
+        return null;
+    }
+};
+
+test "virtual_switch stateful NAT44 enforces default-deny, translates SNAT/DNAT, and revokes on detach" {
+    var sw = Switch{};
+    var nat = Nat44Table{};
+    const vm_mac = [6]u8{ 0x02, 0xCA, 0x00, 0x00, 0x00, 0x09 };
+    const vm_ip = [4]u8{ 10, 77, 0, 9 };
+    const ext_mac = [6]u8{ 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+    const ext_ip = [4]u8{ 10, 0, 2, 15 };
+    const gw_mac = [6]u8{ 0x52, 0x55, 0x0A, 0x00, 0x02, 0x02 };
+    const remote_ip = [4]u8{ 1, 1, 1, 1 };
+
+    var cfg = PortConfig{ .id = 9, .segment = 1, .mac = vm_mac, .ipv4_count = 1 };
+    cfg.ipv4_addresses[0] = vm_ip;
+    const gen = sw.attach(cfg) orelse return error.TestUnexpectedResult;
+
+    // Build guest UDP frame to 1.1.1.1:5353
+    var egress_in: [14 + 20 + 8 + 4]u8 = @splat(0);
+    @memcpy(egress_in[0..6], &[_]u8{ 0x02, 0xCA, 0xFE, 0x00, 0x00, 0x01 });
+    @memcpy(egress_in[6..12], &vm_mac);
+    std.mem.writeInt(u16, egress_in[12..14], 0x0800, .big);
+    egress_in[14] = 0x45;
+    std.mem.writeInt(u16, egress_in[16..18], 20 + 8 + 4, .big);
+    egress_in[22] = 64; // TTL
+    egress_in[23] = 17; // UDP
+    @memcpy(egress_in[26..30], &vm_ip);
+    @memcpy(egress_in[30..34], &remote_ip);
+    std.mem.writeInt(u16, egress_in[34..36], 12345, .big);
+    std.mem.writeInt(u16, egress_in[36..38], 5353, .big);
+    std.mem.writeInt(u16, egress_in[38..40], 12, .big);
+    @memcpy(egress_in[42..46], "PING");
+
+    var nat_out: [128]u8 = undefined;
+    // Default-deny: must reject before explicit egress rule exists
+    try std.testing.expectEqual(@as(?usize, null), nat.translateEgress(&sw, 9, gen, ext_mac, ext_ip, gw_mac, &egress_in, &nat_out, 1));
+
+    // Allow egress UDP to 1.1.1.1:5353
+    var remote_wide: [16]u8 = @splat(0);
+    @memcpy(remote_wide[0..4], &remote_ip);
+    _ = try sw.addRule(9, gen, sw.policyRevision(9, gen).?, .egress, .{
+        .ip_version = .ipv4,
+        .protocol = 17,
+        .destination = remote_wide,
+        .destination_port_first = 5353,
+        .destination_port_last = 5353,
+    });
+
+    const snat_len = nat.translateEgress(&sw, 9, gen, ext_mac, ext_ip, gw_mac, &egress_in, &nat_out, 10) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(egress_in.len, snat_len);
+    try std.testing.expectEqualSlices(u8, &ext_ip, nat_out[26..30]);
+    try std.testing.expectEqual(@as(u8, 63), nat_out[22]); // TTL decremented
+    const mapped_port = std.mem.readInt(u16, nat_out[34..36], .big);
+    try std.testing.expect(mapped_port >= 40000);
+
+    // Build external reply from 1.1.1.1:5353 -> 10.0.2.15:mapped_port
+    var reply_in: [14 + 20 + 8 + 4]u8 = @splat(0);
+    @memcpy(reply_in[0..6], &ext_mac);
+    @memcpy(reply_in[6..12], &gw_mac);
+    std.mem.writeInt(u16, reply_in[12..14], 0x0800, .big);
+    reply_in[14] = 0x45;
+    std.mem.writeInt(u16, reply_in[16..18], 20 + 8 + 4, .big);
+    reply_in[22] = 55;
+    reply_in[23] = 17;
+    @memcpy(reply_in[26..30], &remote_ip);
+    @memcpy(reply_in[30..34], &ext_ip);
+    std.mem.writeInt(u16, reply_in[34..36], 5353, .big);
+    std.mem.writeInt(u16, reply_in[36..38], mapped_port, .big);
+    std.mem.writeInt(u16, reply_in[38..40], 12, .big);
+    @memcpy(reply_in[42..46], "PONG");
+
+    var dnat_out: [128]u8 = undefined;
+    const dnat = nat.translateIngress(&sw, ext_ip, &reply_in, &dnat_out, 20) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(PortId, 9), dnat.vmid);
+    try std.testing.expectEqualSlices(u8, &vm_mac, dnat_out[0..6]);
+    try std.testing.expectEqualSlices(u8, &vm_ip, dnat_out[30..34]);
+    try std.testing.expectEqual(@as(u16, 12345), std.mem.readInt(u16, dnat_out[36..38], .big));
+    try std.testing.expectEqualStrings("PONG", dnat_out[42..46]);
+
+    // Detach VM -> stale generation invalidates NAT44 flow automatically
+    try std.testing.expect(sw.detach(9, gen));
+    try std.testing.expectEqual(@as(?Nat44IngressResult, null), nat.translateIngress(&sw, ext_ip, &reply_in, &dnat_out, 30));
+    try std.testing.expectEqual(@as(usize, 0), nat.activeCount());
+}

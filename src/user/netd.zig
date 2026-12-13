@@ -890,6 +890,7 @@ fn handleSwitchConfig(
             const request: *align(1) const netd_proto.SwitchPortDetachPayload = @ptrFromInt(payload_va);
             acquireSwitchLock();
             const detached = g_virtual_switch.detach(request.vmid, request.generation);
+            if (detached) g_nat44.revokeVm(request.vmid);
             releaseSwitchLock();
             if (detached) {
                 acquireOverlayLock();
@@ -1020,6 +1021,9 @@ fn handleSwitchConfig(
 }
 
 var g_vswitch_log_counts: [virtual_switch.DROP_REASON_COUNT + 2]u32 = @splat(0);
+var g_nat44: virtual_switch.Nat44Table = .{};
+var g_nat44_ticks: u64 = 0;
+const GATEWAY_MAC: [6]u8 = .{ 0x52, 0x55, 0x0A, 0x00, 0x02, 0x02 };
 
 /// Bounded switch audit trail: the first 16 events of each kind, then only
 /// power-of-two occurrences, so a noisy guest cannot flood the console.
@@ -1083,6 +1087,18 @@ fn handleGuestFrame(page_hdr: *align(1) const lib.PageHeader, frame: []const u8)
                     if (g_overlay_guest_encap <= 8 or std.math.isPowerOfTwo(g_overlay_guest_encap)) {
                         lib.serialWrite("netd: guest frame encapsulated onto cross-node overlay\n");
                     }
+                    return;
+                }
+            }
+            // Policy-authorized IPv4 UDP/TCP egress with no local/overlay destination -> NAT44 external uplink
+            if (!allow.is_bootstrap and allow.ip_version == 4 and (allow.protocol == 6 or allow.protocol == 17) and frame.len <= 1514) {
+                var nat_buf: [1514]u8 = undefined;
+                acquireSwitchLock();
+                g_nat44_ticks +%= 1;
+                const maybe_nat_len = g_nat44.translateEgress(&g_virtual_switch, vmid, generation, g_our_mac, OUR_IPV4, GATEWAY_MAC, frame, &nat_buf, g_nat44_ticks);
+                releaseSwitchLock();
+                if (maybe_nat_len) |nat_len| {
+                    txFrame(nat_buf[0..nat_len]);
                     return;
                 }
             }
@@ -2579,6 +2595,17 @@ fn handleFrame(frame_va: u64, frame_len: u32, token: u64) void {
         }
         return;
     } else if (ethertype == 0x0800) {
+        if (frame_len <= 1514) {
+            var nat_in_buf: [1514]u8 = undefined;
+            acquireSwitchLock();
+            g_nat44_ticks +%= 1;
+            const maybe_dnat = g_nat44.translateIngress(&g_virtual_switch, OUR_IPV4, f[0..frame_len], &nat_in_buf, g_nat44_ticks);
+            releaseSwitchLock();
+            if (maybe_dnat) |dnat| {
+                sendGuestFrameToMicrovm(dnat.vmid, nat_in_buf[0..dnat.len]);
+                return;
+            }
+        }
         handleIpv4TcpFrame(f[0..frame_len], frame_len);
         return;
     }
