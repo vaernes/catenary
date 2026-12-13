@@ -21,6 +21,7 @@ test {
     _ = @import("user/protocols/virtual_switch.zig");
     _ = @import("user/protocols/tcp.zig");
     _ = @import("user/protocols/netd_protocol.zig");
+    _ = @import("user/protocols/storaged_protocol.zig");
     _ = @import("user/protocols/partition_metadata.zig");
     _ = @import("user/protocols/clusterd_protocol.zig");
     _ = @import("user/protocols/span_weave.zig");

@@ -367,6 +367,7 @@ const IO_CQ_VA: u64 = DMA_BASE_VA + 3 * PAGE_SIZE;
 const DATA_BUF_VA: u64 = DMA_BASE_VA + 4 * PAGE_SIZE;
 const DIPC_SCRATCH_VA: u64 = DMA_BASE_VA + 5 * PAGE_SIZE;
 const SW_DMA_VA: u64 = DMA_BASE_VA + 6 * PAGE_SIZE;
+const PRP_LIST_VA: u64 = DMA_BASE_VA + 8 * PAGE_SIZE;
 
 var g_token: u64 = 0;
 var g_adm_sq_phys: u64 = 0;
@@ -376,6 +377,7 @@ var g_io_cq_phys: u64 = 0;
 var g_data_buf_phys: u64 = 0;
 var g_dipc_scratch_phys: u64 = 0;
 var g_sw_dma_phys: u64 = 0;
+var g_prp_list_phys: u64 = 0;
 var g_sw_keyring: span_weave_crypto.VolumeKeyring = .{};
 
 const SW_SECTOR_MAGIC: [4]u8 = .{ 'C', 'S', 'W', '1' };
@@ -759,7 +761,17 @@ fn doFlush() u16 {
     });
 }
 
+fn buildIoPrp(prp1: u64, nlb: u32) ?storage_protocol.NvmePrpPair {
+    const byte_len: u64 = @as(u64, nlb) * SECTOR_SIZE;
+    const prp_buf: ?[]u64 = if (g_prp_list_phys != 0)
+        lib.ptrFrom([*]u64, PRP_LIST_VA)[0 .. PAGE_SIZE / @sizeOf(u64)]
+    else
+        null;
+    return storage_protocol.buildNvmePrp(prp1, byte_len, g_prp_list_phys, prp_buf);
+}
+
 fn doRead(slba: u64, nlb: u32, prp1: u64) u16 {
+    const prp = buildIoPrp(prp1, nlb) orelse return 0xFFFF;
     const cid = nextCmdId();
     return submitIO(NvmeSqe{
         .cdw0 = makeCdw0(NVM_READ, cid),
@@ -768,10 +780,10 @@ fn doRead(slba: u64, nlb: u32, prp1: u64) u16 {
         .cdw3 = 0,
         .mptr_lo = 0,
         .mptr_hi = 0,
-        .prp1_lo = @truncate(prp1),
-        .prp1_hi = @truncate(prp1 >> 32),
-        .prp2_lo = 0,
-        .prp2_hi = 0,
+        .prp1_lo = @truncate(prp.prp1),
+        .prp1_hi = @truncate(prp.prp1 >> 32),
+        .prp2_lo = @truncate(prp.prp2),
+        .prp2_hi = @truncate(prp.prp2 >> 32),
         .cdw10 = @truncate(slba),
         .cdw11 = @truncate(slba >> 32),
         .cdw12 = nlb - 1, // NLB is zero-based
@@ -782,6 +794,7 @@ fn doRead(slba: u64, nlb: u32, prp1: u64) u16 {
 }
 
 fn doWrite(slba: u64, nlb: u32, prp1: u64) u16 {
+    const prp = buildIoPrp(prp1, nlb) orelse return 0xFFFF;
     const cid = nextCmdId();
     return submitIO(NvmeSqe{
         .cdw0 = makeCdw0(NVM_WRITE, cid),
@@ -790,10 +803,10 @@ fn doWrite(slba: u64, nlb: u32, prp1: u64) u16 {
         .cdw3 = 0,
         .mptr_lo = 0,
         .mptr_hi = 0,
-        .prp1_lo = @truncate(prp1),
-        .prp1_hi = @truncate(prp1 >> 32),
-        .prp2_lo = 0,
-        .prp2_hi = 0,
+        .prp1_lo = @truncate(prp.prp1),
+        .prp1_hi = @truncate(prp.prp1 >> 32),
+        .prp2_lo = @truncate(prp.prp2),
+        .prp2_hi = @truncate(prp.prp2 >> 32),
         .cdw10 = @truncate(slba),
         .cdw11 = @truncate(slba >> 32),
         .cdw12 = nlb - 1,
@@ -972,9 +985,10 @@ pub export fn umain() noreturn {
     g_data_buf_phys = lib.syscall(SYS_ALLOC_DMA, 1, 4, g_token);
     g_dipc_scratch_phys = lib.syscall(SYS_ALLOC_DMA, 1, 5, g_token);
     g_sw_dma_phys = lib.syscall(SYS_ALLOC_DMA, 1, 6, g_token);
+    g_prp_list_phys = lib.syscall(SYS_ALLOC_DMA, 1, 8, g_token);
     if (g_adm_sq_phys == 0 or g_adm_cq_phys == 0 or g_io_sq_phys == 0 or
         g_io_cq_phys == 0 or g_data_buf_phys == 0 or g_dipc_scratch_phys == 0 or
-        g_sw_dma_phys == 0)
+        g_sw_dma_phys == 0 or g_prp_list_phys == 0)
     {
         lib.serialWrite("storaged: DMA alloc failed\n");
         while (true) lib.cpuRelax();
@@ -984,6 +998,7 @@ pub export fn umain() noreturn {
     @memset(lib.ptrFrom([*]u8, ADM_CQ_VA)[0..PAGE_SIZE], 0);
     @memset(lib.ptrFrom([*]u8, IO_SQ_VA)[0..PAGE_SIZE], 0);
     @memset(lib.ptrFrom([*]u8, IO_CQ_VA)[0..PAGE_SIZE], 0);
+    @memset(lib.ptrFrom([*]u8, PRP_LIST_VA)[0..PAGE_SIZE], 0);
 
     // ----- Disable + reset controller -----
     nvmeW32(NVME_REG_CC, nvmeR32(NVME_REG_CC) & ~NVME_CC_EN);

@@ -3021,6 +3021,28 @@ fn tryInjectTimerIrq() void {
     const active_vmid = if (core_id < smp.MAX_CPUS) current_instance_per_cpu[core_id] else current_instance_id;
     const maybe_inst = if (active_vmid) |id| microvm_registry.findMutable(id) else null;
 
+    // Drain any queued external device IRQs (Virtio-Blk, Virtio-Net, etc.) that arrived
+    // while IF=0, during an interrupt shadow, or on another host CPU.
+    if (active_vmid) |id| {
+        if (hasPendingExtIrq(id)) {
+            if (guest_interruptible) {
+                if (popPendingExtIrq(id)) |vec| {
+                    _ = vmwrite(VMCS_VM_ENTRY_INTR_INFO, @as(u64, vec) | (VM_ENTRY_INTR_TYPE_EXTERNAL << 8) | (1 << 31));
+                    if (hasPendingExtIrq(id)) {
+                        if (vmread(VMCS_CTRL_CPU_BASED)) |proc| {
+                            _ = vmwrite(VMCS_CTRL_CPU_BASED, proc | PRIMARY_CTL_INTERRUPT_WINDOW);
+                        }
+                    }
+                    return;
+                }
+            } else {
+                const proc = vmread(VMCS_CTRL_CPU_BASED) orelse return;
+                _ = vmwrite(VMCS_CTRL_CPU_BASED, proc | PRIMARY_CTL_INTERRUPT_WINDOW);
+                return;
+            }
+        }
+    }
+
     const irq4_pending: bool = if (active_vmid) |id|
         microvm_registry.consoleUartInterruptPending(id, guest_interruptible)
     else
@@ -3297,15 +3319,26 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
         VMEXIT_REASON_EXTERNAL_INTERRUPT => {
             // An external host interrupt fired while the guest was running.
             // Because EXIT_CTL_ACK_INTERRUPT is set, the CPU already acknowledged
-            // the vector at the PIC on VM-exit; dispatch IRQ1 (0x21) to the keyboard
-            // bridge so the 8042 buffer is drained before EOI, or ACK IRQ0 (0x20).
+            // the vector at the PIC/LAPIC on VM-exit; dispatch and EOI the exact
+            // controller so neither LAPIC ISR nor PIC ISR ever wedges.
             const intr_info = vmread(VMCS_VM_EXIT_INTERRUPTION_INFO) orelse 0;
             const vec = @as(u8, @truncate(intr_info & 0xFF));
             if (vec == 0x21) {
                 const kbd = @import("keyboard.zig");
                 kbd.catenary_keyboardInterruptBridge();
+            } else if (vec == smp.TLB_SHOOTDOWN_VECTOR) {
+                smp.catenary_tlbShootdownBridge();
+                return true;
+            } else if (vec == smp.LAPIC_TIMER_VECTOR) {
+                smp.lapicEoi();
+            } else if (vec >= 0x40 and vec < 0x50) {
+                const irq_broker = @import("irq_broker.zig");
+                irq_broker.catenary_brokerIrqDispatch(@as(u64, vec - 0x40));
             } else {
                 cpu.outb(0x20, 0x20); // EOI to PIC master
+                if (vec >= 0x28 and vec < 0x30) {
+                    cpu.outb(0xA0, 0x20); // EOI to PIC slave
+                }
             }
             if (build_options.services_active) {
                 const scheduler = @import("../../kernel/scheduler.zig");
@@ -3785,9 +3818,53 @@ fn vmexitStub() callconv(.naked) noreturn {
     );
 }
 
+var pending_ext_irqs: [microvm_registry.TARGET_INSTANCES][4]u64 = @splat(@splat(0));
+
+fn vmIrqSlot(vmid: u32) ?usize {
+    if (vmid == 0 or vmid > microvm_registry.TARGET_INSTANCES) return null;
+    return @as(usize, vmid - 1);
+}
+
+pub fn queuePendingExtIrq(vmid: u32, vector: u8) void {
+    if (vector < 32) return;
+    const slot = vmIrqSlot(vmid) orelse return;
+    const word = @as(usize, vector >> 6);
+    const bit = @as(u64, 1) << @as(u6, @intCast(vector & 63));
+    _ = @atomicRmw(u64, &pending_ext_irqs[slot][word], .Or, bit, .seq_cst);
+}
+
+pub fn hasPendingExtIrq(vmid: u32) bool {
+    const slot = vmIrqSlot(vmid) orelse return false;
+    for (0..4) |w| {
+        if (@atomicLoad(u64, &pending_ext_irqs[slot][w], .seq_cst) != 0) return true;
+    }
+    return false;
+}
+
+pub fn popPendingExtIrq(vmid: u32) ?u8 {
+    const slot = vmIrqSlot(vmid) orelse return null;
+    for (0..4) |w| {
+        while (true) {
+            const mask = @atomicLoad(u64, &pending_ext_irqs[slot][w], .seq_cst);
+            if (mask == 0) break;
+            const bit_idx: u6 = @intCast(@ctz(mask));
+            const bit = @as(u64, 1) << bit_idx;
+            if (@cmpxchgWeak(u64, &pending_ext_irqs[slot][w], mask, mask & ~bit, .seq_cst, .seq_cst) == null) {
+                return @as(u8, @intCast(w * 64 + bit_idx));
+            }
+        }
+    }
+    return null;
+}
+
+pub fn clearPendingExtIrqs(vmid: u32) void {
+    const slot = vmIrqSlot(vmid) orelse return;
+    for (0..4) |w| {
+        @atomicStore(u64, &pending_ext_irqs[slot][w], 0, .seq_cst);
+    }
+}
+
 pub fn injectGuestInterrupt(vmid: u32, irq_or_vector: u8) void {
-    const active = getCurrentInstanceId() orelse return;
-    if (active != vmid) return;
     const maybe_inst = microvm_registry.findMutable(vmid);
     const vector: u8 = if (irq_or_vector < 8) blk: {
         const imr = if (maybe_inst) |inst| inst.devices.pic.master_imr else pic_master_imr;
@@ -3802,9 +3879,30 @@ pub fn injectGuestInterrupt(vmid: u32, irq_or_vector: u8) void {
         break :blk base +% (irq_or_vector - 8);
     } else irq_or_vector;
     if (vector < 32) return;
-    const interruptibility = vmread(VMCS_GUEST_INTERRUPTIBILITY) orelse return;
-    const rflags = vmread(VMCS_GUEST_RFLAGS) orelse return;
-    if ((rflags & (1 << 9)) == 0 or (interruptibility & 0x3) != 0) return;
+
+    const active = getCurrentInstanceId();
+    if (active == null or active.? != vmid) {
+        queuePendingExtIrq(vmid, vector);
+        return;
+    }
+
+    const interruptibility = vmread(VMCS_GUEST_INTERRUPTIBILITY) orelse {
+        queuePendingExtIrq(vmid, vector);
+        return;
+    };
+    const rflags = vmread(VMCS_GUEST_RFLAGS) orelse {
+        queuePendingExtIrq(vmid, vector);
+        return;
+    };
+    const existing_intr = vmread(VMCS_VM_ENTRY_INTR_INFO) orelse 0;
+    const intr_slot_busy = (existing_intr & (@as(u64, 1) << 31)) != 0;
+    if ((rflags & (1 << 9)) == 0 or (interruptibility & 0x3) != 0 or intr_slot_busy) {
+        queuePendingExtIrq(vmid, vector);
+        if (vmread(VMCS_CTRL_CPU_BASED)) |proc| {
+            _ = vmwrite(VMCS_CTRL_CPU_BASED, proc | PRIMARY_CTL_INTERRUPT_WINDOW);
+        }
+        return;
+    }
     const entry_info: u64 = @as(u64, vector) | (VM_ENTRY_INTR_TYPE_EXTERNAL << 8) | (1 << 31);
     _ = vmwrite(VMCS_VM_ENTRY_INTR_INFO, entry_info);
 }
@@ -4280,6 +4378,7 @@ pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
         }
     }
 
+    clearPendingExtIrqs(instance.instance_id);
     microvm_bridge.clearInflightBlkForVm(instance.instance_id);
 
     if (instance.ept_pml4_phys) |root_phys| {
@@ -4396,4 +4495,34 @@ test "VM resource reclamation zeroes and frees EPT tables, guest leaves, and VMC
     try std.testing.expectEqualSlices(u8, &zero_page, page0_slice);
     try std.testing.expectEqualSlices(u8, &zero_page, page1_slice);
     try std.testing.expect(microvm_registry.delete(vmid));
+}
+
+test "vmx pending external IRQ bitmap queues per-VM vectors and ignores exception vectors" {
+    clearPendingExtIrqs(1);
+    clearPendingExtIrqs(2);
+
+    // Exception vectors (< 32) must be ignored
+    queuePendingExtIrq(1, 0);
+    queuePendingExtIrq(1, 31);
+    try std.testing.expect(!hasPendingExtIrq(1));
+
+    // Queue multiple vectors across different 64-bit bitmap words on VM 1 and VM 2
+    queuePendingExtIrq(1, 46); // IRQ 14 (Virtio-Blk)
+    queuePendingExtIrq(1, 43); // IRQ 11 (Virtio-Net)
+    queuePendingExtIrq(1, 200); // High MSI vector
+    queuePendingExtIrq(2, 50);
+
+    try std.testing.expect(hasPendingExtIrq(1));
+    try std.testing.expect(hasPendingExtIrq(2));
+
+    // Pop drains in ascending vector order without affecting VM 2
+    try std.testing.expectEqual(@as(?u8, 43), popPendingExtIrq(1));
+    try std.testing.expectEqual(@as(?u8, 46), popPendingExtIrq(1));
+    try std.testing.expectEqual(@as(?u8, 200), popPendingExtIrq(1));
+    try std.testing.expectEqual(@as(?u8, null), popPendingExtIrq(1));
+    try std.testing.expect(!hasPendingExtIrq(1));
+
+    // VM 2 remains unaffected until cleared
+    try std.testing.expectEqual(@as(?u8, 50), popPendingExtIrq(2));
+    try std.testing.expect(!hasPendingExtIrq(2));
 }
