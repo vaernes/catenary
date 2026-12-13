@@ -141,6 +141,14 @@ pub const Op = enum(u16) {
     /// Peer Ed25519 certificate + ephemeral X25519 key exchange for forward-secret overlay.
     /// Payload: OverlayKeyExchangePayload.
     overlay_key_exchange = 29,
+
+    /// Leader Raft InstallSnapshot RPC for lagging followers beyond compaction window.
+    /// Payload: InstallSnapshotPayload.
+    install_snapshot = 30,
+
+    /// Follower reply to InstallSnapshot RPC.
+    /// Payload: InstallSnapshotReplyPayload.
+    install_snapshot_reply = 31,
 };
 
 /// Header for clusterd service-to-service messages (not kernel_control messages).
@@ -613,6 +621,25 @@ pub const IdempotencyRecord = struct {
     status: ReconcileStatus = .accepted,
 };
 
+pub const InstallSnapshotPayload = extern struct {
+    term: u64,
+    leader_node_id: u32,
+    last_included_index: u32,
+    last_included_term: u64,
+    state_hash: [32]u8,
+    signature: [32]u8,
+};
+
+pub const InstallSnapshotReplyPayload = extern struct {
+    term: u64,
+    follower_node_id: u32,
+    accepted: bool,
+    _pad0: [3]u8 = @splat(0),
+    applied_index: u32,
+    _pad1: u32 = 0,
+    signature: [32]u8,
+};
+
 pub const ReplicatedStateMachine = struct {
     entries: [MAX_LOG_ENTRIES]LogEntry = @splat(.{}),
     log_len: u32 = 0,
@@ -811,6 +838,30 @@ pub const ReplicatedStateMachine = struct {
         if (req.leader_commit > self.commit_index) {
             const target = @min(req.leader_commit, self.log_len);
             self.commitUpTo(target);
+        }
+        return true;
+    }
+
+    pub fn handleInstallSnapshot(
+        self: *ReplicatedStateMachine,
+        consensus: *ConsensusState,
+        snap: *align(1) const InstallSnapshotPayload,
+    ) bool {
+        if (snap.term < consensus.current_term) return false;
+        if (snap.term > consensus.current_term or consensus.role != .follower) {
+            consensus.current_term = snap.term;
+            consensus.role = .follower;
+            consensus.voted_for = null;
+            consensus.votes_granted = 0;
+        }
+        consensus.leader_node_id = snap.leader_node_id;
+        if (snap.last_included_index > self.snapshot_last_index) {
+            self.entries = @splat(.{});
+            self.snapshot_last_index = snap.last_included_index;
+            self.snapshot_last_term = snap.last_included_term;
+            self.log_len = snap.last_included_index;
+            if (self.commit_index < snap.last_included_index) self.commit_index = snap.last_included_index;
+            if (self.last_applied < snap.last_included_index) self.last_applied = snap.last_included_index;
         }
         return true;
     }
@@ -1812,6 +1863,49 @@ test "clusterd_protocol: Raft log compaction slides past MAX_LOG_ENTRIES without
     try t.expect(follower_rsm.snapshot_last_index >= 32);
     try t.expectEqual(@as(u64, 1), leader_rsm.lastLogTerm());
     try t.expectEqual(@as(?u64, 1), leader_rsm.termAt(leader_rsm.snapshot_last_index));
+}
+
+test "clusterd_protocol: InstallSnapshot catches up lagging follower and resumes AppendEntries" {
+    const t = @import("std").testing;
+    var follower_rsm = ReplicatedStateMachine{};
+    var follower_cons = ConsensusState{ .current_term = 1, .role = .follower };
+
+    const snap = InstallSnapshotPayload{
+        .term = 3,
+        .leader_node_id = 1,
+        .last_included_index = 40,
+        .last_included_term = 2,
+        .state_hash = @splat(0x55),
+        .signature = @splat(0),
+    };
+    try t.expect(follower_rsm.handleInstallSnapshot(&follower_cons, &snap));
+    try t.expectEqual(@as(u64, 3), follower_cons.current_term);
+    try t.expectEqual(@as(u32, 40), follower_rsm.snapshot_last_index);
+    try t.expectEqual(@as(u32, 40), follower_rsm.lastLogIndex());
+    try t.expectEqual(@as(?u64, 2), follower_rsm.termAt(40));
+
+    // Subsequent AppendEntries at index 41 (prev_log_index=40, prev_log_term=2) succeeds.
+    var leader_rsm = ReplicatedStateMachine{};
+    leader_rsm.snapshot_last_index = 40;
+    leader_rsm.snapshot_last_term = 2;
+    leader_rsm.log_len = 40;
+    leader_rsm.commit_index = 40;
+    leader_rsm.last_applied = 40;
+    const prop = try leader_rsm.proposeMutation(3, 1, .vm_create, .{ .caller_id = 1, .client_seq = 99, .body_hash = 7 }, 1, 10, @splat(0));
+    try t.expectEqual(@as(u32, 41), prop.index);
+
+    const ae = AppendEntriesPayload{
+        .term = 3,
+        .leader_node_id = 1,
+        .prev_log_index = 40,
+        .prev_log_term = 2,
+        .leader_commit = 40,
+        .entry_count = 1,
+        .entry = leader_rsm.entryAt(41).?.*,
+        .signature = @splat(0),
+    };
+    try t.expect(follower_rsm.handleAppendEntries(&follower_cons, &ae));
+    try t.expectEqual(@as(u32, 41), follower_rsm.lastLogIndex());
 }
 
 

@@ -1894,6 +1894,41 @@ fn handleClusterdProtocol(
                 lib.serialWrite("clusterd: X25519 overlay session established with peer\n");
             }
         },
+        .install_snapshot => {
+            if (msg_payload_len != @sizeOf(clusterd_proto.InstallSnapshotPayload)) return;
+            const snap: *align(1) const clusterd_proto.InstallSnapshotPayload = @ptrFromInt(msg_payload_va);
+            if (!verifyRpc(clusterd_proto.InstallSnapshotPayload, "CATENARY-RAFT-SNAP-V1", snap)) {
+                return;
+            }
+            if (findPeer(src_node)) |p| p.last_seen_tick = g_consensus_ticks;
+            g_lease.onHeartbeatReceived();
+            g_follower_silent_ticks = 0;
+            const ok = g_rsm.handleInstallSnapshot(&g_consensus, snap);
+            if (g_rsm.commit_index > g_consensus.commit_index) {
+                g_consensus.commit_index = g_rsm.commit_index;
+            }
+            if (ok) {
+                lib.serialWrite("clusterd: Raft snapshot installed\n");
+            }
+            var reply = clusterd_proto.InstallSnapshotReplyPayload{
+                .term = g_consensus.current_term,
+                .follower_node_id = g_local_node_id,
+                .accepted = ok,
+                .applied_index = g_rsm.last_applied,
+                .signature = @splat(0),
+            };
+            signRpc(clusterd_proto.InstallSnapshotReplyPayload, "CATENARY-RAFT-SNAPR-V1", &reply);
+            _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .install_snapshot_reply, std.mem.asBytes(&reply));
+        },
+        .install_snapshot_reply => {
+            if (msg_payload_len != @sizeOf(clusterd_proto.InstallSnapshotReplyPayload)) return;
+            const reply: *align(1) const clusterd_proto.InstallSnapshotReplyPayload = @ptrFromInt(msg_payload_va);
+            if (!verifyRpc(clusterd_proto.InstallSnapshotReplyPayload, "CATENARY-RAFT-SNAPR-V1", reply)) {
+                return;
+            }
+            if (findPeer(src_node)) |p| p.last_seen_tick = g_consensus_ticks;
+            g_lease.onQuorumAck();
+        },
     }
 }
 

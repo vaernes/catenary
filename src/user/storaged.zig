@@ -608,6 +608,29 @@ const InFlightIoSlot = struct {
 var g_io_tracker: [IO_TRACK_SLOTS]InFlightIoSlot = @splat(.{});
 var g_cow_meta_buf: [cow_volume.METADATA_PAGE_BYTES]u8 = @splat(0);
 
+fn loadCowMetadata() void {
+    if (!g_controller_identified or g_data_buf_phys == 0) return;
+    if (doRead(partition_metadata.COW_META_LBA_BASE, partition_metadata.COW_META_SECTORS, g_data_buf_phys) == 0) {
+        const dma_ptr: [*]const u8 = lib.ptrFrom([*]const u8, DATA_BUF_VA);
+        @memcpy(&g_cow_meta_buf, dma_ptr[0..cow_volume.METADATA_PAGE_BYTES]);
+        if (g_cow_pool.deserializeMetadata(&g_cow_meta_buf)) {
+            lib.serialWrite("storaged: CoW metadata restored from NVMe\n");
+            return;
+        }
+    }
+    lib.serialWrite("storaged: initialized fresh CoW pool\n");
+}
+
+fn persistCowMetadata() void {
+    if (!g_controller_identified or g_data_buf_phys == 0) return;
+    g_cow_pool.serializeMetadata(&g_cow_meta_buf);
+    const dma_ptr: [*]u8 = lib.ptrFrom([*]u8, DATA_BUF_VA);
+    @memcpy(dma_ptr[0..cow_volume.METADATA_PAGE_BYTES], &g_cow_meta_buf);
+    if (doWrite(partition_metadata.COW_META_LBA_BASE, partition_metadata.COW_META_SECTORS, g_data_buf_phys) == 0) {
+        _ = doFlush();
+    }
+}
+
 fn allocIoTrackSlot(cid: u16, opcode: u8) ?usize {
     for (&g_io_tracker, 0..) |*slot, i| {
         if (!slot.in_use) {
@@ -1114,6 +1137,7 @@ pub export fn umain() noreturn {
         while (true) lib.cpuRelax();
     }
     lib.serialWrite("storaged: IO queues ready\n");
+    loadCowMetadata();
 
     // Spawn background I/O watchdog thread using DMA slot 7 as its stack.
     const wd_stack_phys = lib.syscall(SYS_ALLOC_DMA, 1, 7, g_token);
@@ -1225,6 +1249,7 @@ pub export fn umain() noreturn {
                     if (attachVmDisk(&g_vm_disks, vmid, sector, @as(u64, data_len))) {
                         if (g_cow_pool.createVolume(32)) |vol_id| {
                             g_vm_cow_vol[vmid - 1] = vol_id;
+                            persistCowMetadata();
                         }
                         lib.serialWrite("storaged: per-VM disk attached\n");
                     } else {
@@ -1236,6 +1261,7 @@ pub export fn umain() noreturn {
                         if (cow_id != 0) {
                             _ = g_cow_pool.deleteVolume(cow_id);
                             g_vm_cow_vol[vmid - 1] = 0;
+                            persistCowMetadata();
                         }
                         lib.serialWrite("storaged: per-VM disk detached\n");
                     }
@@ -1249,7 +1275,7 @@ pub export fn umain() noreturn {
                         const cow_id = g_vm_cow_vol[vmid - 1];
                         if (cow_id != 0) {
                             if (g_cow_pool.cloneSnapshot(cow_id) != null) {
-                                g_cow_pool.serializeMetadata(&g_cow_meta_buf);
+                                persistCowMetadata();
                                 lib.serialWrite("storaged: CoW snapshot cloned\n");
                                 lib.serialWrite("storaged: CoW snapshot metadata serialized\n");
                             }
