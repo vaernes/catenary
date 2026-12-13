@@ -1,4 +1,5 @@
 const std = @import("std");
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// Bounded Thin-Provisioned Copy-on-Write Extent Volume Manager.
 /// Manages fixed-size extents across logical virtual volumes with reference-counted
@@ -10,6 +11,8 @@ pub const MAX_PHYS_EXTENTS: usize = 256;
 pub const MAX_VOLUMES: usize = 16;
 pub const MAX_LOGICAL_EXTENTS: usize = 64;
 pub const UNMAPPED: u16 = 0xFFFF;
+pub const METADATA_MAGIC: u32 = 0x434F5731; // "COW1"
+pub const METADATA_PAGE_BYTES: usize = 4096;
 
 pub const CowError = error{
     InvalidVolume,
@@ -157,6 +160,68 @@ pub const CowPool = struct {
         vol.* = .{};
         return true;
     }
+
+    /// Serialize CoW pool state into a 4 KiB page protected by SHA-256.
+    pub fn serializeMetadata(self: *const CowPool, out: *[METADATA_PAGE_BYTES]u8) void {
+        @memset(out, 0);
+        std.mem.writeInt(u32, out[0..4], METADATA_MAGIC, .little);
+        std.mem.writeInt(u32, out[4..8], self.next_vol_id, .little);
+        var pos: usize = 16;
+        for (self.refcount) |rc| {
+            std.mem.writeInt(u16, out[pos..][0..2], rc, .little);
+            pos += 2;
+        }
+        for (self.volumes) |v| {
+            out[pos] = if (v.in_use) 1 else 0;
+            pos += 4;
+            std.mem.writeInt(u32, out[pos..][0..4], v.id, .little);
+            pos += 4;
+            std.mem.writeInt(u32, out[pos..][0..4], v.logical_extents, .little);
+            pos += 4;
+            for (v.map) |ext| {
+                std.mem.writeInt(u16, out[pos..][0..2], ext, .little);
+                pos += 2;
+            }
+        }
+        var digest: [32]u8 = undefined;
+        Sha256.hash(out[0 .. METADATA_PAGE_BYTES - 32], &digest, .{});
+        @memcpy(out[METADATA_PAGE_BYTES - 32 ..], &digest);
+    }
+
+    /// Verify magic and SHA-256 digest and restore CoW pool state from a 4 KiB page.
+    pub fn deserializeMetadata(self: *CowPool, raw: *const [METADATA_PAGE_BYTES]u8) bool {
+        if (std.mem.readInt(u32, raw[0..4], .little) != METADATA_MAGIC) return false;
+        var expected: [32]u8 = undefined;
+        Sha256.hash(raw[0 .. METADATA_PAGE_BYTES - 32], &expected, .{});
+        if (!std.mem.eql(u8, &expected, raw[METADATA_PAGE_BYTES - 32 ..])) return false;
+
+        var parsed = CowPool{
+            .next_vol_id = std.mem.readInt(u32, raw[4..8], .little),
+        };
+        if (parsed.next_vol_id == 0) parsed.next_vol_id = 1;
+        var pos: usize = 16;
+        for (&parsed.refcount) |*rc| {
+            rc.* = std.mem.readInt(u16, raw[pos..][0..2], .little);
+            pos += 2;
+        }
+        for (&parsed.volumes) |*v| {
+            v.in_use = raw[pos] != 0;
+            pos += 4;
+            v.id = std.mem.readInt(u32, raw[pos..][0..4], .little);
+            pos += 4;
+            v.logical_extents = std.mem.readInt(u32, raw[pos..][0..4], .little);
+            pos += 4;
+            if (v.logical_extents > MAX_LOGICAL_EXTENTS) return false;
+            for (&v.map) |*ext| {
+                const e = std.mem.readInt(u16, raw[pos..][0..2], .little);
+                if (e != UNMAPPED and e >= MAX_PHYS_EXTENTS) return false;
+                ext.* = e;
+                pos += 2;
+            }
+        }
+        self.* = parsed;
+        return true;
+    }
 };
 
 test "cow_volume: thin provisioning, O(1) snapshot clone, CoW write-break, and extent reclamation" {
@@ -193,4 +258,24 @@ test "cow_volume: thin provisioning, O(1) snapshot clone, CoW write-break, and e
     try std.testing.expectEqual(@as(usize, 1), pool.usedPhysicalExtents());
     try std.testing.expect(pool.deleteVolume(snap));
     try std.testing.expectEqual(@as(usize, 0), pool.usedPhysicalExtents());
+}
+
+test "cow_volume: metadata serialization round-trips state and rejects SHA-256 corruption" {
+    var pool = CowPool{};
+    const v1 = pool.createVolume(4) orelse return error.TestUnexpectedResult;
+    const w0 = try pool.writeExtent(v1, 2);
+    const snap = pool.cloneSnapshot(v1) orelse return error.TestUnexpectedResult;
+
+    var page: [METADATA_PAGE_BYTES]u8 = undefined;
+    pool.serializeMetadata(&page);
+
+    var restored = CowPool{};
+    try std.testing.expect(restored.deserializeMetadata(&page));
+    try std.testing.expectEqual(@as(?u16, w0.phys_extent), restored.readExtent(v1, 2));
+    try std.testing.expectEqual(@as(?u16, w0.phys_extent), restored.readExtent(snap, 2));
+    try std.testing.expectEqual(@as(u16, 2), restored.refcount[w0.phys_extent]);
+
+    // Flipping any byte must fail SHA-256 verification and preserve current state.
+    page[42] ^= 0xFF;
+    try std.testing.expect(!restored.deserializeMetadata(&page));
 }

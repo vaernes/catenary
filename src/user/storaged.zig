@@ -595,7 +595,47 @@ fn submitAdmin(sqe: NvmeSqe) u16 {
     return 0xFFFF; // timeout
 }
 
+const IO_TRACK_SLOTS: usize = 16;
+
+const InFlightIoSlot = struct {
+    in_use: bool = false,
+    completed: bool = false,
+    cid: u16 = 0,
+    opcode: u8 = 0,
+    status: u16 = 0,
+};
+
+var g_io_tracker: [IO_TRACK_SLOTS]InFlightIoSlot = @splat(.{});
+var g_cow_meta_buf: [cow_volume.METADATA_PAGE_BYTES]u8 = @splat(0);
+
+fn allocIoTrackSlot(cid: u16, opcode: u8) ?usize {
+    for (&g_io_tracker, 0..) |*slot, i| {
+        if (!slot.in_use) {
+            slot.* = .{ .in_use = true, .cid = cid, .opcode = opcode };
+            return i;
+        }
+    }
+    return null;
+}
+
+fn recordIoCompletion(cid: u16, status: u16) void {
+    for (&g_io_tracker) |*slot| {
+        if (slot.in_use and slot.cid == cid) {
+            slot.completed = true;
+            slot.status = status;
+            return;
+        }
+    }
+}
+
 fn submitIO(sqe: NvmeSqe) u16 {
+    const cid: u16 = @truncate(sqe.cdw0 >> 16);
+    const opcode: u8 = @truncate(sqe.cdw0 & 0xFF);
+    const track_idx = allocIoTrackSlot(cid, opcode);
+    defer if (track_idx) |idx| {
+        g_io_tracker[idx] = .{};
+    };
+
     const sq: [*]volatile NvmeSqe = lib.ptrFrom([*]volatile NvmeSqe, IO_SQ_VA);
     sq[@as(usize, g_io_sq_tail % IO_Q_DEPTH)] = sqe;
     nvmeStoreFence();
@@ -605,15 +645,20 @@ fn submitIO(sqe: NvmeSqe) u16 {
     const cq: [*]volatile NvmeCqe = lib.ptrFrom([*]volatile NvmeCqe, IO_CQ_VA);
     var timeout: u32 = 100_000;
     while (timeout > 0) : (timeout -= 1) {
+        if (track_idx) |idx| {
+            if (g_io_tracker[idx].completed) return g_io_tracker[idx].status;
+        }
         const entry = &cq[@as(usize, g_io_cq_head % IO_Q_DEPTH)];
         const phase: u1 = @truncate(entry.status & 1);
         if (phase == g_io_cq_phase) {
-            const status = (entry.status >> 1) & 0x7FFF;
-            const cid_match = entry.cid == @as(u16, @truncate(sqe.cdw0 >> 16));
+            const status: u16 = @truncate((entry.status >> 1) & 0x7FFF);
+            const cqe_cid = entry.cid;
             g_io_cq_head +%= 1;
             if (g_io_cq_head % IO_Q_DEPTH == 0) g_io_cq_phase ^= 1;
             ioCqDoorbell(@as(u32, g_io_cq_head % IO_Q_DEPTH));
-            return if (cid_match) @truncate(status) else 0xFFFE;
+            if (cqe_cid == cid) return status;
+            recordIoCompletion(cqe_cid, status);
+            continue;
         }
         spinPauseWithYield(timeout);
     }
@@ -1204,7 +1249,9 @@ pub export fn umain() noreturn {
                         const cow_id = g_vm_cow_vol[vmid - 1];
                         if (cow_id != 0) {
                             if (g_cow_pool.cloneSnapshot(cow_id) != null) {
+                                g_cow_pool.serializeMetadata(&g_cow_meta_buf);
                                 lib.serialWrite("storaged: CoW snapshot cloned\n");
+                                lib.serialWrite("storaged: CoW snapshot metadata serialized\n");
                             }
                         }
                         lib.serialWrite("storaged: per-VM disk snapshot committed\n");

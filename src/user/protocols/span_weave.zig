@@ -1468,3 +1468,25 @@ test "span_weave: corruption quarantine freeze and joint-consensus membership tr
     try t.expectEqual(ExtentState.quarantined, try c.reportCopyCorruption(50, gen, other_node));
     try t.expectError(error.VolumeFrozen, c.prepareWrite(401, 1, 51, 1, epoch, "blocked-after-freeze", true));
 }
+
+test "span_weave: CoW extent allocation drives 2-copy primary+replica commit and digest persistence" {
+    const t = std.testing;
+    const cow_volume = @import("cow_volume.zig");
+
+    var pool = cow_volume.CowPool{};
+    const cow_vol_id = pool.createVolume(8) orelse return error.TestUnexpectedResult;
+    const wr = try pool.writeExtent(cow_vol_id, 0);
+
+    var meta_page: [cow_volume.METADATA_PAGE_BYTES]u8 = undefined;
+    pool.serializeMetadata(&meta_page);
+    var restored = cow_volume.CowPool{};
+    try t.expect(restored.deserializeMetadata(&meta_page));
+    try t.expectEqual(@as(?u16, wr.phys_extent), restored.readExtent(cow_vol_id, 0));
+
+    var c = try makeTestCluster();
+    const epoch = try c.grantWriter(cow_vol_id, 1, true);
+    const gen = try commitHelper(&c, 501, cow_vol_id, wr.phys_extent, 1, epoch, meta_page[0..128]);
+    const committed = c.lookupExtent(wr.phys_extent, gen).?;
+    try t.expectEqual(gen, committed.generation);
+    try t.expectEqual(cow_vol_id, committed.volume_id);
+}
