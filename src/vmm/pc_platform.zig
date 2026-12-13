@@ -248,6 +248,29 @@ pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
     };
 }
 
+pub const PCIE_ECAM_BASE: u64 = 0xB000_0000;
+pub const PCIE_ECAM_SIZE: u64 = 0x0010_0000;
+
+pub fn ecamReadDword(dev_commands: *const [4]u16, offset: u64) u32 {
+    const bus: u32 = @truncate((offset >> 20) & 0xFF);
+    const dev: u32 = @truncate((offset >> 15) & 0x1F);
+    const func: u32 = @truncate((offset >> 12) & 0x7);
+    const reg: u32 = @truncate(offset & 0xFFC);
+    if (bus != 0 or reg >= 0x100) return 0xFFFF_FFFF;
+    const addr: u32 = 0x8000_0000 | (bus << 16) | (dev << 11) | (func << 8) | reg;
+    return pciReadDword(dev_commands, addr);
+}
+
+pub fn ecamWriteDword(dev_commands: *[4]u16, offset: u64, value: u32, mask: u32) void {
+    const bus: u32 = @truncate((offset >> 20) & 0xFF);
+    const dev: u32 = @truncate((offset >> 15) & 0x1F);
+    const func: u32 = @truncate((offset >> 12) & 0x7);
+    const reg: u32 = @truncate(offset & 0xFFC);
+    if (bus != 0 or reg >= 0x100) return;
+    const addr: u32 = 0x8000_0000 | (bus << 16) | (dev << 11) | (func << 8) | reg;
+    pciWriteDword(dev_commands, addr, value, mask);
+}
+
 pub fn pciWriteDword(dev_commands: *[4]u16, addr: u32, value: u32, mask: u32) void {
     if ((addr & 0x8000_0000) == 0) return;
 
@@ -490,4 +513,16 @@ test "pc_platform: Virtio-PCI v1.0 capability linked list exposes Common, Notify
         try std.testing.expectEqual(@as(u32, 0), cap_off);
         try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, &seen_types);
     }
+}
+
+test "pc_platform: PCIe ECAM window mirrors bus 0 devices and rejects extended unimplemented space" {
+    var cmds: [4]u16 = @splat(0);
+    try std.testing.expectEqual(PCI_HOST_VENDOR_DEVICE, ecamReadDword(&cmds, 0));
+    try std.testing.expectEqual(PCI_GOP_VENDOR_DEVICE, ecamReadDword(&cmds, 1 << 15));
+    try std.testing.expectEqual(PCI_NET_VENDOR_DEVICE, ecamReadDword(&cmds, 2 << 15));
+    try std.testing.expectEqual(PCI_BLK_VENDOR_DEVICE, ecamReadDword(&cmds, 3 << 15));
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), ecamReadDword(&cmds, 0x100));
+
+    ecamWriteDword(&cmds, (2 << 15) | 0x04, 0x0007, 0xFFFF);
+    try std.testing.expectEqual(@as(u16, 0x0007), cmds[2]);
 }

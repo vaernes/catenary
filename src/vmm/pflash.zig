@@ -143,6 +143,16 @@ pub fn readMmio(vm_id: u32, offset: u64) u32 {
     return f.read8(off);
 }
 
+pub const PFLASH_CODE_BASE: u64 = 0xFFFC_0000;
+pub const PFLASH_CODE_SIZE: u64 = 256 * 1024;
+
+pub fn readCodeMmio(offset: u64) u32 {
+    if (offset >= PFLASH_CODE_SIZE) return 0xFFFF_FFFF;
+    // Reset vector window (0xFFFF_FFF0) returns safe `hlt; hlt; nop; nop` stub.
+    if (offset >= PFLASH_CODE_SIZE - 16) return 0x9090_F4F4;
+    return 0xFFFF_FFFF;
+}
+
 pub fn writeMmio(vm_id: u32, offset: u64, val: u32) void {
     const f = flashForVm(vm_id) orelse return;
     const off: usize = @intCast(offset);

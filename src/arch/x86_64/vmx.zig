@@ -2669,6 +2669,26 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         advanceGuestRip();
         return true;
     }
+    if (gpa >= pflash.PFLASH_CODE_BASE and gpa < pflash.PFLASH_CODE_BASE + pflash.PFLASH_CODE_SIZE) {
+        const offset = gpa - pflash.PFLASH_CODE_BASE;
+        if (!is_write) {
+            regs.rax = pflash.readCodeMmio(offset);
+        }
+        advanceGuestRip();
+        return true;
+    }
+    if (gpa >= pc_platform.PCIE_ECAM_BASE and gpa < pc_platform.PCIE_ECAM_BASE + pc_platform.PCIE_ECAM_SIZE) {
+        const vmid = getCurrentInstanceId() orelse return false;
+        const inst = microvm_registry.findMutable(vmid) orelse return false;
+        const offset = gpa - pc_platform.PCIE_ECAM_BASE;
+        if (is_write) {
+            pc_platform.ecamWriteDword(&inst.devices.pci.dev_commands, offset, val, 0xFFFF_FFFF);
+        } else {
+            regs.rax = pc_platform.ecamReadDword(&inst.devices.pci.dev_commands, offset);
+        }
+        advanceGuestRip();
+        return true;
+    }
 
     ept_violation_count += 1;
     if (!guest_linux_entry_active or ept_violation_count < 10) {
