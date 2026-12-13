@@ -167,6 +167,7 @@ pub const PflashCfi = struct {
 };
 
 var vm_flashes: [TARGET_INSTANCES]PflashCfi = @splat(.{});
+var vm_code_images: [TARGET_INSTANCES]?[]const u8 = @splat(null);
 var flash_lock: bool = false;
 
 fn lock() void {
@@ -189,6 +190,7 @@ pub fn resetVm(vm_id: u32) void {
     lock();
     defer unlock();
     f.reset();
+    vm_code_images[vm_id - 1] = null;
 }
 
 /// Copy the flash array out (for snapshot/persistence by a Ring-3 storage service).
@@ -223,8 +225,61 @@ pub fn readMmio(vm_id: u32, offset: u64, width: u8) u32 {
 
 pub const PFLASH_CODE_BASE: u64 = 0xFFFC_0000;
 pub const PFLASH_CODE_SIZE: u64 = 256 * 1024;
+pub const MAX_CODE_IMAGE_SIZE: usize = 2 * 1024 * 1024;
+pub const CODE_TOP_GPA: u64 = 0x1_0000_0000;
 
-/// Firmware-code window. NOTE: this is a stub, not a loaded OVMF_CODE image: the array reads
+pub const CodeWindow = struct {
+    base: u64,
+    size: u64,
+};
+
+pub fn loadCodeImage(vm_id: u32, image: []const u8) bool {
+    if (vm_id == 0 or vm_id > TARGET_INSTANCES) return false;
+    if (image.len == 0 or (image.len & (SECTOR_SIZE - 1)) != 0 or image.len > MAX_CODE_IMAGE_SIZE) {
+        return false;
+    }
+    lock();
+    defer unlock();
+    vm_code_images[vm_id - 1] = image;
+    return true;
+}
+
+pub fn clearCodeImage(vm_id: u32) void {
+    if (vm_id == 0 or vm_id > TARGET_INSTANCES) return;
+    lock();
+    defer unlock();
+    vm_code_images[vm_id - 1] = null;
+}
+
+pub fn hasCodeImage(vm_id: u32) bool {
+    if (vm_id == 0 or vm_id > TARGET_INSTANCES) return false;
+    lock();
+    defer unlock();
+    return vm_code_images[vm_id - 1] != null;
+}
+
+fn codeWindowUnlocked(vm_id: u32) CodeWindow {
+    if (vm_id != 0 and vm_id <= TARGET_INSTANCES) {
+        if (vm_code_images[vm_id - 1]) |img| {
+            const sz: u64 = @intCast(img.len);
+            return .{ .base = CODE_TOP_GPA - sz, .size = sz };
+        }
+    }
+    return .{ .base = PFLASH_CODE_BASE, .size = PFLASH_CODE_SIZE };
+}
+
+pub fn codeWindowForVm(vm_id: u32) CodeWindow {
+    lock();
+    defer unlock();
+    return codeWindowUnlocked(vm_id);
+}
+
+pub fn isCodeAddress(vm_id: u32, gpa: u64) bool {
+    const win = codeWindowForVm(vm_id);
+    return gpa >= win.base and gpa < win.base + win.size;
+}
+
+/// Firmware-code window. NOTE: when no OVMF_CODE image is loaded, the array reads
 /// as erased flash (0xFF) except the final 16 bytes (reset vector area), which hold a safe
 /// `hlt; hlt; nop; nop` pattern so a guest that resets into it parks instead of executing garbage.
 fn codeByte(offset: u64) u8 {
@@ -241,6 +296,26 @@ pub fn readCodeMmio(offset: u64, width: u8) u32 {
     var i: u6 = 0;
     while (i < @min(width, 4)) : (i += 1) {
         v |= @as(u32, codeByte(offset + i)) << (8 * @as(u5, @intCast(i)));
+    }
+    return v;
+}
+
+pub fn readCodeMmioForVm(vm_id: u32, gpa: u64, width: u8) ?u32 {
+    lock();
+    defer unlock();
+    const win = codeWindowUnlocked(vm_id);
+    if (gpa < win.base or gpa >= win.base + win.size) return null;
+    const offset = gpa - win.base;
+    const maybe_img = if (vm_id != 0 and vm_id <= TARGET_INSTANCES) vm_code_images[vm_id - 1] else null;
+    var v: u32 = 0;
+    var i: u6 = 0;
+    while (i < @min(width, 4)) : (i += 1) {
+        const pos = offset + i;
+        const b: u8 = if (maybe_img) |img|
+            (if (pos < img.len) img[@intCast(pos)] else 0xFF)
+        else
+            codeByte(pos);
+        v |= @as(u32, b) << (8 * @as(u5, @intCast(i)));
     }
     return v;
 }
@@ -348,5 +423,47 @@ test "pflash: code window is byte/width consistent and image export/import round
     try t.expectEqual(@as(u32, 0x1234_5678), readMmio(1, 0x40, 4));
     try t.expect(!exportImage(0, &img));
     resetVm(1);
+}
+
+test "pflash: loadCodeImage validates bounds/alignment and serves top-of-4GiB ROM window" {
+    const t = std.testing;
+    resetVm(1);
+
+    var empty: [0]u8 = .{};
+    var unaligned: [100]u8 = @splat(0xAA);
+    var rom: [2 * SECTOR_SIZE]u8 = @splat(0x90);
+    rom[0] = 0x55;
+    rom[1] = 0xAA;
+    rom[2] = 0xDE;
+    rom[3] = 0xAD;
+    rom[rom.len - 4] = 0xEA;
+    rom[rom.len - 3] = 0x00;
+    rom[rom.len - 2] = 0xE0;
+    rom[rom.len - 1] = 0xFF;
+
+    try t.expect(!loadCodeImage(0, &rom));
+    try t.expect(!loadCodeImage(1, &empty));
+    try t.expect(!loadCodeImage(1, &unaligned));
+    try t.expect(!hasCodeImage(1));
+
+    try t.expect(loadCodeImage(1, &rom));
+    try t.expect(hasCodeImage(1));
+    const win = codeWindowForVm(1);
+    try t.expectEqual(@as(u64, 0xFFFF_E000), win.base);
+    try t.expectEqual(@as(u64, 8192), win.size);
+    try t.expect(!isCodeAddress(1, 0xFFFF_DFFF));
+    try t.expect(isCodeAddress(1, 0xFFFF_E000));
+    try t.expectEqual(@as(?u32, null), readCodeMmioForVm(1, 0xFFFF_DFFF, 4));
+    try t.expectEqual(@as(?u32, 0xADDE_AA55), readCodeMmioForVm(1, 0xFFFF_E000, 4));
+    try t.expectEqual(@as(?u32, 0xAA55), readCodeMmioForVm(1, 0xFFFF_E000, 2));
+    try t.expectEqual(@as(?u32, 0xDE), readCodeMmioForVm(1, 0xFFFF_E002, 1));
+    try t.expectEqual(@as(?u32, 0xFFE0_00EA), readCodeMmioForVm(1, 0xFFFF_FFFC, 4));
+
+    resetVm(1);
+    try t.expect(!hasCodeImage(1));
+    const def_win = codeWindowForVm(1);
+    try t.expectEqual(PFLASH_CODE_BASE, def_win.base);
+    try t.expectEqual(PFLASH_CODE_SIZE, def_win.size);
+    try t.expectEqual(@as(?u32, 0x9090_F4F4), readCodeMmioForVm(1, CODE_TOP_GPA - 16, 4));
 }
 

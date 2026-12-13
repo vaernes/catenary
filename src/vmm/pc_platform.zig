@@ -199,7 +199,41 @@ fn virtioCapDword(reg: u8) u32 {
     };
 }
 
-pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
+const DEFAULT_BAR0: [PCI_MAX_BUS0_DEVS]u32 = .{
+    0,
+    @as(u32, @truncate(GOP_MMIO_BASE)) | 0x08,
+    0xFE00_0000,
+    0xFE00_1000,
+};
+const NO_BAR_PROBE: [PCI_MAX_BUS0_DEVS]bool = @splat(false);
+
+fn bar0Size(device: u5) u32 {
+    return switch (device) {
+        1 => @as(u32, @truncate(GOP_MMIO_SIZE)),
+        2, 3 => 0x1000,
+        else => 0,
+    };
+}
+
+fn bar0Flags(device: u5) u32 {
+    return switch (device) {
+        1 => 0x08, // Prefetchable MMIO BAR0
+        else => 0,
+    };
+}
+
+fn bar0SizeMask(device: u5) u32 {
+    const size = bar0Size(device);
+    if (size == 0) return 0;
+    return (~(size - 1)) | bar0Flags(device);
+}
+
+fn readConfigDword(
+    dev_commands: *const [PCI_MAX_BUS0_DEVS]u16,
+    bars: *const [PCI_MAX_BUS0_DEVS]u32,
+    probing: *const [PCI_MAX_BUS0_DEVS]bool,
+    addr: u32,
+) u32 {
     if ((addr & 0x8000_0000) == 0) return 0xFFFF_FFFF;
 
     const bus = @as(u8, @truncate(addr >> 16));
@@ -207,9 +241,10 @@ pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
     const function = @as(u3, @truncate((addr >> 8) & 0x7));
     const reg = @as(u8, @truncate(addr & 0xFC));
 
-    if (bus != 0 or function != 0 or device >= 4) return 0xFFFF_FFFF;
+    if (bus != 0 or function != 0 or device >= PCI_MAX_BUS0_DEVS) return 0xFFFF_FFFF;
 
     const cmd_status: u32 = @as(u32, dev_commands[device]) | (0x0010 << 16);
+    const bar0_val: u32 = if (probing[device]) bar0SizeMask(device) else bars[device];
     return switch (device) {
         0 => switch (reg) {
             0x00 => PCI_HOST_VENDOR_DEVICE,
@@ -222,7 +257,7 @@ pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
             0x00 => PCI_GOP_VENDOR_DEVICE,
             0x04 => cmd_status,
             0x08 => 0x0300_0001, // VGA / GOP Display controller
-            0x10 => @as(u32, @truncate(GOP_MMIO_BASE)) | 0x08, // Prefetchable MMIO BAR0
+            0x10 => bar0_val,
             0x2C => 0x0011_1AF4,
             else => 0,
         },
@@ -230,7 +265,7 @@ pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
             0x00 => PCI_NET_VENDOR_DEVICE,
             0x04 => cmd_status,
             0x08 => 0x0200_0001, // Ethernet controller
-            0x10 => 0xFE00_0000, // Virtio-Net MMIO BAR0
+            0x10 => bar0_val,
             0x2C => 0x0001_1AF4,
             0x3C => 0x0000_010B, // IRQ 11, INTA#
             else => virtioCapDword(reg),
@@ -239,7 +274,7 @@ pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
             0x00 => PCI_BLK_VENDOR_DEVICE,
             0x04 => cmd_status,
             0x08 => 0x0100_0001, // Mass storage controller
-            0x10 => 0xFE00_1000, // Virtio-Blk MMIO BAR0
+            0x10 => bar0_val,
             0x2C => 0x0002_1AF4,
             0x3C => 0x0000_010E, // IRQ 14, INTA#
             else => virtioCapDword(reg),
@@ -248,26 +283,104 @@ pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
     };
 }
 
+pub const PciBusState = struct {
+    dev_commands: [PCI_MAX_BUS0_DEVS]u16 = @splat(0),
+    bar0: [PCI_MAX_BUS0_DEVS]u32 = DEFAULT_BAR0,
+    bar0_probing: [PCI_MAX_BUS0_DEVS]bool = @splat(false),
+
+    pub fn reset(self: *PciBusState) void {
+        self.* = .{};
+    }
+
+    pub fn readDword(self: *const PciBusState, addr: u32) u32 {
+        return readConfigDword(&self.dev_commands, &self.bar0, &self.bar0_probing, addr);
+    }
+
+    pub fn writeDword(self: *PciBusState, addr: u32, value: u32, mask: u32) void {
+        if ((addr & 0x8000_0000) == 0) return;
+
+        const bus = @as(u8, @truncate(addr >> 16));
+        const device = @as(u5, @truncate((addr >> 11) & 0x1F));
+        const function = @as(u3, @truncate((addr >> 8) & 0x7));
+        const reg = @as(u8, @truncate(addr & 0xFC));
+
+        if (bus != 0 or function != 0 or device >= PCI_MAX_BUS0_DEVS) return;
+
+        if (reg == 0x04) {
+            const current = @as(u32, self.dev_commands[device]);
+            const merged = (current & ~mask) | (value & mask);
+            self.dev_commands[device] = @as(u16, @truncate(merged & 0x0000_FFFF));
+        } else if (reg == 0x10 and bar0Size(device) != 0) {
+            const current = if (self.bar0_probing[device]) bar0SizeMask(device) else self.bar0[device];
+            const merged = (current & ~mask) | (value & mask);
+            if ((merged & 0xFFFF_FFF0) == 0xFFFF_FFF0) {
+                self.bar0_probing[device] = true;
+            } else {
+                self.bar0_probing[device] = false;
+                self.bar0[device] = (merged & ~(bar0Size(device) - 1)) | bar0Flags(device);
+            }
+        }
+    }
+
+    fn ecamAddr(offset: u64) ?u32 {
+        const bus: u32 = @truncate((offset >> 20) & 0xFF);
+        const dev: u32 = @truncate((offset >> 15) & 0x1F);
+        const func: u32 = @truncate((offset >> 12) & 0x7);
+        const reg: u32 = @truncate(offset & 0xFFC);
+        if (bus != 0 or reg >= 0x100) return null;
+        return 0x8000_0000 | (bus << 16) | (dev << 11) | (func << 8) | reg;
+    }
+
+    pub fn ecamRead(self: *const PciBusState, offset: u64, width: u8) u32 {
+        const w: usize = @min(@max(@as(usize, width), 1), 4);
+        var out: u32 = 0;
+        var i: usize = 0;
+        while (i < w) : (i += 1) {
+            const byte_off = offset + i;
+            const dw = if (ecamAddr(byte_off)) |addr| self.readDword(addr) else 0xFFFF_FFFF;
+            const shift: u5 = @intCast((byte_off & 3) * 8);
+            const byte_val: u32 = (dw >> shift) & 0xFF;
+            out |= byte_val << @as(u5, @intCast(i * 8));
+        }
+        return out;
+    }
+
+    pub fn ecamWrite(self: *PciBusState, offset: u64, value: u32, width: u8) void {
+        const w: usize = @min(@max(@as(usize, width), 1), 4);
+        var i: usize = 0;
+        while (i < w) {
+            const byte_off = offset + i;
+            const aligned_off = byte_off & ~@as(u64, 3);
+            var mask: u32 = 0;
+            var val: u32 = 0;
+            while (i < w and ((offset + i) & ~@as(u64, 3)) == aligned_off) : (i += 1) {
+                const lane_shift: u5 = @intCast(((offset + i) & 3) * 8);
+                const src_shift: u5 = @intCast(i * 8);
+                const byte_val: u32 = (value >> src_shift) & 0xFF;
+                mask |= @as(u32, 0xFF) << lane_shift;
+                val |= byte_val << lane_shift;
+            }
+            if (ecamAddr(aligned_off)) |addr| {
+                self.writeDword(addr, val, mask);
+            }
+        }
+    }
+};
+
+pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
+    return readConfigDword(dev_commands, &DEFAULT_BAR0, &NO_BAR_PROBE, addr);
+}
+
 pub const PCIE_ECAM_BASE: u64 = 0xB000_0000;
 pub const PCIE_ECAM_SIZE: u64 = 0x0010_0000;
 
 pub fn ecamReadDword(dev_commands: *const [4]u16, offset: u64) u32 {
-    const bus: u32 = @truncate((offset >> 20) & 0xFF);
-    const dev: u32 = @truncate((offset >> 15) & 0x1F);
-    const func: u32 = @truncate((offset >> 12) & 0x7);
-    const reg: u32 = @truncate(offset & 0xFFC);
-    if (bus != 0 or reg >= 0x100) return 0xFFFF_FFFF;
-    const addr: u32 = 0x8000_0000 | (bus << 16) | (dev << 11) | (func << 8) | reg;
+    const addr = PciBusState.ecamAddr(offset) orelse return 0xFFFF_FFFF;
     return pciReadDword(dev_commands, addr);
 }
 
 pub fn ecamWriteDword(dev_commands: *[4]u16, offset: u64, value: u32, mask: u32) void {
-    const bus: u32 = @truncate((offset >> 20) & 0xFF);
-    const dev: u32 = @truncate((offset >> 15) & 0x1F);
-    const func: u32 = @truncate((offset >> 12) & 0x7);
-    const reg: u32 = @truncate(offset & 0xFFC);
-    if (bus != 0 or reg >= 0x100) return;
-    const addr: u32 = 0x8000_0000 | (bus << 16) | (dev << 11) | (func << 8) | reg;
+    const addr = PciBusState.ecamAddr(offset) orelse return;
     pciWriteDword(dev_commands, addr, value, mask);
 }
 
@@ -525,4 +638,41 @@ test "pc_platform: PCIe ECAM window mirrors bus 0 devices and rejects extended u
 
     ecamWriteDword(&cmds, (2 << 15) | 0x04, 0x0007, 0xFFFF);
     try std.testing.expectEqual(@as(u16, 0x0007), cmds[2]);
+}
+
+test "pc_platform: PciBusState BAR0 sizing probe and sub-dword ECAM reads/writes" {
+    var bus: PciBusState = .{};
+
+    // BAR0 size probing via 0xFFFFFFFF write and base reassignment.
+    bus.writeDword(0x8000_0000 | (1 << 11) | 0x10, 0xFFFF_FFFF, 0xFFFF_FFFF);
+    bus.writeDword(0x8000_0000 | (2 << 11) | 0x10, 0xFFFF_FFFF, 0xFFFF_FFFF);
+    bus.writeDword(0x8000_0000 | (3 << 11) | 0x10, 0xFFFF_FFFF, 0xFFFF_FFFF);
+    try std.testing.expectEqual(@as(u32, 0xFFFF_F008), bus.readDword(0x8000_0000 | (1 << 11) | 0x10));
+    try std.testing.expectEqual(@as(u32, 0xFFFF_F000), bus.readDword(0x8000_0000 | (2 << 11) | 0x10));
+    try std.testing.expectEqual(@as(u32, 0xFFFF_F000), bus.readDword(0x8000_0000 | (3 << 11) | 0x10));
+    // Host bridge BAR0 remains 0.
+    bus.writeDword(0x8000_0000 | 0x10, 0xFFFF_FFFF, 0xFFFF_FFFF);
+    try std.testing.expectEqual(@as(u32, 0), bus.readDword(0x8000_0000 | 0x10));
+
+    // Restore assigned BAR0 bases (with low alignment bits masked).
+    bus.writeDword(0x8000_0000 | (1 << 11) | 0x10, 0xFD00_0123, 0xFFFF_FFFF);
+    bus.writeDword(0x8000_0000 | (2 << 11) | 0x10, 0xFE00_2000, 0xFFFF_FFFF);
+    try std.testing.expectEqual(@as(u32, 0xFD00_0008), bus.readDword(0x8000_0000 | (1 << 11) | 0x10));
+    try std.testing.expectEqual(@as(u32, 0xFE00_2000), bus.readDword(0x8000_0000 | (2 << 11) | 0x10));
+
+    // Sub-dword ECAM reads: vendor/device bytes, cap ptr, Virtio cap cfg_type.
+    const dev2: u64 = 2 << 15;
+    try std.testing.expectEqual(@as(u32, 0xF4), bus.ecamRead(dev2 + 0x00, 1));
+    try std.testing.expectEqual(@as(u32, 0x1A), bus.ecamRead(dev2 + 0x01, 1));
+    try std.testing.expectEqual(@as(u32, 0x1041), bus.ecamRead(dev2 + 0x02, 2));
+    try std.testing.expectEqual(@as(u32, 0x40), bus.ecamRead(dev2 + 0x34, 1));
+    try std.testing.expectEqual(@as(u32, 0x01), bus.ecamRead(dev2 + 0x43, 1));
+
+    // Sub-dword ECAM writes: 2-byte Command at +0x04 and 1-byte high-Command at +0x05.
+    bus.ecamWrite(dev2 + 0x04, 0x0003, 2);
+    try std.testing.expectEqual(@as(u16, 0x0003), bus.dev_commands[2]);
+    bus.ecamWrite(dev2 + 0x05, 0x0004, 1);
+    try std.testing.expectEqual(@as(u16, 0x0403), bus.dev_commands[2]);
+    // Status word in upper 16 bits stays intact.
+    try std.testing.expectEqual(@as(u32, 0x0010_0403), bus.ecamRead(dev2 + 0x04, 4));
 }

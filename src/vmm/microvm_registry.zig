@@ -152,7 +152,7 @@ pub const VmUartState = struct {
 pub const VmPciState = struct {
     config_address: u32 = 0,
     root_command: u16 = 0,
-    dev_commands: [pc_platform.PCI_MAX_BUS0_DEVS]u16 = @splat(0),
+    bus: pc_platform.PciBusState = .{},
 
     pub fn reset(self: *VmPciState) void {
         self.* = .{};

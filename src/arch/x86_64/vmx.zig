@@ -413,21 +413,23 @@ fn configureMsrBitmap() VmxError!void {
 
 fn pciConfigReadDword(maybe_inst: ?*microvm_registry.Instance, addr: u32) u32 {
     if (maybe_inst) |inst| {
-        return pc_platform.pciReadDword(&inst.devices.pci.dev_commands, addr);
+        return inst.devices.pci.bus.readDword(addr);
     }
-    var fallback_cmds: [pc_platform.PCI_MAX_BUS0_DEVS]u16 = .{ pci_root_command, 0, 0, 0 };
-    return pc_platform.pciReadDword(&fallback_cmds, addr);
+    var fallback_bus: pc_platform.PciBusState = .{};
+    fallback_bus.dev_commands[0] = pci_root_command;
+    return fallback_bus.readDword(addr);
 }
 
 fn pciConfigWriteDword(maybe_inst: ?*microvm_registry.Instance, addr: u32, value: u32, mask: u32) void {
     if (maybe_inst) |inst| {
-        pc_platform.pciWriteDword(&inst.devices.pci.dev_commands, addr, value, mask);
-        inst.devices.pci.root_command = inst.devices.pci.dev_commands[0];
+        inst.devices.pci.bus.writeDword(addr, value, mask);
+        inst.devices.pci.root_command = inst.devices.pci.bus.dev_commands[0];
         return;
     }
-    var fallback_cmds: [pc_platform.PCI_MAX_BUS0_DEVS]u16 = .{ pci_root_command, 0, 0, 0 };
-    pc_platform.pciWriteDword(&fallback_cmds, addr, value, mask);
-    pci_root_command = fallback_cmds[0];
+    var fallback_bus: pc_platform.PciBusState = .{};
+    fallback_bus.dev_commands[0] = pci_root_command;
+    fallback_bus.writeDword(addr, value, mask);
+    pci_root_command = fallback_bus.dev_commands[0];
 }
 
 fn handlePciConfigIo(maybe_inst: ?*microvm_registry.Instance, port: u16, is_in: bool, size: u8, regs: *GuestRegs) bool {
@@ -1433,6 +1435,38 @@ fn copyIntoGuestForInstance(inst: *microvm_registry.Instance, gpa_base: u64, dat
     }
 }
 
+fn fwCfgTransferGuest(ctx: ?*anyopaque, gpa: u64, dst: ?[]u8, src: ?[]const u8) bool {
+    const inst: *microvm_registry.Instance = @ptrCast(@alignCast(ctx orelse return false));
+    const ram_bytes = guestRamBytes(inst);
+    const total: usize = if (dst) |d| d.len else src.?.len;
+    if (gpa > ram_bytes or total > ram_bytes - gpa) return false;
+
+    var offset: usize = 0;
+    while (offset < total) {
+        const cur_gpa = gpa + @as(u64, @intCast(offset));
+        const page_gpa = cur_gpa & ~@as(u64, 0xFFF);
+        const page_off = @as(usize, @intCast(cur_gpa & 0xFFF));
+        const hpa = ensureGuestPageForInstance(inst, page_gpa) catch return false;
+        const page_ptr: [*]u8 = @ptrFromInt(hpa + vmx_hhdm_offset);
+        const n = @min(pmm.PAGE_SIZE - page_off, total - offset);
+        if (dst) |d| {
+            @memcpy(d[offset .. offset + n], page_ptr[page_off .. page_off + n]);
+        } else {
+            @memcpy(page_ptr[page_off .. page_off + n], src.?[offset .. offset + n]);
+        }
+        offset += n;
+    }
+    return true;
+}
+
+fn fwCfgReadGuest(ctx: ?*anyopaque, gpa: u64, dst: []u8) bool {
+    return fwCfgTransferGuest(ctx, gpa, dst, null);
+}
+
+fn fwCfgWriteGuest(ctx: ?*anyopaque, gpa: u64, src: []const u8) bool {
+    return fwCfgTransferGuest(ctx, gpa, null, src);
+}
+
 fn guestPagePtrForInstance(inst: *const microvm_registry.Instance, gpa: u64) ?[*]u8 {
     const root = inst.ept_pml4_phys orelse return null;
     const hpa = translateEptGpaToHpa(root, gpa) orelse return null;
@@ -1490,6 +1524,9 @@ pub fn stageGuestForInstance(inst: *microvm_registry.Instance) VmxError!void {
     serialWrite("VMX: staging payload for VM ");
     printDec(inst.instance_id);
     serialWrite("\n");
+
+    fw_cfg.resetVm(inst.instance_id);
+    fw_cfg.configureVm(inst.instance_id, @intCast(@max(inst.vcpus, 1)));
 
     if (inst.ept_pml4_phys == null) {
         inst.ept_pml4_phys = pmm.allocPage() orelse return error.OutOfMemory;
@@ -1629,6 +1666,8 @@ pub fn stageUefiFullVmForInstance(inst: *microvm_registry.Instance, is_warm_rebo
         inst.devices.rtc.reset();
         inst.devices.gop.reset();
     }
+    fw_cfg.resetVm(inst.instance_id);
+    fw_cfg.configureVm(inst.instance_id, @intCast(@max(inst.vcpus, 1)));
 
     // Verify Secure Boot policy before staging firmware into guest RAM
     efi_vars.verifyBootImage(inst.instance_id, approved_img) catch {
@@ -2276,12 +2315,16 @@ fn handleIoExit(regs: *GuestRegs) void {
 
     if (port == fw_cfg.FW_CFG_PORT_SEL or port == fw_cfg.FW_CFG_PORT_DATA or port == fw_cfg.FW_CFG_PORT_DMA_HI or port == fw_cfg.FW_CFG_PORT_DMA_LO) {
         if (active_vmid) |vmid| {
-            const guest_ram: u64 = if (maybe_inst) |inst| @as(u64, inst.mem_pages) * 4096 else 0;
+            const guest_ram: u64 = if (maybe_inst) |inst| guestRamBytes(inst) else 0;
             if (is_in) {
-                const v = fw_cfg.ioRead(vmid, port);
-                regs.rax = (regs.rax & 0xFFFF_FFFF_FFFF_FF00) | (v & 0xFF);
+                writeGuestIoValue(regs, size, fw_cfg.ioRead(vmid, port));
             } else {
-                fw_cfg.ioWrite(vmid, port, size, @truncate(regs.rax), guest_ram);
+                const mem_ops: ?fw_cfg.GuestMemOps = if (maybe_inst) |inst| .{
+                    .ctx = inst,
+                    .read = fwCfgReadGuest,
+                    .write = fwCfgWriteGuest,
+                } else null;
+                fw_cfg.ioWriteWithMem(vmid, port, size, readGuestIoValue(regs, size), guest_ram, mem_ops);
             }
         }
         advanceGuestRip();
@@ -2554,6 +2597,18 @@ fn translateGlaToGpa(gla: u64) ?u64 {
     return (pte & 0x000F_FFFF_FFFF_F000) | (gla & 0xFFF);
 }
 
+fn decodeTrappedMmioWrite(regs: *GuestRegs) MmioStore {
+    const rip = vmread(VMCS_GUEST_RIP) orelse return .{ .val = @as(u32, @truncate(regs.rax)), .width = 4 };
+    if (translateGlaToGpa(rip)) |rip_gpa| {
+        if (guestPagePtr(rip_gpa & 0x000F_FFFF_FFFF_F000)) |page| {
+            const rip_off = rip_gpa & 0xFFF;
+            const rip_ptr: [*]const u8 = page + rip_off;
+            return decodeMmioWrite(rip_ptr, @as(usize, @intCast(4096 - rip_off)), regs);
+        }
+    }
+    return .{ .val = @as(u32, @truncate(regs.rax)), .width = 4 };
+}
+
 fn handleEptViolation(regs: *GuestRegs) bool {
     const gpa = vmread(VMCS_GUEST_PHYSICAL_ADDRESS) orelse 0;
     const gla = vmread(VMCS_GUEST_LINEAR_ADDRESS) orelse 0;
@@ -2563,19 +2618,9 @@ fn handleEptViolation(regs: *GuestRegs) bool {
 
     const read_op: ?mmio_decode.ReadOp = if (!is_write) fetchMmioReadOp() else null;
     const read_width: u8 = if (read_op) |r| r.src else 4;
-    var write_width: u8 = 4;
-    var val: u32 = @as(u32, @truncate(regs.rax));
-    if (is_write) {
-        if (translateGlaToGpa(rip)) |rip_gpa| {
-            if (guestPagePtr(rip_gpa & 0x000F_FFFF_FFFF_F000)) |page| {
-                const rip_off = rip_gpa & 0xFFF;
-                const rip_ptr: [*]const u8 = page + rip_off;
-                const st = decodeMmioWrite(rip_ptr, @as(usize, @intCast(4096 - rip_off)), regs);
-                val = st.val;
-                write_width = st.width;
-            }
-        }
-    }
+    const write_st: MmioStore = if (is_write) decodeTrappedMmioWrite(regs) else .{ .val = 0, .width = 4 };
+    const val: u32 = write_st.val;
+    const write_width: u8 = write_st.width;
 
     if (gpa >= VIRTIO_DEV_MMIO_BASE and gpa < VIRTIO_DEV_MMIO_BASE + VIRTIO_DEV_MMIO_SIZE) {
         const vmid = getCurrentInstanceId() orelse return false;
@@ -2711,22 +2756,25 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         advanceGuestRip();
         return true;
     }
-    if (gpa >= pflash.PFLASH_CODE_BASE and gpa < pflash.PFLASH_CODE_BASE + pflash.PFLASH_CODE_SIZE) {
-        const offset = gpa - pflash.PFLASH_CODE_BASE;
-        if (!is_write) {
-            completeMmioRead(regs, read_op, pflash.readCodeMmio(offset, read_width));
+    if (getCurrentInstanceId()) |vmid| {
+        if (pflash.isCodeAddress(vmid, gpa)) {
+            if (!is_write) {
+                if (pflash.readCodeMmioForVm(vmid, gpa, read_width)) |v| {
+                    completeMmioRead(regs, read_op, v);
+                }
+            }
+            advanceGuestRip();
+            return true;
         }
-        advanceGuestRip();
-        return true;
     }
     if (gpa >= pc_platform.PCIE_ECAM_BASE and gpa < pc_platform.PCIE_ECAM_BASE + pc_platform.PCIE_ECAM_SIZE) {
         const vmid = getCurrentInstanceId() orelse return false;
         const inst = microvm_registry.findMutable(vmid) orelse return false;
         const offset = gpa - pc_platform.PCIE_ECAM_BASE;
         if (is_write) {
-            pc_platform.ecamWriteDword(&inst.devices.pci.dev_commands, offset, val, 0xFFFF_FFFF);
+            inst.devices.pci.bus.ecamWrite(offset, val, write_width);
         } else {
-            completeMmioRead(regs, read_op, pc_platform.ecamReadDword(&inst.devices.pci.dev_commands, offset));
+            completeMmioRead(regs, read_op, inst.devices.pci.bus.ecamRead(offset, read_width));
         }
         advanceGuestRip();
         return true;
@@ -2801,13 +2849,16 @@ fn handleEptMisconfig(regs: *GuestRegs) bool {
     const qualification = vmread(VMCS_EXIT_QUALIFICATION) orelse 0;
     const is_write = (qualification & 2) != 0;
 
+    const read_op: ?mmio_decode.ReadOp = if (!is_write) fetchMmioReadOp() else null;
+    const val: u32 = if (is_write) decodeTrappedMmioWrite(regs).val else 0;
+
     if (gpa >= VIRTIO_DEV_MMIO_BASE and gpa < VIRTIO_DEV_MMIO_BASE + VIRTIO_DEV_MMIO_SIZE) {
         const vmid = getCurrentInstanceId() orelse return false;
         const offset = gpa - VIRTIO_DEV_MMIO_BASE;
         if (is_write) {
-            virtio_net.handleWrite(vmid, offset, @as(u32, @truncate(regs.rax)));
+            virtio_net.handleWrite(vmid, offset, val);
         } else {
-            regs.rax = virtio_net.handleRead(vmid, offset);
+            completeMmioRead(regs, read_op, virtio_net.handleRead(vmid, offset));
         }
         advanceGuestRip();
         return true;
@@ -2816,13 +2867,13 @@ fn handleEptMisconfig(regs: *GuestRegs) bool {
         const vmid = getCurrentInstanceId() orelse return false;
         const offset = gpa - virtio_rng.MMIO_BASE_GPA;
         if (is_write) {
-            if (virtio_rng.mmioWrite(vmid, offset, @as(u32, @truncate(regs.rax)))) {
+            if (virtio_rng.mmioWrite(vmid, offset, val)) {
                 if (virtio_rng.processQueue(vmx_hhdm_offset, vmid, translateGpaToHpa) > 0) {
                     injectGuestInterrupt(vmid, 10);
                 }
             }
         } else {
-            regs.rax = virtio_rng.mmioRead(vmid, offset);
+            completeMmioRead(regs, read_op, virtio_rng.mmioRead(vmid, offset));
         }
         advanceGuestRip();
         return true;
@@ -2831,9 +2882,9 @@ fn handleEptMisconfig(regs: *GuestRegs) bool {
         const vmid = getCurrentInstanceId() orelse return false;
         const offset = gpa - VIRTIO_BLK_MMIO_BASE;
         if (is_write) {
-            virtio_blk.handleWrite(vmid, offset, @as(u32, @truncate(regs.rax)));
+            virtio_blk.handleWrite(vmid, offset, val);
         } else {
-            regs.rax = virtio_blk.handleRead(vmid, offset);
+            completeMmioRead(regs, read_op, virtio_blk.handleRead(vmid, offset));
         }
         advanceGuestRip();
         return true;

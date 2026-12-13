@@ -10,6 +10,7 @@ pub const FW_CFG_PORT_DMA_LO: u16 = 0x518;
 
 pub const FW_CFG_SIGNATURE: u16 = 0x0000;
 pub const FW_CFG_ID: u16 = 0x0001;
+pub const FW_CFG_NB_CPUS: u16 = 0x0005;
 pub const FW_CFG_FILE_DIR: u16 = 0x0019;
 pub const FW_CFG_RAMFB_SEL: u16 = 0x0020;
 pub const FW_CFG_ACPI_RSDP_SEL: u16 = 0x0021;
@@ -20,6 +21,16 @@ pub const FW_CFG_DMA_CTL_READ: u32 = 1 << 1;
 pub const FW_CFG_DMA_CTL_SKIP: u32 = 1 << 2;
 pub const FW_CFG_DMA_CTL_SELECT: u32 = 1 << 3;
 pub const FW_CFG_DMA_CTL_WRITE: u32 = 1 << 4;
+
+pub const MAX_DMA_LEN: usize = 64 * 1024;
+pub const FW_CFG_DMA_SIG_HI_LE: u32 = @byteSwap(@as(u32, 0x5145_4D55)); // "QEMU"
+pub const FW_CFG_DMA_SIG_LO_LE: u32 = @byteSwap(@as(u32, 0x2043_4647)); // " CFG"
+
+pub const GuestMemOps = struct {
+    ctx: ?*anyopaque = null,
+    read: *const fn (ctx: ?*anyopaque, gpa: u64, dst: []u8) bool,
+    write: *const fn (ctx: ?*anyopaque, gpa: u64, src: []const u8) bool,
+};
 
 pub const FWCfgDmaAccess = struct {
     control: u32,
@@ -117,6 +128,7 @@ pub const FwCfgState = struct {
     offset: usize = 0,
     dma_addr_hi: u32 = 0,
     dma_addr_lo: u32 = 0,
+    nb_cpus: u16 = 1,
     ramfb_raw: [ramfb.RAMFB_CFG_LEN]u8 = @splat(0),
     ramfb_write_pos: usize = 0,
     ramfb_cfg: ?ramfb.RamfbCfg = null,
@@ -126,6 +138,10 @@ pub const FwCfgState = struct {
     }
 
     pub fn ioWrite(self: *FwCfgState, port: u16, size: u8, val: u32, guest_ram_size: u64) void {
+        self.ioWriteWithMem(port, size, val, guest_ram_size, null);
+    }
+
+    pub fn ioWriteWithMem(self: *FwCfgState, port: u16, size: u8, val: u32, guest_ram_size: u64, mem: ?GuestMemOps) void {
         switch (port) {
             FW_CFG_PORT_SEL => {
                 _ = size;
@@ -144,8 +160,16 @@ pub const FwCfgState = struct {
                     }
                 }
             },
-            FW_CFG_PORT_DMA_HI => self.dma_addr_hi = val,
-            FW_CFG_PORT_DMA_LO => self.dma_addr_lo = val,
+            FW_CFG_PORT_DMA_HI => self.dma_addr_hi = @byteSwap(val),
+            FW_CFG_PORT_DMA_LO => {
+                self.dma_addr_lo = @byteSwap(val);
+                const dma_gpa = (@as(u64, self.dma_addr_hi) << 32) | @as(u64, self.dma_addr_lo);
+                self.dma_addr_hi = 0;
+                self.dma_addr_lo = 0;
+                if (mem) |m| {
+                    _ = self.executeDmaGuest(dma_gpa, m, guest_ram_size);
+                }
+            },
             else => {},
         }
     }
@@ -159,6 +183,11 @@ pub const FwCfgState = struct {
             FW_CFG_ID => blk: {
                 const id_bytes = [_]u8{ 0x03, 0x00, 0x00, 0x00 };
                 break :blk if (idx < id_bytes.len) id_bytes[idx] else 0;
+            },
+            FW_CFG_NB_CPUS => switch (idx) {
+                0 => @truncate(self.nb_cpus),
+                1 => @truncate(self.nb_cpus >> 8),
+                else => 0,
             },
             FW_CFG_FILE_DIR => if (idx < RAMFB_FILE_DIR.len) RAMFB_FILE_DIR[idx] else 0,
             FW_CFG_RAMFB_SEL => if (idx < self.ramfb_raw.len) self.ramfb_raw[idx] else 0,
@@ -186,6 +215,61 @@ pub const FwCfgState = struct {
             self.ramfb_cfg = null;
             return false;
         }
+    }
+
+    pub fn executeDmaGuest(self: *FwCfgState, dma_gpa: u64, mem: GuestMemOps, guest_ram_size: u64) bool {
+        if (dma_gpa > guest_ram_size or 16 > guest_ram_size - dma_gpa) return false;
+        var desc: [16]u8 = undefined;
+        if (!mem.read(mem.ctx, dma_gpa, &desc)) return false;
+
+        const control = std.mem.readInt(u32, desc[0..4], .big);
+        const length = std.mem.readInt(u32, desc[4..8], .big);
+        const address = std.mem.readInt(u64, desc[8..16], .big);
+
+        if ((control & FW_CFG_DMA_CTL_SELECT) != 0) {
+            self.selector = @truncate(control >> 16);
+            self.offset = 0;
+        }
+
+        var ok = false;
+        if ((control & FW_CFG_DMA_CTL_SKIP) != 0) {
+            self.offset +%= @intCast(length);
+            ok = true;
+        } else if ((control & FW_CFG_DMA_CTL_READ) != 0) {
+            if (length <= MAX_DMA_LEN and address <= guest_ram_size and length <= guest_ram_size - address) {
+                ok = true;
+                var done: usize = 0;
+                var chunk: [256]u8 = undefined;
+                while (done < length) {
+                    const n = @min(chunk.len, @as(usize, length) - done);
+                    for (0..n) |i| {
+                        chunk[i] = self.readByteAt(self.offset);
+                        self.offset +%= 1;
+                    }
+                    if (!mem.write(mem.ctx, address + done, chunk[0..n])) {
+                        ok = false;
+                        break;
+                    }
+                    done += n;
+                }
+            }
+        } else if ((control & FW_CFG_DMA_CTL_WRITE) != 0) {
+            if (self.selector == FW_CFG_RAMFB_SEL and length == ramfb.RAMFB_CFG_LEN and
+                address <= guest_ram_size and length <= guest_ram_size - address)
+            {
+                var raw: [ramfb.RAMFB_CFG_LEN]u8 = undefined;
+                if (mem.read(mem.ctx, address, &raw)) {
+                    ok = self.submitRamfbDma(&raw, guest_ram_size);
+                }
+            }
+        } else {
+            ok = (length == 0);
+        }
+
+        var status_be: [4]u8 = undefined;
+        std.mem.writeInt(u32, &status_be, if (ok) 0 else FW_CFG_DMA_CTL_ERROR, .big);
+        _ = mem.write(mem.ctx, dma_gpa, &status_be);
+        return ok;
     }
 
     pub fn executeDma(self: *FwCfgState, desc_bytes: *const [16]u8, guest_buf: []u8, guest_ram_size: u64) bool {
@@ -223,6 +307,17 @@ pub const FwCfgState = struct {
 };
 
 var vm_fw_cfgs: [TARGET_INSTANCES]FwCfgState = @splat(.{});
+var fw_cfg_lock: bool = false;
+
+fn lock() void {
+    while (@atomicRmw(bool, &fw_cfg_lock, .Xchg, true, .acquire)) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn unlock() void {
+    @atomicStore(bool, &fw_cfg_lock, false, .release);
+}
 
 fn stateForVm(vm_id: u32) ?*FwCfgState {
     if (vm_id == 0 or vm_id > TARGET_INSTANCES) return null;
@@ -231,26 +326,45 @@ fn stateForVm(vm_id: u32) ?*FwCfgState {
 
 pub fn resetVm(vm_id: u32) void {
     const st = stateForVm(vm_id) orelse return;
+    lock();
+    defer unlock();
     st.reset();
+}
+
+pub fn configureVm(vm_id: u32, nb_cpus: u16) void {
+    const st = stateForVm(vm_id) orelse return;
+    lock();
+    defer unlock();
+    st.nb_cpus = @max(nb_cpus, 1);
 }
 
 pub fn ioRead(vm_id: u32, port: u16) u32 {
     const st = stateForVm(vm_id) orelse return 0;
+    lock();
+    defer unlock();
     return switch (port) {
         FW_CFG_PORT_DATA => st.ioRead8(),
-        FW_CFG_PORT_DMA_HI => st.dma_addr_hi,
-        FW_CFG_PORT_DMA_LO => st.dma_addr_lo,
+        FW_CFG_PORT_DMA_HI => FW_CFG_DMA_SIG_HI_LE,
+        FW_CFG_PORT_DMA_LO => FW_CFG_DMA_SIG_LO_LE,
         else => 0,
     };
 }
 
 pub fn ioWrite(vm_id: u32, port: u16, size: u8, val: u32, guest_ram_size: u64) void {
+    ioWriteWithMem(vm_id, port, size, val, guest_ram_size, null);
+}
+
+pub fn ioWriteWithMem(vm_id: u32, port: u16, size: u8, val: u32, guest_ram_size: u64, mem: ?GuestMemOps) void {
     const st = stateForVm(vm_id) orelse return;
-    st.ioWrite(port, size, val, guest_ram_size);
+    lock();
+    defer unlock();
+    st.ioWriteWithMem(port, size, val, guest_ram_size, mem);
 }
 
 pub fn getRamfb(vm_id: u32) ?ramfb.RamfbCfg {
     const st = stateForVm(vm_id) orelse return null;
+    lock();
+    defer unlock();
     return st.ramfb_cfg;
 }
 
@@ -321,4 +435,96 @@ test "fw_cfg: DMA engine reads checksummed ACPI RSDP and writes etc/ramfb" {
     std.mem.writeInt(u64, desc[8..16], 0x2000, .big);
     try t.expect(st.executeDma(&desc, &ramfb_buf, guest_ram));
     try t.expectEqual(@as(u32, 800), st.ramfb_cfg.?.width);
+}
+
+fn mockGuestRead(ctx: ?*anyopaque, gpa: u64, dst: []u8) bool {
+    const ram: *[64 * 1024]u8 = @ptrCast(@alignCast(ctx orelse return false));
+    if (gpa > ram.len or dst.len > ram.len - gpa) return false;
+    const off: usize = @intCast(gpa);
+    @memcpy(dst, ram[off .. off + dst.len]);
+    return true;
+}
+
+fn mockGuestWrite(ctx: ?*anyopaque, gpa: u64, src: []const u8) bool {
+    const ram: *[64 * 1024]u8 = @ptrCast(@alignCast(ctx orelse return false));
+    if (gpa > ram.len or src.len > ram.len - gpa) return false;
+    const off: usize = @intCast(gpa);
+    @memcpy(ram[off .. off + src.len], src);
+    return true;
+}
+
+test "fw_cfg: DMA signature, NB_CPUS, port-triggered DMA read/write, and OOB error" {
+    const t = std.testing;
+    resetVm(1);
+    configureVm(1, 4);
+
+    // 1. DMA signature ports return "QEMU CFG" when byte-swapped as OVMF QemuFwCfgLib does.
+    try t.expectEqual(@as(u32, 0x5145_4D55), @byteSwap(ioRead(1, FW_CFG_PORT_DMA_HI)));
+    try t.expectEqual(@as(u32, 0x2043_4647), @byteSwap(ioRead(1, FW_CFG_PORT_DMA_LO)));
+
+    // 2. FW_CFG_NB_CPUS returns little-endian u16 count.
+    ioWrite(1, FW_CFG_PORT_SEL, 2, FW_CFG_NB_CPUS, 64 * 1024);
+    const lo_cpu: u16 = @truncate(ioRead(1, FW_CFG_PORT_DATA));
+    const hi_cpu: u16 = @truncate(ioRead(1, FW_CFG_PORT_DATA));
+    try t.expectEqual(@as(u16, 4), lo_cpu | (hi_cpu << 8));
+
+    var mock_ram: [64 * 1024]u8 = @splat(0);
+    const mem: GuestMemOps = .{
+        .ctx = &mock_ram,
+        .read = mockGuestRead,
+        .write = mockGuestWrite,
+    };
+
+    // 3. Port-triggered DMA READ of ACPI RSDP and ACPI tables into mock guest RAM.
+    const desc_gpa: u64 = 0x1000;
+    const rsdp_gpa: u64 = 0x2000;
+    std.mem.writeInt(u32, mock_ram[desc_gpa..][0..4], (@as(u32, FW_CFG_ACPI_RSDP_SEL) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_READ, .big);
+    std.mem.writeInt(u32, mock_ram[desc_gpa + 4 ..][0..4], ACPI_RSDP_LEN, .big);
+    std.mem.writeInt(u64, mock_ram[desc_gpa + 8 ..][0..8], rsdp_gpa, .big);
+
+    ioWriteWithMem(1, FW_CFG_PORT_DMA_HI, 4, @byteSwap(@as(u32, @truncate(desc_gpa >> 32))), mock_ram.len, mem);
+    ioWriteWithMem(1, FW_CFG_PORT_DMA_LO, 4, @byteSwap(@as(u32, @truncate(desc_gpa))), mock_ram.len, mem);
+    try t.expectEqual(@as(u32, 0), std.mem.readInt(u32, mock_ram[desc_gpa..][0..4], .big));
+    try t.expectEqualSlices(u8, "RSD PTR ", mock_ram[rsdp_gpa..][0..8]);
+    try t.expectEqual(@as(u32, 0), vm_fw_cfgs[0].dma_addr_hi);
+    try t.expectEqual(@as(u32, 0), vm_fw_cfgs[0].dma_addr_lo);
+
+    const tables_gpa: u64 = 0x2400;
+    std.mem.writeInt(u32, mock_ram[desc_gpa..][0..4], (@as(u32, FW_CFG_ACPI_TABLES_SEL) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_READ, .big);
+    std.mem.writeInt(u32, mock_ram[desc_gpa + 4 ..][0..4], ACPI_TABLES_LEN, .big);
+    std.mem.writeInt(u64, mock_ram[desc_gpa + 8 ..][0..8], tables_gpa, .big);
+
+    ioWriteWithMem(1, FW_CFG_PORT_DMA_HI, 4, 0, mock_ram.len, mem);
+    ioWriteWithMem(1, FW_CFG_PORT_DMA_LO, 4, @byteSwap(@as(u32, @truncate(desc_gpa))), mock_ram.len, mem);
+    try t.expectEqual(@as(u32, 0), std.mem.readInt(u32, mock_ram[desc_gpa..][0..4], .big));
+    try t.expectEqualSlices(u8, "XSDT", mock_ram[tables_gpa..][0..4]);
+
+    // 4. Port-triggered DMA WRITE of etc/ramfb updates getRamfb(1).
+    const ramfb_gpa: u64 = 0x3000;
+    std.mem.writeInt(u64, mock_ram[ramfb_gpa..][0..8], 0x4000, .big);
+    std.mem.writeInt(u32, mock_ram[ramfb_gpa + 8 ..][0..4], ramfb.DRM_FORMAT_XRGB8888, .big);
+    std.mem.writeInt(u32, mock_ram[ramfb_gpa + 12 ..][0..4], 0, .big);
+    std.mem.writeInt(u32, mock_ram[ramfb_gpa + 16 ..][0..4], 64, .big);
+    std.mem.writeInt(u32, mock_ram[ramfb_gpa + 20 ..][0..4], 64, .big);
+    std.mem.writeInt(u32, mock_ram[ramfb_gpa + 24 ..][0..4], 64 * 4, .big);
+
+    std.mem.writeInt(u32, mock_ram[desc_gpa..][0..4], (@as(u32, FW_CFG_RAMFB_SEL) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE, .big);
+    std.mem.writeInt(u32, mock_ram[desc_gpa + 4 ..][0..4], ramfb.RAMFB_CFG_LEN, .big);
+    std.mem.writeInt(u64, mock_ram[desc_gpa + 8 ..][0..8], ramfb_gpa, .big);
+
+    ioWriteWithMem(1, FW_CFG_PORT_DMA_HI, 4, 0, mock_ram.len, mem);
+    ioWriteWithMem(1, FW_CFG_PORT_DMA_LO, 4, @byteSwap(@as(u32, @truncate(desc_gpa))), mock_ram.len, mem);
+    try t.expectEqual(@as(u32, 0), std.mem.readInt(u32, mock_ram[desc_gpa..][0..4], .big));
+    try t.expectEqual(@as(u32, 64), getRamfb(1).?.width);
+
+    // 5. Out-of-bounds DMA address flags FW_CFG_DMA_CTL_ERROR and preserves valid ramfb.
+    std.mem.writeInt(u32, mock_ram[desc_gpa..][0..4], (@as(u32, FW_CFG_ACPI_RSDP_SEL) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_READ, .big);
+    std.mem.writeInt(u32, mock_ram[desc_gpa + 4 ..][0..4], ACPI_RSDP_LEN, .big);
+    std.mem.writeInt(u64, mock_ram[desc_gpa + 8 ..][0..8], mock_ram.len + 0x100, .big);
+
+    ioWriteWithMem(1, FW_CFG_PORT_DMA_HI, 4, 0, mock_ram.len, mem);
+    ioWriteWithMem(1, FW_CFG_PORT_DMA_LO, 4, @byteSwap(@as(u32, @truncate(desc_gpa))), mock_ram.len, mem);
+    try t.expectEqual(FW_CFG_DMA_CTL_ERROR, std.mem.readInt(u32, mock_ram[desc_gpa..][0..4], .big));
+    try t.expectEqual(@as(u32, 64), getRamfb(1).?.width);
+    resetVm(1);
 }
