@@ -16,6 +16,7 @@ const efi_vars = @import("../../vmm/efi_vars.zig");
 const vtpm = @import("../../vmm/vtpm.zig");
 const uefi_firmware = @import("../../vmm/uefi_firmware.zig");
 const vlapic = @import("../../vmm/vlapic.zig");
+const vioapic = @import("../../vmm/vioapic.zig");
 const buffer_grant = @import("../../vmm/buffer_grant.zig");
 const dipc = @import("../../ipc/dipc.zig");
 const microvm_bridge = @import("../../vmm/microvm_bridge.zig");
@@ -2572,8 +2573,37 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         const offset = gpa - LAPIC_MMIO_BASE;
         if (is_write) {
             lapicWrite(offset, val);
+            if (getCurrentInstanceId()) |vmid| {
+                const cur_vcpu = getCurrentVcpuIdx();
+                const action = vlapic.writeMmio(vmid, cur_vcpu, @truncate(offset), val);
+                switch (action) {
+                    .none => {},
+                    .start_ap => |ap| {
+                        serialWrite("VMX: vlapic AP SIPI vector=0x");
+                        printHex(ap.vector);
+                        serialWrite("\n");
+                    },
+                    .inject_fixed => |fx| {
+                        const self_bit: u32 = @as(u32, 1) << @intCast(cur_vcpu & 31);
+                        if ((fx.target_mask & ~self_bit) != 0) {
+                            queuePendingExtIrq(vmid, fx.vector);
+                        }
+                    },
+                }
+            }
         } else {
             regs.rax = lapicRead(offset);
+        }
+        advanceGuestRip();
+        return true;
+    }
+    if (gpa >= vioapic.IOAPIC_MMIO_BASE and gpa < vioapic.IOAPIC_MMIO_BASE + vioapic.IOAPIC_MMIO_SIZE) {
+        const vmid = getCurrentInstanceId() orelse return false;
+        const offset: u32 = @truncate(gpa - vioapic.IOAPIC_MMIO_BASE);
+        if (is_write) {
+            vioapic.writeMmio(vmid, offset, val);
+        } else {
+            regs.rax = vioapic.readMmio(vmid, offset);
         }
         advanceGuestRip();
         return true;
@@ -4514,6 +4544,7 @@ pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
     efi_vars.resetInstance(instance.instance_id);
     vtpm.resetInstance(instance.instance_id);
     vlapic.resetVm(instance.instance_id);
+    vioapic.resetVm(instance.instance_id);
     buffer_grant.releaseAllForVm(instance.instance_id);
     if (instance.instance_id >= 1 and instance.instance_id <= microvm_registry.TARGET_INSTANCES) {
         guest_syscall_msrs[instance.instance_id - 1] = @splat(.{});
