@@ -600,6 +600,8 @@ pub const IdempotencyRecord = struct {
 pub const ReplicatedStateMachine = struct {
     entries: [MAX_LOG_ENTRIES]LogEntry = @splat(.{}),
     log_len: u32 = 0,
+    snapshot_last_index: u32 = 0,
+    snapshot_last_term: u64 = 0,
     commit_index: u32 = 0,
     last_applied: u32 = 0,
     desired_revision: u64 = 0,
@@ -620,13 +622,48 @@ pub const ReplicatedStateMachine = struct {
         status: ReconcileStatus,
     };
 
+    pub fn activeCount(self: *const ReplicatedStateMachine) usize {
+        if (self.log_len <= self.snapshot_last_index) return 0;
+        return @as(usize, self.log_len - self.snapshot_last_index);
+    }
+
+    pub fn termAt(self: *const ReplicatedStateMachine, logical_index: u32) ?u64 {
+        if (logical_index == 0) return 0;
+        if (logical_index == self.snapshot_last_index) return self.snapshot_last_term;
+        if (logical_index < self.snapshot_last_index or logical_index > self.log_len) return null;
+        return self.entries[@as(usize, logical_index - self.snapshot_last_index - 1)].term;
+    }
+
+    pub fn entryAt(self: *const ReplicatedStateMachine, logical_index: u32) ?*const LogEntry {
+        if (logical_index <= self.snapshot_last_index or logical_index > self.log_len) return null;
+        return &self.entries[@as(usize, logical_index - self.snapshot_last_index - 1)];
+    }
+
+    /// Compact applied log entries through `up_to_index` into snapshot metadata,
+    /// shifting any uncompacted tail entries down so the log never hits `MAX_LOG_ENTRIES`.
+    pub fn compactThrough(self: *ReplicatedStateMachine, up_to_index: u32) bool {
+        if (up_to_index <= self.snapshot_last_index or up_to_index > self.last_applied) return false;
+        const new_snap_term = self.termAt(up_to_index) orelse return false;
+        const drop: usize = @as(usize, up_to_index - self.snapshot_last_index);
+        const cur_active = self.activeCount();
+        const remaining = if (cur_active > drop) cur_active - drop else 0;
+        for (0..remaining) |i| {
+            self.entries[i] = self.entries[i + drop];
+        }
+        for (remaining..MAX_LOG_ENTRIES) |i| {
+            self.entries[i] = .{};
+        }
+        self.snapshot_last_index = up_to_index;
+        self.snapshot_last_term = new_snap_term;
+        return true;
+    }
+
     pub fn lastLogIndex(self: *const ReplicatedStateMachine) u32 {
         return self.log_len;
     }
 
     pub fn lastLogTerm(self: *const ReplicatedStateMachine) u64 {
-        if (self.log_len == 0) return 0;
-        return self.entries[self.log_len - 1].term;
+        return self.termAt(self.log_len) orelse self.snapshot_last_term;
     }
 
     pub fn lookupIdempotency(self: *const ReplicatedStateMachine, key: IdempotencyKey) ?*const IdempotencyRecord {
@@ -677,10 +714,16 @@ pub const ReplicatedStateMachine = struct {
                 .status = existing.status,
             };
         }
-        if (self.log_len >= MAX_LOG_ENTRIES) return error.LogFull;
+        if (self.activeCount() >= MAX_LOG_ENTRIES) {
+            if (self.last_applied > self.snapshot_last_index) {
+                _ = self.compactThrough(self.last_applied);
+            }
+        }
+        if (self.activeCount() >= MAX_LOG_ENTRIES) return error.LogFull;
 
         const next_idx = self.log_len + 1;
-        self.entries[self.log_len] = .{
+        const slot = self.activeCount();
+        self.entries[slot] = .{
             .index = next_idx,
             .op = op,
             .term = term,
@@ -719,24 +762,34 @@ pub const ReplicatedStateMachine = struct {
         consensus.leader_node_id = req.leader_node_id;
         consensus.timer_ticks = 0;
 
-        if (req.prev_log_index > self.log_len) return false;
-        if (req.prev_log_index > 0 and self.entries[req.prev_log_index - 1].term != req.prev_log_term) {
+        if (req.prev_log_index < self.snapshot_last_index or req.prev_log_index > self.log_len) return false;
+        const prev_term = self.termAt(req.prev_log_index) orelse return false;
+        if (req.prev_log_index > 0 and prev_term != req.prev_log_term) {
             return false;
         }
 
         if (req.entry_count > 0) {
             const idx = req.entry.index;
-            if (idx == 0 or idx > MAX_LOG_ENTRIES or idx != req.prev_log_index + 1) return false;
-            // Raft §5.3: if an existing entry conflicts with a new one (same index, different term),
-            // delete the existing entry and all that follow it before appending.
-            if (idx <= self.log_len and self.entries[idx - 1].term != req.entry.term) {
-                self.log_len = idx - 1;
+            if (idx == 0 or idx != req.prev_log_index + 1) return false;
+            if (idx > self.snapshot_last_index) {
+                if (@as(usize, idx - self.snapshot_last_index) > MAX_LOG_ENTRIES) {
+                    if (self.last_applied > self.snapshot_last_index) {
+                        _ = self.compactThrough(self.last_applied);
+                    }
+                    if (@as(usize, idx - self.snapshot_last_index) > MAX_LOG_ENTRIES) return false;
+                }
+                const slot = @as(usize, idx - self.snapshot_last_index - 1);
+                // Raft §5.3: if an existing entry conflicts with a new one (same index, different term),
+                // delete the existing entry and all that follow it before appending.
+                if (idx <= self.log_len and self.entries[slot].term != req.entry.term) {
+                    self.log_len = idx - 1;
+                }
+                self.entries[slot] = req.entry;
+                if (idx > self.log_len) {
+                    self.log_len = idx;
+                }
+                self.recordIdempotency(req.entry.idempotency, idx, .accepted);
             }
-            self.entries[idx - 1] = req.entry;
-            if (idx > self.log_len) {
-                self.log_len = idx;
-            }
-            self.recordIdempotency(req.entry.idempotency, idx, .accepted);
         }
 
         if (req.leader_commit > self.commit_index) {
@@ -770,7 +823,7 @@ pub const ReplicatedStateMachine = struct {
         // Advance commit_index if quorum of nodes (leader + peers) have replicated up to n
         var n = self.log_len;
         while (n > self.commit_index) : (n -= 1) {
-            if (self.entries[n - 1].term != consensus.current_term) continue;
+            if ((self.termAt(n) orelse 0) != consensus.current_term) continue;
             var acked: u32 = 1; // leader itself
             for (self.peer_match_index) |m| {
                 if (m >= n) acked += 1;
@@ -790,8 +843,9 @@ pub const ReplicatedStateMachine = struct {
         while (self.last_applied < self.commit_index) {
             self.last_applied += 1;
             self.desired_revision += 1;
-            const e = self.entries[self.last_applied - 1];
-            self.recordIdempotency(e.idempotency, e.index, .committed);
+            if (self.entryAt(self.last_applied)) |e| {
+                self.recordIdempotency(e.idempotency, e.index, .committed);
+            }
         }
         self.reconcile_status = if (self.observed_revision >= self.desired_revision) .applied else .reconciling;
     }
@@ -1699,6 +1753,49 @@ test "clusterd_protocol: HMAC-SHA256 RPC authentication rejects zeroed and tampe
     try t.expect(verifyRpcMac(key, "CATENARY-RAFT-RV-V1", bytes[0 .. bytes.len - 32], req.signature));
     req.term = 6; // tamper after signing
     try t.expect(!verifyRpcMac(key, "CATENARY-RAFT-RV-V1", std.mem.asBytes(&req)[0 .. bytes.len - 32], req.signature));
+}
+
+test "clusterd_protocol: Raft log compaction slides past MAX_LOG_ENTRIES without hitting LogFull" {
+    const t = @import("std").testing;
+    var leader_rsm = ReplicatedStateMachine{};
+    var follower_rsm = ReplicatedStateMachine{};
+    var follower_cons = ConsensusState{};
+
+    // Propose, replicate, and commit 48 sequential mutations (> MAX_LOG_ENTRIES = 32)
+    var i: u32 = 1;
+    while (i <= 48) : (i += 1) {
+        const prop = try leader_rsm.proposeMutation(
+            1,
+            1,
+            .vm_create,
+            .{ .caller_id = 1, .client_seq = i, .body_hash = i },
+            1,
+            i,
+            @splat(0),
+        );
+        try t.expectEqual(i, prop.index);
+        const entry = leader_rsm.entryAt(prop.index).?.*;
+        const ae = AppendEntriesPayload{
+            .term = 1,
+            .leader_node_id = 1,
+            .prev_log_index = prop.index - 1,
+            .prev_log_term = leader_rsm.termAt(prop.index - 1).?,
+            .leader_commit = leader_rsm.commit_index,
+            .entry_count = 1,
+            .entry = entry,
+            .signature = @splat(0),
+        };
+        try t.expect(follower_rsm.handleAppendEntries(&follower_cons, &ae));
+        leader_rsm.commitUpTo(prop.index);
+        follower_rsm.commitUpTo(prop.index);
+    }
+
+    try t.expectEqual(@as(u32, 48), leader_rsm.lastLogIndex());
+    try t.expectEqual(@as(u32, 48), follower_rsm.lastLogIndex());
+    try t.expect(leader_rsm.snapshot_last_index >= 32);
+    try t.expect(follower_rsm.snapshot_last_index >= 32);
+    try t.expectEqual(@as(u64, 1), leader_rsm.lastLogTerm());
+    try t.expectEqual(@as(?u64, 1), leader_rsm.termAt(leader_rsm.snapshot_last_index));
 }
 
 

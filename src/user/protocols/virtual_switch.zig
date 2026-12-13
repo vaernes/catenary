@@ -329,6 +329,158 @@ pub const Switch = struct {
         return port.generation;
     }
 
+    /// Built-in RFC 2131 DHCPv4 responder for bound MicroVM ports.
+    /// Intercepts UDP 68 -> 67 DISCOVER/REQUEST frames from a bound VM (anti-spoof checked)
+    /// and writes a complete Ethernet+IPv4+UDP+DHCPv4 OFFER/ACK reply assigning the VM's
+    /// host-configured IPv4 address, /24 mask, gateway, and DNS.
+    pub fn tryBuildDhcpv4Reply(
+        self: *const Switch,
+        source_id: PortId,
+        source_generation: AttachmentGeneration,
+        frame: []const u8,
+        out_frame: []u8,
+    ) ?usize {
+        const DHCP_LEN: usize = 276; // 240B BOOTP+cookie + 34B options + 2B pad
+        const REPLY_LEN: usize = 14 + 20 + 8 + DHCP_LEN; // 318 bytes
+        if (out_frame.len < REPLY_LEN) return null;
+        if (frame.len < 14 + 20 + 8 + 240) return null;
+
+        const port = self.findPortConst(source_id) orelse return null;
+        if (port.generation != source_generation or port.config.ipv4_count == 0) return null;
+        if (!std.mem.eql(u8, frame[6..12], &port.config.mac)) return null;
+        if (std.mem.readInt(u16, frame[12..14], .big) != 0x0800) return null;
+
+        const ip = frame[14..];
+        const version = ip[0] >> 4;
+        const ihl = @as(usize, ip[0] & 0x0F) * 4;
+        if (version != 4 or ihl < 20 or ip.len < ihl + 8 + 240) return null;
+        if (ip[9] != 17) return null; // UDP
+
+        const udp = ip[ihl..];
+        const src_port = std.mem.readInt(u16, udp[0..2], .big);
+        const dst_port = std.mem.readInt(u16, udp[2..4], .big);
+        if (src_port != 68 or dst_port != 67) return null;
+
+        const dhcp = udp[8..];
+        if (dhcp[0] != 1 or dhcp[1] != 1 or dhcp[2] != 6) return null; // BOOTREQUEST, Ethernet, 6B
+        if (!std.mem.eql(u8, dhcp[28..34], &port.config.mac)) return null;
+        if (dhcp[236] != 99 or dhcp[237] != 130 or dhcp[238] != 83 or dhcp[239] != 99) return null;
+
+        // Parse DHCP option 53 (Message Type)
+        var req_type: u8 = 0;
+        var opt_i: usize = 240;
+        while (opt_i < dhcp.len) {
+            const code = dhcp[opt_i];
+            if (code == 255) break; // End
+            if (code == 0) {
+                opt_i += 1;
+                continue;
+            }
+            if (opt_i + 1 >= dhcp.len) break;
+            const olen: usize = dhcp[opt_i + 1];
+            if (opt_i + 2 + olen > dhcp.len) break;
+            if (code == 53 and olen == 1) {
+                req_type = dhcp[opt_i + 2];
+                break;
+            }
+            opt_i += 2 + olen;
+        }
+        const reply_type: u8 = switch (req_type) {
+            1 => 2, // DISCOVER -> OFFER
+            3 => 5, // REQUEST -> ACK
+            else => return null,
+        };
+
+        const yiaddr = port.config.ipv4_addresses[0];
+        const server_ip = [4]u8{ yiaddr[0], yiaddr[1], yiaddr[2], if (yiaddr[3] == 1) 254 else 1 };
+        const server_mac = [6]u8{ 0x02, 0xCA, 0xFE, 0x00, 0x00, 0x01 };
+        const bcast_flag = (std.mem.readInt(u16, dhcp[10..12], .big) & 0x8000) != 0;
+
+        @memset(out_frame[0..REPLY_LEN], 0);
+
+        // Ethernet header
+        if (bcast_flag) {
+            @memset(out_frame[0..6], 0xFF);
+        } else {
+            @memcpy(out_frame[0..6], &port.config.mac);
+        }
+        @memcpy(out_frame[6..12], &server_mac);
+        std.mem.writeInt(u16, out_frame[12..14], 0x0800, .big);
+
+        // IPv4 header
+        const out_ip = out_frame[14..34];
+        out_ip[0] = 0x45;
+        std.mem.writeInt(u16, out_ip[2..4], @intCast(20 + 8 + DHCP_LEN), .big);
+        out_ip[8] = 64; // TTL
+        out_ip[9] = 17; // UDP
+        @memcpy(out_ip[12..16], &server_ip);
+        if (bcast_flag) {
+            @memset(out_ip[16..20], 0xFF);
+        } else {
+            @memcpy(out_ip[16..20], &yiaddr);
+        }
+        var csum: u32 = 0;
+        var wi: usize = 0;
+        while (wi < 20) : (wi += 2) {
+            csum += (@as(u32, out_ip[wi]) << 8) | out_ip[wi + 1];
+        }
+        while ((csum >> 16) != 0) csum = (csum & 0xFFFF) + (csum >> 16);
+        std.mem.writeInt(u16, out_ip[10..12], @truncate(~csum), .big);
+
+        // UDP header (checksum 0 is valid for IPv4 UDP per RFC 768)
+        const out_udp = out_frame[34..42];
+        std.mem.writeInt(u16, out_udp[0..2], 67, .big);
+        std.mem.writeInt(u16, out_udp[2..4], 68, .big);
+        std.mem.writeInt(u16, out_udp[4..6], @intCast(8 + DHCP_LEN), .big);
+
+        // DHCPv4 payload (276 bytes)
+        const out_dhcp = out_frame[42 .. 42 + DHCP_LEN];
+        out_dhcp[0] = 2; // BOOTREPLY
+        out_dhcp[1] = 1; // Ethernet
+        out_dhcp[2] = 6; // MAC len
+        @memcpy(out_dhcp[4..8], dhcp[4..8]); // xid
+        @memcpy(out_dhcp[10..12], dhcp[10..12]); // flags
+        @memcpy(out_dhcp[16..20], &yiaddr); // yiaddr
+        @memcpy(out_dhcp[20..24], &server_ip); // siaddr
+        @memcpy(out_dhcp[28..34], &port.config.mac); // chaddr
+        out_dhcp[236] = 99;
+        out_dhcp[237] = 130;
+        out_dhcp[238] = 83;
+        out_dhcp[239] = 99;
+
+        // Options (32 bytes starting at 240)
+        var o: usize = 240;
+        out_dhcp[o] = 53;
+        out_dhcp[o + 1] = 1;
+        out_dhcp[o + 2] = reply_type;
+        o += 3;
+        out_dhcp[o] = 54;
+        out_dhcp[o + 1] = 4;
+        @memcpy(out_dhcp[o + 2 .. o + 6], &server_ip);
+        o += 6;
+        out_dhcp[o] = 51;
+        out_dhcp[o + 1] = 4;
+        std.mem.writeInt(u32, out_dhcp[o + 2 .. o + 6][0..4], 3600, .big);
+        o += 6;
+        out_dhcp[o] = 1;
+        out_dhcp[o + 1] = 4;
+        out_dhcp[o + 2] = 255;
+        out_dhcp[o + 3] = 255;
+        out_dhcp[o + 4] = 255;
+        out_dhcp[o + 5] = 0;
+        o += 6;
+        out_dhcp[o] = 3;
+        out_dhcp[o + 1] = 4;
+        @memcpy(out_dhcp[o + 2 .. o + 6], &server_ip);
+        o += 6;
+        out_dhcp[o] = 6;
+        out_dhcp[o + 1] = 4;
+        @memcpy(out_dhcp[o + 2 .. o + 6], &server_ip);
+        o += 6;
+        out_dhcp[o] = 255; // End
+        return REPLY_LEN;
+    }
+
     pub fn validateEgressForOverlay(
         self: *const Switch,
         source_id: PortId,
@@ -1702,4 +1854,60 @@ test "virtual_switch: phase23 overlay egress validation and remote ingress polic
     const rev_frame = buildUdpFrame(mac_b, mac_a, 0x0800, &wide_b, &wide_a, 17);
     try std.testing.expectEqual(@as(usize, 0), sw_a.decideRemoteIngress(1, &rev_frame, false).count);
     try std.testing.expectEqual(@as(usize, 1), sw_a.decideRemoteIngress(1, &rev_frame, true).count);
+}
+
+test "virtual_switch built-in DHCPv4 responder issues OFFER and ACK for bound VM and rejects spoofed MAC" {
+    var sw = Switch{};
+    const mac = [6]u8{ 0x02, 0xCA, 0x00, 0x00, 0x00, 0x05 };
+    const ip = [4]u8{ 10, 77, 0, 5 };
+    var cfg = PortConfig{
+        .id = 5,
+        .segment = 1,
+        .mac = mac,
+        .ipv4_count = 1,
+    };
+    cfg.ipv4_addresses[0] = ip;
+    const gen = sw.attach(cfg) orelse return error.TestUnexpectedResult;
+
+    // Craft a minimal DHCPDISCOVER (UDP 68 -> 67)
+    var req: [14 + 20 + 8 + 244]u8 = @splat(0);
+    @memset(req[0..6], 0xFF);
+    @memcpy(req[6..12], &mac);
+    std.mem.writeInt(u16, req[12..14], 0x0800, .big);
+    req[14] = 0x45;
+    req[14 + 9] = 17;
+    std.mem.writeInt(u16, req[34..36], 68, .big);
+    std.mem.writeInt(u16, req[36..38], 67, .big);
+    req[42] = 1; // BOOTREQUEST
+    req[43] = 1; // Ethernet
+    req[44] = 6; // MAC len
+    std.mem.writeInt(u32, req[46..50], 0xCAFE_BEEF, .big); // xid
+    @memcpy(req[42 + 28 .. 42 + 34], &mac);
+    req[42 + 236] = 99;
+    req[42 + 237] = 130;
+    req[42 + 238] = 83;
+    req[42 + 239] = 99;
+    req[42 + 240] = 53;
+    req[42 + 241] = 1;
+    req[42 + 242] = 1; // DHCPDISCOVER
+    req[42 + 243] = 255;
+
+    var reply: [384]u8 = undefined;
+    const offer_len = sw.tryBuildDhcpv4Reply(5, gen, &req, &reply) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 318), offer_len);
+    try std.testing.expectEqualSlices(u8, &mac, reply[0..6]);
+    try std.testing.expectEqual(@as(u8, 2), reply[42]); // BOOTREPLY
+    try std.testing.expectEqual(@as(u32, 0xCAFE_BEEF), std.mem.readInt(u32, reply[46..50], .big));
+    try std.testing.expectEqualSlices(u8, &ip, reply[42 + 16 .. 42 + 20]); // yiaddr
+    try std.testing.expectEqual(@as(u8, 2), reply[42 + 242]); // DHCPOFFER
+
+    // Switch to DHCPREQUEST -> expects DHCPACK (5)
+    req[42 + 242] = 3;
+    const ack_len = sw.tryBuildDhcpv4Reply(5, gen, &req, &reply) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 318), ack_len);
+    try std.testing.expectEqual(@as(u8, 5), reply[42 + 242]); // DHCPACK
+
+    // Spoofed chaddr MAC must be rejected
+    req[42 + 33] ^= 0xFF;
+    try std.testing.expectEqual(@as(?usize, null), sw.tryBuildDhcpv4Reply(5, gen, &req, &reply));
 }

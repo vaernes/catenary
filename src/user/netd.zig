@@ -1031,11 +1031,17 @@ fn vswitchShouldLog(slot: usize) bool {
 
 fn handleGuestFrame(page_hdr: *align(1) const lib.PageHeader, frame: []const u8) void {
     const vmid = microvmIdFromTxEndpoint(page_hdr.src.endpoint) orelse return;
+    var dhcp_reply: [320]u8 = undefined;
     acquireSwitchLock();
     const generation = g_virtual_switch.currentGeneration(vmid) orelse {
         releaseSwitchLock();
         return;
     };
+    if (g_virtual_switch.tryBuildDhcpv4Reply(vmid, generation, frame, &dhcp_reply)) |reply_len| {
+        releaseSwitchLock();
+        sendGuestFrameToMicrovm(vmid, dhcp_reply[0..reply_len]);
+        return;
+    }
     const decision = g_virtual_switch.decideCounted(vmid, generation, frame);
     var egress_allow: ?virtual_switch.OverlayEgressAllow = null;
     if (decision.count == 0 and decision.drop_reason == .no_eligible_destination) {

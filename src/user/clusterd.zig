@@ -1576,12 +1576,12 @@ fn handleClusterdProtocol(
                     0,
                     @splat(0),
                 )) |prop| {
-                    const entry = g_rsm.entries[prop.index - 1];
+                    const entry = (g_rsm.entryAt(prop.index) orelse return).*;
                     var ae = clusterd_proto.AppendEntriesPayload{
                         .term = g_consensus.current_term,
                         .leader_node_id = g_local_node_id,
                         .prev_log_index = prop.index - 1,
-                        .prev_log_term = if (prop.index > 1) g_rsm.entries[prop.index - 2].term else 0,
+                        .prev_log_term = g_rsm.termAt(prop.index - 1) orelse 0,
                         .leader_commit = g_rsm.commit_index,
                         .entry_count = 1,
                         .entry = entry,
