@@ -855,6 +855,7 @@ pub const ReplicatedStateMachine = struct {
             consensus.votes_granted = 0;
         }
         consensus.leader_node_id = snap.leader_node_id;
+        consensus.timer_ticks = 0;
         if (snap.last_included_index > self.snapshot_last_index) {
             self.entries = @splat(.{});
             self.snapshot_last_index = snap.last_included_index;
@@ -862,6 +863,66 @@ pub const ReplicatedStateMachine = struct {
             self.log_len = snap.last_included_index;
             if (self.commit_index < snap.last_included_index) self.commit_index = snap.last_included_index;
             if (self.last_applied < snap.last_included_index) self.last_applied = snap.last_included_index;
+        }
+        return true;
+    }
+
+    pub fn computeStateHash(self: *const ReplicatedStateMachine) [32]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var buf4: [4]u8 = undefined;
+        var buf8: [8]u8 = undefined;
+        std.mem.writeInt(u32, &buf4, self.snapshot_last_index, .little);
+        hasher.update(&buf4);
+        std.mem.writeInt(u64, &buf8, self.snapshot_last_term, .little);
+        hasher.update(&buf8);
+        std.mem.writeInt(u32, &buf4, self.commit_index, .little);
+        hasher.update(&buf4);
+        std.mem.writeInt(u32, &buf4, self.last_applied, .little);
+        hasher.update(&buf4);
+        std.mem.writeInt(u64, &buf8, self.desired_revision, .little);
+        hasher.update(&buf8);
+        std.mem.writeInt(u64, &buf8, self.observed_revision, .little);
+        hasher.update(&buf8);
+        var out: [32]u8 = undefined;
+        hasher.final(&out);
+        return out;
+    }
+
+    pub fn needsInstallSnapshot(self: *const ReplicatedStateMachine, peer_node_id: u32) bool {
+        const slot = peer_node_id % 16;
+        return self.snapshot_last_index > 0 and self.peer_match_index[slot] < self.snapshot_last_index;
+    }
+
+    pub fn buildInstallSnapshot(self: *const ReplicatedStateMachine, term: u64, leader_node_id: u32) ?InstallSnapshotPayload {
+        if (self.snapshot_last_index == 0) return null;
+        return .{
+            .term = term,
+            .leader_node_id = leader_node_id,
+            .last_included_index = self.snapshot_last_index,
+            .last_included_term = self.snapshot_last_term,
+            .state_hash = self.computeStateHash(),
+            .signature = @splat(0),
+        };
+    }
+
+    pub fn handleInstallSnapshotReply(
+        self: *ReplicatedStateMachine,
+        consensus: *ConsensusState,
+        reply: *align(1) const InstallSnapshotReplyPayload,
+    ) bool {
+        if (reply.term > consensus.current_term) {
+            consensus.current_term = reply.term;
+            consensus.role = .follower;
+            consensus.voted_for = null;
+            consensus.votes_granted = 0;
+            return false;
+        }
+        if (consensus.role != .leader or reply.term != consensus.current_term or !reply.accepted) {
+            return false;
+        }
+        const slot = reply.follower_node_id % 16;
+        if (reply.applied_index > self.peer_match_index[slot]) {
+            self.peer_match_index[slot] = reply.applied_index;
         }
         return true;
     }
@@ -966,6 +1027,14 @@ pub const FenceTable = struct {
                     .verified = verified,
                 };
                 return;
+            }
+        }
+    }
+
+    pub fn clearFence(self: *FenceTable, node_id: u32) void {
+        for (&self.records) |*r| {
+            if (r.used and r.node_id == node_id) {
+                r.* = .{};
             }
         }
     }
@@ -1906,6 +1975,70 @@ test "clusterd_protocol: InstallSnapshot catches up lagging follower and resumes
     };
     try t.expect(follower_rsm.handleAppendEntries(&follower_cons, &ae));
     try t.expectEqual(@as(u32, 41), follower_rsm.lastLogIndex());
+}
+
+test "clusterd_protocol: leader InstallSnapshot build/reply lifecycle and FenceTable.clearFence" {
+    const t = std.testing;
+    var leader_cons = ConsensusState{ .cluster_size = 3, .current_term = 2, .role = .leader, .leader_node_id = 1 };
+    var leader_rsm = ReplicatedStateMachine{};
+
+    _ = try leader_rsm.proposeMutation(2, 2, .config_set, .{ .caller_id = 1, .client_seq = 1, .body_hash = 10 }, 1, 0, @splat(0));
+    _ = try leader_rsm.proposeMutation(2, 2, .config_set, .{ .caller_id = 1, .client_seq = 2, .body_hash = 20 }, 1, 0, @splat(0));
+    try t.expect(leader_rsm.handleAppendEntriesReply(&leader_cons, &.{
+        .term = 2,
+        .follower_node_id = 2,
+        .success = true,
+        .match_index = 2,
+        .signature = @splat(0),
+    }));
+    try t.expect(leader_rsm.compactThrough(leader_rsm.last_applied));
+    try t.expectEqual(@as(u32, 2), leader_rsm.snapshot_last_index);
+
+    // Peer 2 is up-to-date; lagging peer 3 needs InstallSnapshot.
+    try t.expect(!leader_rsm.needsInstallSnapshot(2));
+    try t.expect(leader_rsm.needsInstallSnapshot(3));
+
+    const snap = leader_rsm.buildInstallSnapshot(2, 1).?;
+    try t.expectEqual(@as(u32, 2), snap.last_included_index);
+    try t.expectEqual(@as(u64, 2), snap.last_included_term);
+    try t.expectEqualSlices(u8, &leader_rsm.computeStateHash(), &snap.state_hash);
+    try t.expect(!std.mem.allEqual(u8, &snap.state_hash, 0));
+
+    var follower_cons = ConsensusState{ .cluster_size = 3, .current_term = 1, .role = .follower, .timer_ticks = 99 };
+    var follower_rsm = ReplicatedStateMachine{};
+    try t.expect(follower_rsm.handleInstallSnapshot(&follower_cons, &snap));
+    try t.expectEqual(@as(u32, 0), follower_cons.timer_ticks);
+    try t.expectEqual(@as(u32, 2), follower_rsm.last_applied);
+
+    const reply = InstallSnapshotReplyPayload{
+        .term = 2,
+        .follower_node_id = 3,
+        .accepted = true,
+        .applied_index = follower_rsm.last_applied,
+        .signature = @splat(0),
+    };
+    try t.expect(leader_rsm.handleInstallSnapshotReply(&leader_cons, &reply));
+    try t.expect(!leader_rsm.needsInstallSnapshot(3));
+
+    // Higher-term reply forces leader step-down.
+    const newer_reply = InstallSnapshotReplyPayload{
+        .term = 5,
+        .follower_node_id = 3,
+        .accepted = false,
+        .applied_index = 0,
+        .signature = @splat(0),
+    };
+    try t.expect(!leader_rsm.handleInstallSnapshotReply(&leader_cons, &newer_reply));
+    try t.expectEqual(ConsensusRole.follower, leader_cons.role);
+    try t.expectEqual(@as(u64, 5), leader_cons.current_term);
+
+    // FenceTable.clearFence clears the node entry while keeping active_fencing_epoch monotonic.
+    var fences = FenceTable{};
+    fences.fenceNode(3, 4, true);
+    try t.expect(fences.isNodeFenced(3));
+    fences.clearFence(3);
+    try t.expect(!fences.isNodeFenced(3));
+    try t.expectEqual(@as(u64, 4), fences.active_fencing_epoch);
 }
 
 

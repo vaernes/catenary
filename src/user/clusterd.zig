@@ -50,6 +50,7 @@ const PeerState = struct {
     enroll_sent: bool = false,
     overlay_kex_sent: bool = false,
     overlay_kex_done: bool = false,
+    snapshot_sent: bool = false,
 };
 
 const PendingInboundLaunch = struct {
@@ -111,6 +112,40 @@ fn sendOverlayKeyExchange(scratch_phys: u64, scratch_va: u64, token: u64, dst_no
         .ephemeral_x25519_pub = eph.public_key,
     };
     _ = sendClusterdMessage(scratch_phys, scratch_va, token, dst_node, .overlay_key_exchange, std.mem.asBytes(&payload));
+}
+
+fn syncPeerRaftLog(scratch_phys: u64, scratch_va: u64, token: u64, peer: *PeerState) void {
+    if (g_consensus.role != .leader or !peer.used or !peer.authenticated or peer.fenced or peer.node_id == 0) return;
+    if (g_rsm.needsInstallSnapshot(peer.node_id)) {
+        if (g_rsm.buildInstallSnapshot(g_consensus.current_term, g_local_node_id)) |snap_val| {
+            var snap = snap_val;
+            signRpc(clusterd_proto.InstallSnapshotPayload, "CATENARY-RAFT-SNAP-V1", &snap);
+            _ = sendClusterdMessage(scratch_phys, scratch_va, token, peer.node, .install_snapshot, std.mem.asBytes(&snap));
+            if (!peer.snapshot_sent) {
+                peer.snapshot_sent = true;
+                lib.serialWrite("clusterd: leader sent Raft InstallSnapshot to lagging peer\n");
+            }
+        }
+        return;
+    }
+    const slot = peer.node_id % 16;
+    if (g_rsm.log_len > g_rsm.peer_match_index[slot]) {
+        const next_idx = g_rsm.peer_match_index[slot] + 1;
+        if (g_rsm.entryAt(next_idx)) |entry_ptr| {
+            var ae = clusterd_proto.AppendEntriesPayload{
+                .term = g_consensus.current_term,
+                .leader_node_id = g_local_node_id,
+                .prev_log_index = next_idx - 1,
+                .prev_log_term = g_rsm.termAt(next_idx - 1) orelse 0,
+                .leader_commit = g_rsm.commit_index,
+                .entry_count = 1,
+                .entry = entry_ptr.*,
+                .signature = @splat(0),
+            };
+            signRpc(clusterd_proto.AppendEntriesPayload, "CATENARY-RAFT-AE-V1", &ae);
+            _ = sendClusterdMessage(scratch_phys, scratch_va, token, peer.node, .append_entries, std.mem.asBytes(&ae));
+        }
+    }
 }
 var g_election_initiated: bool = false;
 var g_consensus_ticks: u32 = 0;
@@ -1298,7 +1333,7 @@ fn handleClusterdProtocol(
     const src_node = hdr.src.node;
 
     if (findPeer(src_node)) |peer| {
-        if (peer.fenced and msg_hdr.op != .fence_node_request) {
+        if (peer.fenced and msg_hdr.op != .fence_node_request and msg_hdr.op != .enrollment_request) {
             lib.serialWrite("clusterd: dropped message from fenced peer\n");
             return;
         }
@@ -1430,7 +1465,21 @@ fn handleClusterdProtocol(
                 return;
             }
             const peer = ensurePeer(src_node) orelse return;
-            if (peer.fenced) return;
+            if (peer.fenced) {
+                if (enroll.role == .follower and g_consensus.fencing_epoch > 1) {
+                    peer.fenced = false;
+                    g_fences.clearFence(enroll.node_id);
+                    g_rsm.peer_match_index[enroll.node_id % 16] = 0;
+                    lib.serialWrite("clusterd: fenced peer re-admitted as follower at current epoch\n");
+                } else {
+                    return;
+                }
+            } else if (peer.authenticated) {
+                g_rsm.peer_match_index[enroll.node_id % 16] = 0;
+            }
+            peer.overlay_kex_sent = false;
+            peer.overlay_kex_done = false;
+            peer.snapshot_sent = false;
             peer.node_id = enroll.node_id;
             peer.role = .follower;
             peer.current_epoch = enroll.epoch;
@@ -1440,15 +1489,31 @@ fn handleClusterdProtocol(
             peer.fenced = false;
             lib.serialWrite("clusterd: peer admitted and authenticated\n");
 
+            const effective_epoch = @max(g_consensus.fencing_epoch, enroll.epoch);
             const ack = clusterd_proto.EnrollmentAck{
                 .node_id = g_local_node_id,
                 .accepted = true,
                 .assigned_role = .follower,
-                .cluster_epoch = enroll.epoch,
+                .cluster_epoch = effective_epoch,
             };
             _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .enrollment_ack, std.mem.asBytes(&ack));
-            if (g_consensus.role == .leader and g_sw_replicated and g_sw_last_commit.generation > 0) {
-                _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .sw_extent_commit, std.mem.asBytes(&g_sw_last_commit));
+            if (g_consensus.role == .leader) {
+                var hb = clusterd_proto.ConsensusHeartbeatPayload{
+                    .term = g_consensus.current_term,
+                    .leader_node_id = g_local_node_id,
+                    .commit_index = g_consensus.commit_index,
+                    .fencing_epoch = g_consensus.fencing_epoch,
+                    .seq = g_consensus_ticks,
+                    .signature = @splat(0),
+                };
+                signRpc(clusterd_proto.ConsensusHeartbeatPayload, "CATENARY-RAFT-HB-V1", &hb);
+                _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .consensus_heartbeat, std.mem.asBytes(&hb));
+                syncPeerRaftLog(scratch_phys, scratch_va, token, peer);
+                if (g_sw_repair_completed and g_sw_repair_commit.generation > 0) {
+                    _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .sw_repair_commit, std.mem.asBytes(&g_sw_repair_commit));
+                } else if (g_sw_replicated and g_sw_last_commit.generation > 0) {
+                    _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .sw_extent_commit, std.mem.asBytes(&g_sw_last_commit));
+                }
             }
         },
         .enrollment_ack => {
@@ -1462,6 +1527,12 @@ fn handleClusterdProtocol(
                     peer.role = ack.assigned_role;
                     peer.current_epoch = ack.cluster_epoch;
                     peer.last_seen_tick = g_consensus_ticks;
+                    if (ack.cluster_epoch > g_consensus.fencing_epoch) {
+                        g_consensus.fencing_epoch = ack.cluster_epoch;
+                    }
+                    if (ack.cluster_epoch > 1 and g_consensus.role == .follower) {
+                        g_election_initiated = true;
+                    }
                     lib.serialWrite("clusterd: enrollment handshake confirmed\n");
                     if (g_consensus.role == .leader and g_sw_replicated and g_sw_last_commit.generation > 0) {
                         _ = sendClusterdMessage(scratch_phys, scratch_va, token, src_node, .sw_extent_commit, std.mem.asBytes(&g_sw_last_commit));
@@ -1643,6 +1714,9 @@ fn handleClusterdProtocol(
                 if (hb.commit_index > g_consensus.commit_index) {
                     g_consensus.commit_index = hb.commit_index;
                 }
+                if (hb.commit_index > g_rsm.commit_index) {
+                    g_rsm.commitUpTo(@min(hb.commit_index, g_rsm.log_len));
+                }
                 lib.serialWrite("clusterd: follower accepted leader heartbeat\n");
                 var ack = clusterd_proto.ConsensusHeartbeatReplyPayload{
                     .term = g_consensus.current_term,
@@ -1704,6 +1778,11 @@ fn handleClusterdProtocol(
                 g_consensus.commit_index = g_rsm.commit_index;
                 lib.serialWrite("clusterd: replicated log entry committed by quorum\n");
                 g_mgmt_ops_dirty = true;
+                if ((g_consensus.fencing_epoch > 1 or g_rsm.activeCount() >= 2) and g_rsm.last_applied > g_rsm.snapshot_last_index) {
+                    if (g_rsm.compactThrough(g_rsm.last_applied)) {
+                        lib.serialWrite("clusterd: Raft log compacted to snapshot\n");
+                    }
+                }
             }
         },
         .mgmt_request => {
@@ -1926,8 +2005,14 @@ fn handleClusterdProtocol(
             if (!verifyRpc(clusterd_proto.InstallSnapshotReplyPayload, "CATENARY-RAFT-SNAPR-V1", reply)) {
                 return;
             }
-            if (findPeer(src_node)) |p| p.last_seen_tick = g_consensus_ticks;
+            if (findPeer(src_node)) |p| {
+                p.last_seen_tick = g_consensus_ticks;
+                p.snapshot_sent = false;
+            }
             g_lease.onQuorumAck();
+            if (g_rsm.handleInstallSnapshotReply(&g_consensus, reply)) {
+                lib.serialWrite("clusterd: leader InstallSnapshot acknowledged by follower\n");
+            }
         },
     }
 }
@@ -2415,7 +2500,7 @@ pub export fn umain() noreturn {
                 for (&g_peers) |*p| {
                     if (p.used) peer_count += 1;
                 }
-                if (peer_count > 0 and g_consensus.role == .follower) {
+                if (peer_count > 0 and g_consensus.role == .follower and g_consensus.leader_node_id == null) {
                     g_election_initiated = true;
                     g_consensus.startElection(g_local_node_id);
                     lib.serialWrite("clusterd: consensus election started\n");
@@ -2526,6 +2611,7 @@ pub export fn umain() noreturn {
                     for (&g_peers) |*p| {
                         if (p.used and !p.fenced) {
                             _ = sendClusterdMessage(dipc_phys, DMA_BASE_VA, token, p.node, .consensus_heartbeat, std.mem.asBytes(&hb));
+                            syncPeerRaftLog(dipc_phys, DMA_BASE_VA, token, p);
                         }
                     }
                 }
