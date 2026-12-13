@@ -37,6 +37,7 @@ const hvm = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/hvm.zig") else
 const smp = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/smp.zig") else struct {};
 const acpi = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/acpi.zig") else struct {};
 const ioapic = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/ioapic.zig") else struct {};
+const vtd = if (builtin.cpu.arch == .x86_64) @import("arch/x86_64/vtd.zig") else struct {};
 const stack_protector = @import("kernel/stack_protector.zig");
 const wx_enforce = @import("kernel/wx_enforce.zig");
 
@@ -558,6 +559,14 @@ pub export fn _kernel_main() callconv(.c) noreturn {
                     if (ioapic.init(hhdm.offset)) {
                         bootLog("IOAPIC: initialized entries=");
                         printDec(ioapic.maxEntries());
+                        bootLog("\n");
+                    }
+                    const vtd_rep = vtd.init(hhdm.offset);
+                    if (vtd_rep.present) {
+                        bootLog("VT-d: drhds=");
+                        printDec(vtd_rep.drhd_count);
+                        bootLog(" root_bound=");
+                        bootLog(if (vtd_rep.root_table_bound) "yes" else "no");
                         bootLog("\n");
                     }
                 } else {

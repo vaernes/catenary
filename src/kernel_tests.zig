@@ -34,6 +34,7 @@ test {
     _ = @import("user/protocols/cluster_keys.zig");
     _ = @import("arch/x86_64/acpi.zig");
     _ = @import("arch/x86_64/ioapic.zig");
+    _ = @import("arch/x86_64/vtd.zig");
     _ = @import("arch/x86_64/irq_broker.zig");
     _ = @import("arch/x86_64/vmx.zig");
     _ = @import("user/tui/tui_tests.zig");
