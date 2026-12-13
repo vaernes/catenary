@@ -2527,17 +2527,13 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         }
         advanceGuestRip();
         if (build_options.services_active and ((is_write and offset == 0x050) or (!is_write and offset == 0x060))) {
-            const scheduler = @import("../../kernel/scheduler.zig");
-            const core_id = smp.getCurrentCpuId();
-            asm volatile ("sti");
-            scheduler.schedule();
-            asm volatile ("cli");
-            if (microvm_registry.findMutable(vmid)) |inst| {
-                if (inst.vmcs_phys) |vmcs| {
-                    if (vmptrld(vmcs)) {
-                        inst.vmcs_active_cpu = @intCast(core_id);
-                    }
-                }
+            var should_yield = is_write;
+            if (!is_write) {
+                virtio_net_isr_polls +%= 1;
+                should_yield = (virtio_net_isr_polls & 0x3F) == 0;
+            }
+            if (should_yield) {
+                yieldToHostScheduler(vmid, getCurrentVcpuIdx());
             }
         }
         return true;
@@ -2567,18 +2563,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         }
         advanceGuestRip();
         if (build_options.services_active and ((is_write and offset == 0x050) or (!is_write and offset == 0x060))) {
-            const scheduler = @import("../../kernel/scheduler.zig");
-            const core_id = smp.getCurrentCpuId();
-            asm volatile ("sti");
-            scheduler.schedule();
-            asm volatile ("cli");
-            if (microvm_registry.findMutable(vmid)) |inst| {
-                if (inst.vmcs_phys) |vmcs| {
-                    if (vmptrld(vmcs)) {
-                        inst.vmcs_active_cpu = @intCast(core_id);
-                    }
-                }
-            }
+            yieldToHostScheduler(vmid, getCurrentVcpuIdx());
         }
         return true;
     }
@@ -2733,6 +2718,14 @@ fn handleEptMisconfig(regs: *GuestRegs) bool {
         advanceGuestRip();
         return true;
     }
+    const rip = vmread(VMCS_GUEST_RIP) orelse 0;
+    serialWrite("VMX: fatal ept-misconfig gpa=0x");
+    printHex(gpa);
+    serialWrite(" rip=0x");
+    printHex(rip);
+    serialWrite(" qual=0x");
+    printHex(qualification);
+    serialWrite("\n");
     return false;
 }
 
@@ -3162,18 +3155,7 @@ fn handlePreemptionTimerExit() bool {
         _ = vmwrite(VMCS_VMX_PREEMPTION_TIMER_VALUE, PREEMPTION_TIMER_INITIAL);
     }
     if (build_options.services_active) {
-        const scheduler = @import("../../kernel/scheduler.zig");
-        const cur_vcpu = getCurrentVcpuIdx();
-        asm volatile ("sti");
-        scheduler.schedule();
-        asm volatile ("cli");
-        if (maybe_inst) |inst| {
-            if (vmcsPtrForVcpu(inst, cur_vcpu)) |vmcs| {
-                if (vmptrld(vmcs)) {
-                    setActiveVmcsForCpu(inst, cur_vcpu, @intCast(core_id));
-                }
-            }
-        }
+        yieldToHostScheduler(active_vmid, getCurrentVcpuIdx());
     }
     return true;
 }
@@ -3373,21 +3355,9 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
                 }
             }
             if (build_options.services_active) {
-                const scheduler = @import("../../kernel/scheduler.zig");
                 const core_id = smp.getCurrentCpuId();
-                const cur_vcpu = getCurrentVcpuIdx();
                 const active_vmid = if (core_id < smp.MAX_CPUS) current_instance_per_cpu[core_id] else current_instance_id;
-                const maybe_inst = if (active_vmid) |id| microvm_registry.findMutable(id) else null;
-                asm volatile ("sti");
-                scheduler.schedule();
-                asm volatile ("cli");
-                if (maybe_inst) |inst| {
-                    if (vmcsPtrForVcpu(inst, cur_vcpu)) |vmcs| {
-                        if (vmptrld(vmcs)) {
-                            setActiveVmcsForCpu(inst, cur_vcpu, @intCast(core_id));
-                        }
-                    }
-                }
+                yieldToHostScheduler(active_vmid, getCurrentVcpuIdx());
             }
             return true;
         },
@@ -3451,17 +3421,7 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
                 timer_irq_pending = true;
             }
             if (build_options.services_active) {
-                const scheduler = @import("../../kernel/scheduler.zig");
-                asm volatile ("sti");
-                scheduler.schedule();
-                asm volatile ("cli");
-                if (maybe_inst) |inst| {
-                    if (vmcsPtrForVcpu(inst, cur_vcpu)) |vmcs| {
-                        if (vmptrld(vmcs)) {
-                            setActiveVmcsForCpu(inst, cur_vcpu, @intCast(core_id));
-                        }
-                    }
-                }
+                yieldToHostScheduler(active_vmid, cur_vcpu);
             }
             tryInjectTimerIrq();
             return true;
@@ -3636,6 +3596,74 @@ pub fn restoreVmRegistersFromSnapshot(inst: *microvm_registry.Instance, snap: *c
     }
 }
 
+const GuestSyscallMsrs = struct {
+    star: u64 = 0,
+    lstar: u64 = 0,
+    cstar: u64 = 0,
+    fmask: u64 = 0,
+    kernel_gs_base: u64 = 0,
+    tsc_aux: u64 = 0,
+};
+
+var guest_syscall_msrs: [microvm_registry.TARGET_INSTANCES][microvm_registry.MAX_VCPUS]GuestSyscallMsrs = @splat(@splat(.{}));
+
+fn saveGuestSyscallMsrsAndRestoreHost(vmid: ?u32, vcpu_idx: u32, core_id: usize) void {
+    if (!@import("builtin").is_test) {
+        if (vmid) |id| {
+            if (id >= 1 and id <= microvm_registry.TARGET_INSTANCES and vcpu_idx < microvm_registry.MAX_VCPUS) {
+                const slot = id - 1;
+                guest_syscall_msrs[slot][vcpu_idx] = .{
+                    .star = cpu.rdmsr(0xC000_0081),
+                    .lstar = cpu.rdmsr(0xC000_0082),
+                    .cstar = cpu.rdmsr(0xC000_0083),
+                    .fmask = cpu.rdmsr(0xC000_0084),
+                    .kernel_gs_base = cpu.rdmsr(0xC000_0102),
+                    .tsc_aux = cpu.rdmsr(0xC000_0103),
+                };
+            }
+        }
+        @import("user_mode.zig").initFastSyscallForCpu(core_id);
+    }
+}
+
+fn loadGuestSyscallMsrs(vmid: ?u32, vcpu_idx: u32) void {
+    if (!@import("builtin").is_test) {
+        if (vmid) |id| {
+            if (id >= 1 and id <= microvm_registry.TARGET_INSTANCES and vcpu_idx < microvm_registry.MAX_VCPUS) {
+                const st = guest_syscall_msrs[id - 1][vcpu_idx];
+                cpu.wrmsr(0xC000_0081, st.star);
+                cpu.wrmsr(0xC000_0082, st.lstar);
+                cpu.wrmsr(0xC000_0083, st.cstar);
+                cpu.wrmsr(0xC000_0084, st.fmask);
+                cpu.wrmsr(0xC000_0102, st.kernel_gs_base);
+                cpu.wrmsr(0xC000_0103, st.tsc_aux);
+            }
+        }
+    }
+}
+
+var virtio_net_isr_polls: u32 = 0;
+
+fn yieldToHostScheduler(vmid: ?u32, cur_vcpu: u32) void {
+    const scheduler = @import("../../kernel/scheduler.zig");
+    const core_id = smp.getCurrentCpuId();
+    saveGuestSyscallMsrsAndRestoreHost(vmid, cur_vcpu, core_id);
+    asm volatile ("sti");
+    scheduler.schedule();
+    asm volatile ("cli");
+    const resume_core_id = smp.getCurrentCpuId();
+    loadGuestSyscallMsrs(vmid, cur_vcpu);
+    if (vmid) |id| {
+        if (microvm_registry.findMutable(id)) |inst| {
+            if (vmcsPtrForVcpu(inst, cur_vcpu)) |vmcs| {
+                if (vmptrld(vmcs)) {
+                    setActiveVmcsForCpu(inst, cur_vcpu, @intCast(resume_core_id));
+                }
+            }
+        }
+    }
+}
+
 pub export fn catenary_vmx_vmexit_bridge(regs: *GuestRegs) u8 {
     const tsc_end = cpu.rdtsc();
     const core_id = smp.getCurrentCpuId();
@@ -3729,6 +3757,7 @@ pub export fn catenary_vmx_vmexit_bridge(regs: *GuestRegs) u8 {
                         printDec(inst.instance_id);
                         serialWrite(" execution paused\n");
                         smp.serialRelease();
+                        saveGuestSyscallMsrsAndRestoreHost(active_vmid, cur_vcpu, core_id);
                         return 0; // Suspend VM resume
                     }
                 }
@@ -3750,6 +3779,7 @@ pub export fn catenary_vmx_vmexit_bridge(regs: *GuestRegs) u8 {
         per_cpu_vmx_start_tsc[core_id] = 0;
     }
     vmx_start_tsc = 0;
+    saveGuestSyscallMsrsAndRestoreHost(active_vmid, cur_vcpu, core_id);
     return 0;
 }
 
@@ -3782,9 +3812,18 @@ fn loadCleanFpuState() void {
 }
 
 pub export fn catenary_vmx_vmresume_failed() void {
+    saveGuestSyscallMsrsAndRestoreHost(null, 0, smp.getCurrentCpuId());
     serialWrite("VMX: vmresume failed err=0x");
     printHex(vmread(VMCS_VM_INSTRUCTION_ERROR) orelse 0);
     serialWrite("\n");
+}
+
+fn readHostRflags() u64 {
+    return asm volatile (
+        \\pushfq
+        \\pop %[rf]
+        : [rf] "=r" (-> u64),
+    );
 }
 
 fn vmexitStub() callconv(.naked) noreturn {
@@ -4226,7 +4265,14 @@ pub fn resumeInstanceVcpu(instance: *microvm_registry.Instance, vcpu_idx: u32) !
     const now = cpu.rdtsc();
     per_cpu_vmx_start_tsc[core_id] = now;
     loadCleanFpuState();
-    if (!vmlaunchWithGuestRsi(0)) {
+    const ap_had_irq = (readHostRflags() & 0x200) != 0;
+    asm volatile ("cli");
+    const ap_entry_core_id = smp.getCurrentCpuId();
+    loadGuestSyscallMsrs(instance.instance_id, vcpu_idx);
+    const ap_launched = vmlaunchWithGuestRsi(0);
+    saveGuestSyscallMsrsAndRestoreHost(null, vcpu_idx, ap_entry_core_id);
+    if (ap_had_irq) asm volatile ("sti");
+    if (!ap_launched) {
         serialWrite("VMX: AP vmlaunch failed err=0x");
         printHex(vmread(VMCS_VM_INSTRUCTION_ERROR) orelse 0);
         serialWrite("\n");
@@ -4272,7 +4318,14 @@ pub fn resumeInstance(instance: *microvm_registry.Instance) !void {
         }
         vmx_start_tsc = now;
         loadCleanFpuState();
-        if (!vmlaunchWithGuestRsi(launch_rsi)) {
+        const bsp_launch_had_irq = (readHostRflags() & 0x200) != 0;
+        asm volatile ("cli");
+        const bsp_launch_core_id = smp.getCurrentCpuId();
+        loadGuestSyscallMsrs(instance.instance_id, 0);
+        const bsp_launched = vmlaunchWithGuestRsi(launch_rsi);
+        saveGuestSyscallMsrsAndRestoreHost(null, 0, bsp_launch_core_id);
+        if (bsp_launch_had_irq) asm volatile ("sti");
+        if (!bsp_launched) {
             serialWrite("VMX: vmlaunch failed err=0x");
             printHex(vmread(VMCS_VM_INSTRUCTION_ERROR) orelse 0);
             serialWrite("\n");
@@ -4302,7 +4355,14 @@ pub fn resumeInstance(instance: *microvm_registry.Instance) !void {
     }
     vmx_start_tsc = resume_now;
 
-    if (!vmresumeWithGuestRsi(launch_rsi)) {
+    const bsp_resume_had_irq = (readHostRflags() & 0x200) != 0;
+    asm volatile ("cli");
+    const bsp_resume_core_id = smp.getCurrentCpuId();
+    loadGuestSyscallMsrs(instance.instance_id, 0);
+    const bsp_resumed = vmresumeWithGuestRsi(launch_rsi);
+    saveGuestSyscallMsrsAndRestoreHost(null, 0, bsp_resume_core_id);
+    if (bsp_resume_had_irq) asm volatile ("sti");
+    if (!bsp_resumed) {
         serialWrite("VMX: vmresume failed err=0x");
         printHex(vmread(VMCS_VM_INSTRUCTION_ERROR) orelse 0);
         serialWrite("\n");
@@ -4453,6 +4513,9 @@ pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
     efi_vars.resetInstance(instance.instance_id);
     vtpm.resetInstance(instance.instance_id);
     buffer_grant.releaseAllForVm(instance.instance_id);
+    if (instance.instance_id >= 1 and instance.instance_id <= microvm_registry.TARGET_INSTANCES) {
+        guest_syscall_msrs[instance.instance_id - 1] = @splat(.{});
+    }
     if (instance.instance_id < per_instance_launch_state.len) {
         per_instance_launch_state[instance.instance_id] = .{};
     }

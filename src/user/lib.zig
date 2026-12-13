@@ -43,7 +43,7 @@ pub inline fn cpuHalt() void {
 pub inline fn syscall(op: u64, arg0: u64, arg1: u64, token: u64) u64 {
     switch (builtin.cpu.arch) {
         .x86_64 => {
-            return asm volatile ("int $0x80"
+            return asm volatile ("syscall"
                 : [ret] "={rax}" (-> u64),
                 : [op] "{rax}" (op),
                   [arg0] "{rbx}" (arg0),

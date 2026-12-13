@@ -8,6 +8,7 @@ const partition_metadata = @import("protocols/partition_metadata.zig");
 const storage_protocol = @import("protocols/storaged_protocol.zig");
 const cluster_keys = @import("protocols/cluster_keys.zig");
 const span_weave_crypto = @import("protocols/span_weave_crypto.zig");
+const cow_volume = @import("protocols/cow_volume.zig");
 
 // ---------------------------------------------------------------------------
 // Low-level serial + lib.syscall interface (same convention as netd.zig)
@@ -158,6 +159,8 @@ const VmDiskExtent = struct {
 };
 
 var g_vm_disks: [partition_metadata.MAX_VM_DISKS]VmDiskExtent = @splat(.{});
+var g_cow_pool: cow_volume.CowPool = .{};
+var g_vm_cow_vol: [partition_metadata.MAX_VM_DISKS]u32 = @splat(0);
 var g_node_storage_fenced: bool = false;
 var g_fenced_epoch: u64 = 0;
 
@@ -1175,12 +1178,20 @@ pub export fn umain() noreturn {
                     }
                 } else if (req_type == BLK_ATTACH_VM_DISK) {
                     if (attachVmDisk(&g_vm_disks, vmid, sector, @as(u64, data_len))) {
+                        if (g_cow_pool.createVolume(32)) |vol_id| {
+                            g_vm_cow_vol[vmid - 1] = vol_id;
+                        }
                         lib.serialWrite("storaged: per-VM disk attached\n");
                     } else {
                         lib.serialWrite("storaged: per-VM disk attach rejected\n");
                     }
                 } else if (req_type == BLK_DETACH_VM_DISK) {
                     if (detachVmDisk(&g_vm_disks, vmid)) {
+                        const cow_id = g_vm_cow_vol[vmid - 1];
+                        if (cow_id != 0) {
+                            _ = g_cow_pool.deleteVolume(cow_id);
+                            g_vm_cow_vol[vmid - 1] = 0;
+                        }
                         lib.serialWrite("storaged: per-VM disk detached\n");
                     }
                 } else if (req_type == BLK_SNAPSHOT_VM_DISK) {
@@ -1190,6 +1201,12 @@ pub export fn umain() noreturn {
                     if (snap_lba != null and base_lba != null and g_vm_disks[vmid - 1].attached and
                         copyDiskExtent(base_lba.?, snap_lba.?, g_vm_disks[vmid - 1].sectors))
                     {
+                        const cow_id = g_vm_cow_vol[vmid - 1];
+                        if (cow_id != 0) {
+                            if (g_cow_pool.cloneSnapshot(cow_id) != null) {
+                                lib.serialWrite("storaged: CoW snapshot cloned\n");
+                            }
+                        }
                         lib.serialWrite("storaged: per-VM disk snapshot committed\n");
                     } else {
                         lib.serialWrite("storaged: per-VM disk snapshot rejected\n");

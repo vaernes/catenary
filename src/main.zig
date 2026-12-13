@@ -614,6 +614,9 @@ pub export fn _kernel_main() callconv(.c) noreturn {
         const tsc_diff = current_tsc -% last_telemetry_tsc;
         if (tsc_diff > 200_000_000) { // Approx every 100ms at 2GHz
             vmm_bridge.broadcastTelemetry(hhdm_offset_global, manager.endpointTable());
+            if (comptime builtin.cpu.arch == .x86_64) {
+                _ = service_manager.superviseFaultedServices(hhdm_offset_global, node_config.getLocalNode());
+            }
             last_telemetry_tsc = current_tsc;
         }
 

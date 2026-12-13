@@ -1303,6 +1303,7 @@ pub export fn fastSyscallEntry() callconv(.naked) void {
         \\movq %rsp, %gs:8
         \\movq %gs:0, %rsp
         \\pushq %gs:8
+        \\swapgs
         \\pushq %rcx
         \\pushq %r11
         \\pushq %rbx
@@ -1347,8 +1348,8 @@ pub export fn fastSyscallEntry() callconv(.naked) void {
         \\popq %rbx
         \\popq %r11
         \\popq %rcx
+        \\cli
         \\popq %rsp
-        \\swapgs
         \\sysretq
     );
 }
