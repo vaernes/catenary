@@ -1786,6 +1786,10 @@ var g_tcp_tx_frame: [1514]u8 = undefined;
 
 fn nextIsn() u32 {
     if (g_token != 0) {
+        var rnd: [4]u8 = @splat(0);
+        if (lib.getRandom(&rnd, g_token) == 4) {
+            g_isn_seed ^= std.mem.readInt(u32, &rnd, .little);
+        }
         const ns = lib.clockNs(g_token);
         g_isn_seed ^= @as(u32, @truncate(ns)) ^ @as(u32, @truncate(ns >> 32));
         if (g_isn_seed == 0) g_isn_seed = 0x51A7_8C3D;

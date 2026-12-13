@@ -184,6 +184,24 @@ pub const OverlaySession = struct {
     revoked: bool = false,
     counters: OverlayCounters = .{},
 
+    pub fn initWithKeys(
+        tx_key: [32]u8,
+        rx_key: [32]u8,
+        session_epoch: u64,
+        underlay_pmtu: u16,
+    ) OverlaySession {
+        return .{
+            .tx_key = tx_key,
+            .rx_key = rx_key,
+            .session_epoch = session_epoch,
+            .tx_seq = 0,
+            .replay = .{},
+            .underlay_pmtu = underlay_pmtu,
+            .revoked = false,
+            .counters = .{},
+        };
+    }
+
     pub fn init(
         psk: []const u8,
         cluster_id: u64,
