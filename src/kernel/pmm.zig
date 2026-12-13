@@ -69,6 +69,37 @@ pub fn isManagedRam(phys_addr: u64) bool {
     return (phys_addr / PAGE_SIZE) < highest_page;
 }
 
+/// Physical ranges that are host RAM (usable, bootloader/ACPI reclaimable,
+/// ACPI NVS, kernel image). These must never be exposed to Ring 3 through
+/// MMIO mappings. Everything else (device BARs, the PCI hole above RAM,
+/// framebuffer, reserved MMIO) is permitted.
+pub const MAX_RAM_RANGES = 128;
+pub const RamRange = struct { base: u64, end: u64 };
+var ram_ranges: [MAX_RAM_RANGES]RamRange = undefined;
+var ram_range_count: usize = 0;
+var ram_ranges_overflow: bool = false;
+
+fn recordRamRange(base: u64, len: u64) void {
+    if (len == 0) return;
+    if (ram_range_count >= MAX_RAM_RANGES) {
+        ram_ranges_overflow = true;
+        return;
+    }
+    ram_ranges[ram_range_count] = .{ .base = base, .end = base +| len };
+    ram_range_count += 1;
+}
+
+/// True if [base, base+len) overlaps host RAM. Fails closed (returns true) if
+/// the memory map was not recorded or did not fit.
+pub fn rangeOverlapsHostRam(base: u64, len: u64) bool {
+    if (!initialized or ram_ranges_overflow) return true;
+    const end = std.math.add(u64, base, len) catch return true;
+    for (ram_ranges[0..ram_range_count]) |r| {
+        if (base < r.end and end > r.base) return true;
+    }
+    return false;
+}
+
 pub fn init(memmap: *limine.MemmapResponse, hhdm_offset: u64) void {
     var highest_addr: u64 = 0;
     const entries = memmap.entries[0..memmap.entry_count];
@@ -79,6 +110,20 @@ pub fn init(memmap: *limine.MemmapResponse, hhdm_offset: u64) void {
             if (top > highest_addr) {
                 highest_addr = top;
             }
+        }
+    }
+
+    ram_range_count = 0;
+    ram_ranges_overflow = false;
+    for (entries) |entry| {
+        switch (entry.kind) {
+            limine.MEMMAP_USABLE,
+            limine.MEMMAP_ACPI_RECLAIMABLE,
+            limine.MEMMAP_ACPI_NVS,
+            limine.MEMMAP_BOOTLOADER_RECLAIMABLE,
+            limine.MEMMAP_KERNEL_AND_MODULES,
+            => recordRamRange(entry.base, entry.length),
+            else => {},
         }
     }
 
@@ -480,4 +525,27 @@ pub fn getFreePages() usize {
         if (!testBit(page)) free_count += 1;
     }
     return free_count;
+}
+
+test "rangeOverlapsHostRam: PCI hole is allowed, RAM and gaps-at-edges are not" {
+    const saved_init = initialized;
+    defer initialized = saved_init;
+    initialized = true;
+    ram_range_count = 0;
+    ram_ranges_overflow = false;
+    recordRamRange(0x10_0000, 0xBFF0_0000 - 0x10_0000); // below the PCI hole
+    recordRamRange(0x1_0000_0000, 0x4000_0000); // remapped above 4 GiB
+
+    try std.testing.expect(rangeOverlapsHostRam(0x20_0000, 0x1000));
+    try std.testing.expect(rangeOverlapsHostRam(0xBFEF_F000, 0x2000)); // straddles RAM end
+    try std.testing.expect(rangeOverlapsHostRam(0x1_2000_0000, 0x1000));
+    // NVMe/e1000 BAR inside the hole, which isManagedRam() would have rejected.
+    try std.testing.expect(!rangeOverlapsHostRam(0xFEBC_0000, 0x20000));
+    try std.testing.expect(!rangeOverlapsHostRam(0xC000_0000, 0x1000));
+    try std.testing.expect(rangeOverlapsHostRam(std.math.maxInt(u64) - 0x10, 0x1000)); // overflow fails closed
+
+    ram_ranges_overflow = true;
+    try std.testing.expect(rangeOverlapsHostRam(0xFEBC_0000, 0x1000)); // fail closed
+    ram_ranges_overflow = false;
+    ram_range_count = 0;
 }

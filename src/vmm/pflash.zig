@@ -47,6 +47,16 @@ fn cfiQueryByte(addr: usize) u8 {
         0x2E => @intCast(((SECTOR_COUNT - 1) >> 8) & 0xFF),
         0x2F => @intCast((SECTOR_SIZE / 256) & 0xFF),
         0x30 => @intCast(((SECTOR_SIZE / 256) >> 8) & 0xFF),
+        // Intel/Sharp primary extended query table ("PRI") at the offset advertised in 0x15.
+        0x31 => 'P',
+        0x32 => 'R',
+        0x33 => 'I',
+        0x34 => '1', // major version
+        0x35 => '1', // minor version
+        0x36...0x39 => 0x00, // optional feature support: none (no suspend/lock/queued erase)
+        0x3A => 0x00, // functions supported after suspend
+        0x3B => 0x01, // block status register mask: lock-bit + (reserved) -> LSB only
+        0x3C => 0x00,
         else => 0x00,
     };
 }
@@ -79,6 +89,37 @@ pub const PflashCfi = struct {
         };
     }
 
+    /// Width-aware read (1, 2 or 4 bytes, little-endian). Each byte is read through the
+    /// current command state so array, status, query and ID modes all behave per-byte.
+    pub fn read(self: *const PflashCfi, offset: usize, width: u8) u32 {
+        var v: u32 = 0;
+        var i: usize = 0;
+        while (i < @min(width, 4)) : (i += 1) {
+            v |= @as(u32, self.read8(offset + i)) << @intCast(8 * i);
+        }
+        return v;
+    }
+
+    /// Width-aware write. While a program command is pending, every byte of the access is
+    /// programmed (NOR semantics); otherwise the low byte is the command/confirm code.
+    pub fn write(self: *PflashCfi, offset: usize, val: u32, width: u8) void {
+        if (self.state == .program_wait_data and width > 1) {
+            var i: usize = 0;
+            var last_ok = true;
+            while (i < @min(width, 4)) : (i += 1) {
+                if (offset + i >= FLASH_SIZE) {
+                    last_ok = false;
+                    break;
+                }
+                self.data[offset + i] &= @truncate(val >> @intCast(8 * i));
+            }
+            self.status = if (last_ok) STATUS_READY else STATUS_READY | STATUS_CMD_SEQ_ERR;
+            self.state = .read_status;
+            return;
+        }
+        self.write8(offset, @truncate(val));
+    }
+
     pub fn write8(self: *PflashCfi, offset: usize, val: u8) void {
         if (offset >= FLASH_SIZE) return;
         switch (self.state) {
@@ -109,8 +150,8 @@ pub const PflashCfi = struct {
             CMD_READ_ID => self.state = .read_id,
             CMD_READ_STATUS => self.state = .read_status,
             CMD_CLEAR_STATUS => {
+                // Clears the status register only; the read mode is unchanged (per Intel CFI).
                 self.status = STATUS_READY;
-                self.state = .read_array;
             },
             CMD_PROGRAM_BYTE, CMD_PROGRAM_ALT => {
                 self.pending_addr = offset;
@@ -126,6 +167,17 @@ pub const PflashCfi = struct {
 };
 
 var vm_flashes: [TARGET_INSTANCES]PflashCfi = @splat(.{});
+var flash_lock: bool = false;
+
+fn lock() void {
+    while (@atomicRmw(bool, &flash_lock, .Xchg, true, .acquire)) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn unlock() void {
+    @atomicStore(bool, &flash_lock, false, .release);
+}
 
 fn flashForVm(vm_id: u32) ?*PflashCfi {
     if (vm_id == 0 or vm_id > TARGET_INSTANCES) return null;
@@ -134,29 +186,71 @@ fn flashForVm(vm_id: u32) ?*PflashCfi {
 
 pub fn resetVm(vm_id: u32) void {
     const f = flashForVm(vm_id) orelse return;
+    lock();
+    defer unlock();
     f.reset();
 }
 
-pub fn readMmio(vm_id: u32, offset: u64) u32 {
+/// Copy the flash array out (for snapshot/persistence by a Ring-3 storage service).
+pub fn exportImage(vm_id: u32, out: *[FLASH_SIZE]u8) bool {
+    const f = flashForVm(vm_id) orelse return false;
+    lock();
+    defer unlock();
+    out.* = f.data;
+    return true;
+}
+
+/// Load a previously exported image and return the device to Read Array mode.
+pub fn importImage(vm_id: u32, image: *const [FLASH_SIZE]u8) bool {
+    const f = flashForVm(vm_id) orelse return false;
+    lock();
+    defer unlock();
+    f.data = image.*;
+    f.state = .read_array;
+    f.status = STATUS_READY;
+    f.pending_addr = 0;
+    return true;
+}
+
+/// Read `width` bytes (1/2/4) at `offset` of the VM's flash window.
+pub fn readMmio(vm_id: u32, offset: u64, width: u8) u32 {
     const f = flashForVm(vm_id) orelse return 0xFFFF_FFFF;
-    const off: usize = @intCast(offset);
-    return f.read8(off);
+    if (offset >= FLASH_SIZE) return 0xFFFF_FFFF;
+    lock();
+    defer unlock();
+    return f.read(@intCast(offset), width);
 }
 
 pub const PFLASH_CODE_BASE: u64 = 0xFFFC_0000;
 pub const PFLASH_CODE_SIZE: u64 = 256 * 1024;
 
-pub fn readCodeMmio(offset: u64) u32 {
-    if (offset >= PFLASH_CODE_SIZE) return 0xFFFF_FFFF;
-    // Reset vector window (0xFFFF_FFF0) returns safe `hlt; hlt; nop; nop` stub.
-    if (offset >= PFLASH_CODE_SIZE - 16) return 0x9090_F4F4;
-    return 0xFFFF_FFFF;
+/// Firmware-code window. NOTE: this is a stub, not a loaded OVMF_CODE image: the array reads
+/// as erased flash (0xFF) except the final 16 bytes (reset vector area), which hold a safe
+/// `hlt; hlt; nop; nop` pattern so a guest that resets into it parks instead of executing garbage.
+fn codeByte(offset: u64) u8 {
+    if (offset >= PFLASH_CODE_SIZE) return 0xFF;
+    if (offset >= PFLASH_CODE_SIZE - 16) {
+        const pattern = [4]u8{ 0xF4, 0xF4, 0x90, 0x90 };
+        return pattern[@intCast(offset & 3)];
+    }
+    return 0xFF;
 }
 
-pub fn writeMmio(vm_id: u32, offset: u64, val: u32) void {
+pub fn readCodeMmio(offset: u64, width: u8) u32 {
+    var v: u32 = 0;
+    var i: u6 = 0;
+    while (i < @min(width, 4)) : (i += 1) {
+        v |= @as(u32, codeByte(offset + i)) << (8 * @as(u5, @intCast(i)));
+    }
+    return v;
+}
+
+pub fn writeMmio(vm_id: u32, offset: u64, val: u32, width: u8) void {
     const f = flashForVm(vm_id) orelse return;
-    const off: usize = @intCast(offset);
-    f.write8(off, @truncate(val));
+    if (offset >= FLASH_SIZE) return;
+    lock();
+    defer unlock();
+    f.write(@intCast(offset), val, width);
 }
 
 test "pflash: CFI query, byte program, NOR readback, and sector erase state machine" {
@@ -196,3 +290,63 @@ test "pflash: CFI query, byte program, NOR readback, and sector erase state mach
     try t.expectEqual(@as(u8, 0xFF), flash.read8(0x100));
     try t.expectEqual(@as(u8, 0x5A), flash.read8(SECTOR_SIZE + 4));
 }
+
+test "pflash: width-aware access, PRI table, clear-status keeps mode, byte-lane programming" {
+    const t = std.testing;
+    var flash: PflashCfi = .{};
+    flash.reset();
+
+    // Dword program writes all four bytes (NOR AND semantics).
+    flash.write(0x200, CMD_PROGRAM_BYTE, 1);
+    flash.write(0x200, 0xA1B2_C3D4, 4);
+    try t.expectEqual(STATUS_READY, flash.read8(0x200));
+    flash.write(0, CMD_READ_ARRAY, 1);
+    try t.expectEqual(@as(u32, 0xA1B2_C3D4), flash.read(0x200, 4));
+    try t.expectEqual(@as(u32, 0xC3D4), flash.read(0x200, 2));
+    try t.expectEqual(@as(u32, 0xD4), flash.read(0x200, 1));
+    try t.expectEqual(@as(u32, 0xFFFF_FFFF), flash.read(0x300, 4));
+
+    // A dword program that runs off the end flags a sequence error.
+    flash.write(FLASH_SIZE - 2, CMD_PROGRAM_BYTE, 1);
+    flash.write(FLASH_SIZE - 2, 0, 4);
+    try t.expectEqual(STATUS_READY | STATUS_CMD_SEQ_ERR, flash.read8(0));
+
+    // Clear Status does not leave Read Status mode.
+    flash.write8(0, CMD_READ_STATUS);
+    flash.write8(0, CMD_CLEAR_STATUS);
+    try t.expectEqual(State.read_status, flash.state);
+    try t.expectEqual(STATUS_READY, flash.read8(0));
+
+    // CFI: extended-table pointer resolves to "PRI".
+    flash.write8(0, CMD_READ_QUERY);
+    const pri: usize = flash.read8(0x15);
+    try t.expectEqual(@as(u8, 'P'), flash.read8(pri));
+    try t.expectEqual(@as(u8, 'R'), flash.read8(pri + 1));
+    try t.expectEqual(@as(u8, 'I'), flash.read8(pri + 2));
+    try t.expectEqual(@as(u32, 0x0159_5251), flash.read(0x10, 4)); // 'Q' 'R' 'Y' 0x01
+}
+
+test "pflash: code window is byte/width consistent and image export/import round-trips" {
+    const t = std.testing;
+    try t.expectEqual(@as(u32, 0x9090_F4F4), readCodeMmio(PFLASH_CODE_SIZE - 16, 4));
+    try t.expectEqual(@as(u32, 0xF4), readCodeMmio(PFLASH_CODE_SIZE - 16, 1));
+    try t.expectEqual(@as(u32, 0x9090), readCodeMmio(PFLASH_CODE_SIZE - 14, 2));
+    try t.expectEqual(@as(u32, 0xFFFF_FFFF), readCodeMmio(0x1000, 4));
+    try t.expectEqual(@as(u32, 0xFFFF_FFFF), readCodeMmio(PFLASH_CODE_SIZE, 4));
+
+    resetVm(1);
+    writeMmio(1, 0x40, CMD_PROGRAM_BYTE, 1);
+    writeMmio(1, 0x40, 0x1234_5678, 4);
+    writeMmio(1, 0, CMD_READ_ARRAY, 1);
+    try t.expectEqual(@as(u32, 0x1234_5678), readMmio(1, 0x40, 4));
+
+    var img: [FLASH_SIZE]u8 = undefined;
+    try t.expect(exportImage(1, &img));
+    resetVm(1);
+    try t.expectEqual(@as(u32, 0xFFFF_FFFF), readMmio(1, 0x40, 4));
+    try t.expect(importImage(1, &img));
+    try t.expectEqual(@as(u32, 0x1234_5678), readMmio(1, 0x40, 4));
+    try t.expect(!exportImage(0, &img));
+    resetVm(1);
+}
+

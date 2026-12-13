@@ -65,7 +65,7 @@ pub const ColorWhite = 0x00FFFFFF;
 
 pub fn drawChar(x: u32, y: u32, c: u8, fg: u32, bg: u32) void {
     const fb_ptr = framebuffer orelse return;
-    if (x + CharWidth > fb_ptr.width or y + CharHeight > fb_ptr.height) return;
+    if (@as(u64, x) + CharWidth > fb_ptr.width or @as(u64, y) + CharHeight > fb_ptr.height) return;
 
     const glyph = font.font8x8[if (c < 128) c else 0];
     const fb_addr = @intFromPtr(fb_ptr.address);

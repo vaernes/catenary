@@ -76,10 +76,10 @@ pub fn loadElfIntoNewSpace(elf_bytes: []const u8, hhdm_offset: u64) LoadError!Lo
 
     // 4. Map and copy PT_LOAD segments.
     // Re-parse program headers to iterate segments.
-    const hdr: *const elf_loader.Elf64_Ehdr = @ptrCast(@alignCast(elf_bytes.ptr));
+    const hdr = std.mem.bytesToValue(elf_loader.Elf64_Ehdr, elf_bytes[0..@sizeOf(elf_loader.Elf64_Ehdr)]);
     for (0..hdr.e_phnum) |i| {
         const ph_offset = hdr.e_phoff + (i * hdr.e_phentsize);
-        const ph: *const elf_loader.Elf64_Phdr = @ptrCast(@alignCast(&elf_bytes[ph_offset]));
+        const ph = std.mem.bytesToValue(elf_loader.Elf64_Phdr, elf_bytes[ph_offset..][0..@sizeOf(elf_loader.Elf64_Phdr)]);
 
         if (ph.type == .LOAD) {
             const USER_LIMIT: u64 = 0x0000_8000_0000_0000;

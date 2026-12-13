@@ -23,6 +23,7 @@ test {
     _ = @import("vmm/vlapic.zig");
     _ = @import("vmm/vioapic.zig");
     _ = @import("vmm/pflash.zig");
+    _ = @import("vmm/mmio_decode.zig");
     _ = @import("vmm/ramfb.zig");
     _ = @import("vmm/fw_cfg.zig");
     _ = @import("user/protocols/virtual_switch.zig");
@@ -40,6 +41,8 @@ test {
     _ = @import("user/protocols/http_mgmt.zig");
     _ = @import("user/protocols/cluster_keys.zig");
     _ = @import("arch/x86_64/acpi.zig");
+    _ = @import("arch/x86_64/user_access.zig");
+    _ = @import("arch/x86_64/io_policy.zig");
     _ = @import("arch/x86_64/ioapic.zig");
     _ = @import("arch/x86_64/vtd.zig");
     _ = @import("arch/x86_64/irq_broker.zig");

@@ -53,7 +53,7 @@ All 8 services are statically linked freestanding ELFs verified at boot against 
 
 ## Verified Capabilities (Milestones 0–4)
 
-- **Hardened Core & CI:** 167/167 host unit tests (`zig build test-kernel`), `x86_64` + `aarch64` build parity, `-Dproduction=true` fail-closed guards, and GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+- **Hardened Core & CI:** 212/212 host unit tests (`zig build test-kernel`), `x86_64` + `aarch64` build parity, `-Dproduction=true` fail-closed guards, and GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 - **Single-Node QEMU/KVM:** SMP boot (`ACPI-MADT` + `IOAPIC`), concurrent Linux MicroVMs with live console switching (`phase9`), dual-stack default-deny vSwitch + anti-spoofing + per-VM NVMe extents + teardown (`phase10`), real NVMe disk snapshot/restore (`phase12`), IPv4 HTTP + encrypted `/api/encrypted` API (`phase28`), Intel `e1000` NIC (`phase31-e1000`), and zero-ISO OVMF UEFI NVMe boot (`phase31-nvme`).
 - **Multi-Node Clusters:** Live 2-node cluster (`./test_qemu_cluster.sh`) and live 3-node failover cluster (`./test_qemu_cluster_3node.sh`) exercising mutual enrollment, HMAC-authenticated Raft elections & RSM commits, directional ChaCha20-Poly1305 overlay AEAD, leader-kill failover + stale-leader fencing + AEAD Span-Weave repair, and 1-of-3 minority self-fencing.
 
@@ -74,7 +74,7 @@ All 8 services are statically linked freestanding ELFs verified at boot against 
 # Build x86_64 kernel and all 8 Ring-3 service ELFs
 zig build --summary all
 
-# Run all 167 kernel, VMM, ACPI/IOAPIC, and protocol unit tests
+# Run all 212 kernel, VMM, ACPI/IOAPIC, and protocol unit tests
 zig build test-kernel --summary all
 
 # Verify AArch64 cross-architecture build parity

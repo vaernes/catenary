@@ -18,6 +18,7 @@ const uefi_firmware = @import("../../vmm/uefi_firmware.zig");
 const vlapic = @import("../../vmm/vlapic.zig");
 const vioapic = @import("../../vmm/vioapic.zig");
 const pflash = @import("../../vmm/pflash.zig");
+const mmio_decode = @import("../../vmm/mmio_decode.zig");
 const fw_cfg = @import("../../vmm/fw_cfg.zig");
 const buffer_grant = @import("../../vmm/buffer_grant.zig");
 const dipc = @import("../../ipc/dipc.zig");
@@ -2189,6 +2190,9 @@ fn handleMsrRead(regs: *GuestRegs) void {
                 serialWrite("\n");
                 unknown_msr_read_logs += 1;
             }
+            // NOTE: real hardware raises #GP for absent MSRs, but Linux relies on several
+            // MSRs not yet modelled here (MTRR def-type, SYSENTER, microcode). Until each is
+            // emulated, unknown reads return 0 (verified: strict #GP breaks guest boot).
             break :blk 0;
         },
     };
@@ -2202,7 +2206,13 @@ fn handleMsrWrite(regs: *GuestRegs) void {
     const value = (regs.rdx << 32) | (regs.rax & 0xFFFF_FFFF);
     switch (msr) {
         IA32_APIC_BASE => {
-            guest_apic_base = (value & 0x0000_0000_FFFF_FD00) | 0x0000_0000_FEE0_0000;
+            // x2APIC (EXTD, bit 10) is hidden in CPUID and not emulated: enabling it is #GP.
+            // Relocation is not supported either, so the base address stays fixed.
+            if ((value & (1 << 10)) != 0 or (value & (1 << 9)) != 0) {
+                injectGuestGp0();
+                return;
+            }
+            guest_apic_base = (value & 0x0000_0000_0000_0900) | 0x0000_0000_FEE0_0000;
         },
         IA32_FS_BASE => {
             if (!isCanonicalAddress(value)) {
@@ -2440,49 +2450,76 @@ fn handleIoExit(regs: *GuestRegs) void {
     advanceGuestRip();
 }
 
-fn decodeMmioWrite(rip_ptr: [*]const u8, max_len: usize, regs: *GuestRegs) u32 {
-    if (max_len == 0) return @as(u32, @truncate(regs.rax));
-    var i: usize = 0;
-    var rex_r = false;
-    if (rip_ptr[i] >= 0x40 and rip_ptr[i] <= 0x4F) {
-        if ((rip_ptr[i] & 0x04) != 0) rex_r = true;
-        i += 1;
-    }
-    if (i >= max_len) return @as(u32, @truncate(regs.rax));
-    var reg_idx: u8 = 0;
-    if (rip_ptr[i] == 0x89) {
-        i += 1;
-        if (i >= max_len) return @as(u32, @truncate(regs.rax));
-        const modrm = rip_ptr[i];
-        reg_idx = (modrm >> 3) & 7;
-        if (rex_r) {
-            reg_idx += 8;
-        }
-    } else if (rip_ptr[i] == 0xA3) {
-        reg_idx = 0;
-    } else if (rip_ptr[i] == 0xC7) {
-        i += 1;
-    }
-    const val: u64 = switch (reg_idx) {
-        0 => regs.rax,
-        1 => regs.rcx,
-        2 => regs.rdx,
-        3 => regs.rbx,
-        4 => 0,
-        5 => regs.rbp,
-        6 => regs.rsi,
-        7 => regs.rdi,
-        8 => regs.r8,
-        9 => regs.r9,
-        10 => regs.r10,
-        11 => regs.r11,
-        12 => regs.r12,
-        13 => regs.r13,
-        14 => regs.r14,
-        15 => regs.r15,
-        else => regs.rax,
+fn guestRegPtr(regs: *GuestRegs, idx: u8) ?*u64 {
+    return switch (idx) {
+        0 => &regs.rax,
+        1 => &regs.rcx,
+        2 => &regs.rdx,
+        3 => &regs.rbx,
+        5 => &regs.rbp,
+        6 => &regs.rsi,
+        7 => &regs.rdi,
+        8 => &regs.r8,
+        9 => &regs.r9,
+        10 => &regs.r10,
+        11 => &regs.r11,
+        12 => &regs.r12,
+        13 => &regs.r13,
+        14 => &regs.r14,
+        15 => &regs.r15,
+        else => null, // 4 = RSP lives in the VMCS
     };
-    return @as(u32, @truncate(val));
+}
+
+fn readGuestGpr(regs: *GuestRegs, idx: u8) u64 {
+    if (idx == 4) return vmread(VMCS_GUEST_RSP) orelse 0;
+    return (guestRegPtr(regs, idx) orelse return 0).*;
+}
+
+const MmioStore = struct { val: u32, width: u8 };
+
+/// Decode the trapped store at `rip_ptr` and return the value being written
+/// (correct source register, width and immediates). Falls back to a 32-bit EAX
+/// store for encodings the decoder does not know.
+fn decodeMmioWrite(rip_ptr: [*]const u8, max_len: usize, regs: *GuestRegs) MmioStore {
+    const fallback: MmioStore = .{ .val = @as(u32, @truncate(regs.rax)), .width = 4 };
+    if (max_len == 0) return fallback;
+    const insn = rip_ptr[0..@min(max_len, 15)];
+    const w = mmio_decode.decodeWrite(insn) orelse return fallback;
+    return .{ .width = w.width, .val = switch (w.src) {
+        .imm => mmio_decode.storeValue(0, w),
+        .reg => |r| mmio_decode.storeValue(readGuestGpr(regs, r.idx), w),
+    } };
+}
+
+/// Fetch and decode the trapped load at guest RIP, if its bytes are reachable.
+fn fetchMmioReadOp() ?mmio_decode.ReadOp {
+    const rip = vmread(VMCS_GUEST_RIP) orelse return null;
+    const rip_gpa = translateGlaToGpa(rip) orelse return null;
+    const page = guestPagePtr(rip_gpa & 0x000F_FFFF_FFFF_F000) orelse return null;
+    const off: usize = @intCast(rip_gpa & 0xFFF);
+    const avail = @min(@as(usize, 15), 4096 - off);
+    return mmio_decode.decodeRead((page + off)[0..avail]);
+}
+
+/// Complete a trapped MMIO load: write `value` into the instruction's destination
+/// register honouring operand width (32-bit zero-extends, 16/8-bit merge).
+/// Unknown encodings fall back to the historical EAX behaviour.
+fn completeMmioRead(regs: *GuestRegs, op: ?mmio_decode.ReadOp, value: u32) void {
+    const d = op orelse {
+        regs.rax = value;
+        return;
+    };
+    if (d.reg == 4) {
+        const old = vmread(VMCS_GUEST_RSP) orelse 0;
+        _ = vmwrite(VMCS_GUEST_RSP, mmio_decode.applyRead(old, value, d));
+        return;
+    }
+    const ptr = guestRegPtr(regs, d.reg) orelse {
+        regs.rax = value;
+        return;
+    };
+    ptr.* = mmio_decode.applyRead(ptr.*, value, d);
 }
 
 fn translateGlaToGpa(gla: u64) ?u64 {
@@ -2524,13 +2561,18 @@ fn handleEptViolation(regs: *GuestRegs) bool {
     const qualification = vmread(VMCS_EXIT_QUALIFICATION) orelse 0;
     const is_write = (qualification & 2) != 0;
 
+    const read_op: ?mmio_decode.ReadOp = if (!is_write) fetchMmioReadOp() else null;
+    const read_width: u8 = if (read_op) |r| r.src else 4;
+    var write_width: u8 = 4;
     var val: u32 = @as(u32, @truncate(regs.rax));
     if (is_write) {
         if (translateGlaToGpa(rip)) |rip_gpa| {
             if (guestPagePtr(rip_gpa & 0x000F_FFFF_FFFF_F000)) |page| {
                 const rip_off = rip_gpa & 0xFFF;
                 const rip_ptr: [*]const u8 = page + rip_off;
-                val = decodeMmioWrite(rip_ptr, @as(usize, @intCast(4096 - rip_off)), regs);
+                const st = decodeMmioWrite(rip_ptr, @as(usize, @intCast(4096 - rip_off)), regs);
+                val = st.val;
+                write_width = st.width;
             }
         }
     }
@@ -2541,7 +2583,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         if (is_write) {
             virtio_net.handleWrite(vmid, offset, val);
         } else {
-            regs.rax = virtio_net.handleRead(vmid, offset);
+            completeMmioRead(regs, read_op, virtio_net.handleRead(vmid, offset));
         }
         advanceGuestRip();
         if (build_options.services_active and ((is_write and offset == 0x050) or (!is_write and offset == 0x060))) {
@@ -2566,7 +2608,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
                 }
             }
         } else {
-            regs.rax = virtio_rng.mmioRead(vmid, offset);
+            completeMmioRead(regs, read_op, virtio_rng.mmioRead(vmid, offset));
         }
         advanceGuestRip();
         return true;
@@ -2577,7 +2619,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         if (is_write) {
             virtio_blk.handleWrite(vmid, offset, val);
         } else {
-            regs.rax = virtio_blk.handleRead(vmid, offset);
+            completeMmioRead(regs, read_op, virtio_blk.handleRead(vmid, offset));
         }
         advanceGuestRip();
         if (build_options.services_active and ((is_write and offset == 0x050) or (!is_write and offset == 0x060))) {
@@ -2608,7 +2650,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
                 }
             }
         } else {
-            regs.rax = lapicRead(offset);
+            completeMmioRead(regs, read_op, lapicRead(offset));
         }
         advanceGuestRip();
         return true;
@@ -2619,7 +2661,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         if (is_write) {
             vioapic.writeMmio(vmid, offset, val);
         } else {
-            regs.rax = vioapic.readMmio(vmid, offset);
+            completeMmioRead(regs, read_op, vioapic.readMmio(vmid, offset));
         }
         advanceGuestRip();
         return true;
@@ -2631,7 +2673,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         if (is_write) {
             inst.devices.gop.mmioWrite(offset, val);
         } else {
-            regs.rax = inst.devices.gop.mmioRead(offset);
+            completeMmioRead(regs, read_op, inst.devices.gop.mmioRead(offset));
         }
         advanceGuestRip();
         return true;
@@ -2642,7 +2684,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         if (is_write) {
             efi_vars.mmioWrite(vmid, offset, val);
         } else {
-            regs.rax = efi_vars.mmioRead(vmid, offset);
+            completeMmioRead(regs, read_op, efi_vars.mmioRead(vmid, offset));
         }
         advanceGuestRip();
         return true;
@@ -2653,7 +2695,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         if (is_write) {
             vtpm.mmioWrite(vmid, offset, val);
         } else {
-            regs.rax = vtpm.mmioRead(vmid, offset);
+            completeMmioRead(regs, read_op, vtpm.mmioRead(vmid, offset));
         }
         advanceGuestRip();
         return true;
@@ -2662,9 +2704,9 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         const vmid = getCurrentInstanceId() orelse return false;
         const offset = gpa - pflash.PFLASH_MMIO_BASE;
         if (is_write) {
-            pflash.writeMmio(vmid, offset, val);
+            pflash.writeMmio(vmid, offset, val, write_width);
         } else {
-            regs.rax = pflash.readMmio(vmid, offset);
+            completeMmioRead(regs, read_op, pflash.readMmio(vmid, offset, read_width));
         }
         advanceGuestRip();
         return true;
@@ -2672,7 +2714,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
     if (gpa >= pflash.PFLASH_CODE_BASE and gpa < pflash.PFLASH_CODE_BASE + pflash.PFLASH_CODE_SIZE) {
         const offset = gpa - pflash.PFLASH_CODE_BASE;
         if (!is_write) {
-            regs.rax = pflash.readCodeMmio(offset);
+            completeMmioRead(regs, read_op, pflash.readCodeMmio(offset, read_width));
         }
         advanceGuestRip();
         return true;
@@ -2684,7 +2726,7 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         if (is_write) {
             pc_platform.ecamWriteDword(&inst.devices.pci.dev_commands, offset, val, 0xFFFF_FFFF);
         } else {
-            regs.rax = pc_platform.ecamReadDword(&inst.devices.pci.dev_commands, offset);
+            completeMmioRead(regs, read_op, pc_platform.ecamReadDword(&inst.devices.pci.dev_commands, offset));
         }
         advanceGuestRip();
         return true;

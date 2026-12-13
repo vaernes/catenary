@@ -408,10 +408,14 @@ pub fn consumeDeliveredRecvPage(service_id: u32, phys: u64) bool {
 }
 
 /// Record a DMA physical page mapped into `slot_idx` (0..15) for this service.
-pub fn recordDmaSlot(service_id: u32, slot_idx: u32, phys: u64) void {
-    if (slot_idx >= 16) return;
-    const slot = findMutable(service_id) orelse return;
+/// Returns the page previously recorded in that slot (0 if none) so the caller
+/// can return it to the PMM instead of leaking it.
+pub fn recordDmaSlot(service_id: u32, slot_idx: u32, phys: u64) u64 {
+    if (slot_idx >= 16) return 0;
+    const slot = findMutable(service_id) orelse return 0;
+    const old = slot.dma_pages[slot_idx];
     slot.dma_pages[slot_idx] = phys & ~@as(u64, 0xFFF);
+    return old;
 }
 
 /// Returns true iff `phys_page` (page-aligned) is a DMA page owned by `service_id`.
@@ -498,7 +502,7 @@ test "DMA and delivered recv page ownership tracking rejects foreign physical pa
     init();
     const sid = reserve(.windowd, .core) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!ownsDmaPage(sid, 0x200000));
-    recordDmaSlot(sid, 0, 0x200000);
+    _ = recordDmaSlot(sid, 0, 0x200000);
     try std.testing.expect(ownsDmaPage(sid, 0x200000));
     try std.testing.expect(!ownsDmaPage(sid, 0x201000));
 
