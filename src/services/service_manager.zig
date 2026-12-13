@@ -15,6 +15,61 @@ const kernel = @import("../main.zig");
 
 const fb = @import("../kernel/fb.zig");
 
+pub const MAX_MANAGED_SERVICES: usize = 16;
+pub const MAX_RESTARTS_PER_SERVICE: u32 = 3;
+
+const ManagedService = struct {
+    in_use: bool = false,
+    sid: u32 = 0,
+    kind: service_bootstrap.ServiceKind = .netd,
+    user_id: service_bootstrap.UserId = .core,
+    mode: service_bootstrap.RuntimeMode = .oneshot,
+    elf_ptr: ?[*]const u8 = null,
+    elf_len: usize = 0,
+    restart_count: u32 = 0,
+};
+
+var managed_services: [MAX_MANAGED_SERVICES]ManagedService = @splat(.{});
+
+fn recordManagedService(
+    sid: u32,
+    kind: service_bootstrap.ServiceKind,
+    user_id: service_bootstrap.UserId,
+    mode: service_bootstrap.RuntimeMode,
+    elf_bytes: []const u8,
+) void {
+    for (&managed_services) |*entry| {
+        if (entry.in_use and entry.sid == sid) {
+            entry.* = .{
+                .in_use = true,
+                .sid = sid,
+                .kind = kind,
+                .user_id = user_id,
+                .mode = mode,
+                .elf_ptr = elf_bytes.ptr,
+                .elf_len = elf_bytes.len,
+                .restart_count = entry.restart_count,
+            };
+            return;
+        }
+    }
+    for (&managed_services) |*entry| {
+        if (!entry.in_use) {
+            entry.* = .{
+                .in_use = true,
+                .sid = sid,
+                .kind = kind,
+                .user_id = user_id,
+                .mode = mode,
+                .elf_ptr = elf_bytes.ptr,
+                .elf_len = elf_bytes.len,
+                .restart_count = 0,
+            };
+            return;
+        }
+    }
+}
+
 pub const ManagerError = error{
     ModuleNotFound,
     LoadFailed,
@@ -210,4 +265,66 @@ fn launchService(
     bootLog("service_manager: launched ");
     bootLog(serviceName(kind));
     bootLog("\n");
+    recordManagedService(sid, kind, user_id, mode, elf_bytes);
+}
+
+/// Supervise faulted Ring-3 services: prepare generation/token rotation via
+/// `service_registry.prepareRestart`, reload the verified ELF in a fresh address
+/// space, and spawn a replacement thread up to `MAX_RESTARTS_PER_SERVICE`.
+pub fn superviseFaultedServices(hhdm_offset: u64, local_node: dipc.Ipv6Addr) usize {
+    var restarted: usize = 0;
+    const table = @import("../ipc/manager.zig").endpointTable();
+
+    for (&managed_services) |*entry| {
+        if (!entry.in_use or entry.restart_count >= MAX_RESTARTS_PER_SERVICE) continue;
+        const slot = service_registry.lookup(entry.sid) orelse continue;
+        if (slot.state != .faulted) continue;
+        const ptr = entry.elf_ptr orelse continue;
+        const elf_bytes = ptr[0..entry.elf_len];
+
+        _ = service_registry.prepareRestart(entry.sid) orelse continue;
+        const task = task_loader.loadElfIntoNewSpace(elf_bytes, hhdm_offset) catch continue;
+        const descriptor = service_launch.allocLaunch(
+            hhdm_offset,
+            local_node,
+            entry.sid,
+            entry.kind,
+            entry.user_id,
+            entry.mode,
+            task.entry,
+            task.stack_top,
+        ) catch continue;
+
+        if (!service_registry.bindLaunch(
+            entry.sid,
+            entry.mode,
+            descriptor.entry_rip,
+            descriptor.stack_top,
+            task.cr3,
+            descriptor.bootstrap_page_phys,
+        )) continue;
+
+        task_loader.mapPageInAddressSpace(task.cr3, hhdm_offset, task_loader.USER_BOOTSTRAP_VADDR, descriptor.bootstrap_page_phys, task_loader.USER_DATA_PAGE_FLAGS) catch continue;
+        const tid = scheduler.spawnThreadForService(entry.sid, entry.kind) catch continue;
+
+        switch (entry.kind) {
+            .netd => table.registerReservedNetdThread(tid),
+            .storaged => table.registerReservedStoragedThread(tid),
+            .dashd => table.registerReservedDashdThread(tid),
+            .containerd => table.registerReservedContainerdThread(tid),
+            .clusterd => table.registerReservedClusterdThread(tid),
+            .inputd => table.registerReservedInputdThread(tid),
+            .windowd => table.registerReservedWindowdThread(tid),
+            .configd => table.registerReservedConfigdThread(tid),
+            else => {},
+        }
+
+        entry.restart_count += 1;
+        restarted += 1;
+        bootLog("service_manager: restarted ");
+        bootLog(serviceName(entry.kind));
+        bootLog("\n");
+    }
+
+    return restarted;
 }

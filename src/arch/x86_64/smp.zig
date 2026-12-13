@@ -365,8 +365,11 @@ export fn apEntry(ap_idx: u64) callconv(.c) noreturn {
     cr4 |= (1 << 9) | (1 << 10); // OSFXSR | OSXMMEXCPT
     cpu.writeCr4(cr4);
 
-    // 5b. Enable NXE, SMEP, SMAP, UMIP on AP cores to match BSP baseline
+    // 5b. Enable NXE, SMEP, SMAP, UMIP and fast SYSCALL/SYSRET on AP cores to match BSP baseline
     _ = @import("hardening.zig").applyBaseline();
+    if (!builtin.is_test) {
+        @import("user_mode.zig").initFastSyscallForCpu(@as(usize, @intCast(ap_idx)));
+    }
 
     // 6. Thread-safe serial logging: must match "smp: AP core"
     serialAcquire();

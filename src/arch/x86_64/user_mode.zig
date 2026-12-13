@@ -57,6 +57,24 @@ pub fn installHandlers(offset: u64) void {
     idt.setGate(0x0D, gpIsr, 0x8E);
     idt.setGate(0x0E, pfIsr, 0x8E);
     idt.setGate(0x80, syscallIsr, 0xEE);
+    initFastSyscallForCpu(0);
+}
+
+const MSR_EFER: u32 = 0xC000_0080;
+const MSR_STAR: u32 = 0xC000_0081;
+const MSR_LSTAR: u32 = 0xC000_0082;
+const MSR_FMASK: u32 = 0xC000_0084;
+const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+
+pub fn initFastSyscallForCpu(cpu_id: usize) void {
+    const efer = cpu.rdmsr(MSR_EFER) | 1; // EFER.SCE = 1
+    cpu.wrmsr(MSR_EFER, efer);
+    // SYSCALL -> CS=0x08, SS=0x10; SYSRET64 -> SS=0x23, CS=0x2B
+    const star: u64 = (@as(u64, 0x18) << 48) | (@as(u64, 0x08) << 32);
+    cpu.wrmsr(MSR_STAR, star);
+    cpu.wrmsr(MSR_LSTAR, @intFromPtr(&fastSyscallEntry));
+    cpu.wrmsr(MSR_FMASK, 0x0000_0000_0000_0600); // Mask IF and DF on entry
+    cpu.wrmsr(MSR_KERNEL_GS_BASE, gdt.syscallCpuDataAddr(cpu_id));
 }
 
 pub fn ensureKernelEntryStack() !void {
@@ -1276,5 +1294,61 @@ pub export fn syscallIsr() callconv(.naked) void {
         \\popq %rcx
         \\
         \\iretq
+    );
+}
+
+pub export fn fastSyscallEntry() callconv(.naked) void {
+    asm volatile (
+        \\swapgs
+        \\movq %rsp, %gs:8
+        \\movq %gs:0, %rsp
+        \\pushq %gs:8
+        \\pushq %rcx
+        \\pushq %r11
+        \\pushq %rbx
+        \\pushq %rbp
+        \\pushq %r12
+        \\pushq %r13
+        \\pushq %r14
+        \\pushq %r15
+        \\pushq %rdi
+        \\pushq %rsi
+        \\pushq %rdx
+        \\pushq %r8
+        \\pushq %r9
+        \\pushq %r10
+        \\
+        \\movq %rax, %rdi
+        \\movq %rbx, %rsi
+        \\movq 104(%rsp), %rcx
+        \\
+        \\cld
+        \\pushq %rbp
+        \\movq %rsp, %rbp
+        \\andq $-16, %rsp
+        \\subq $512, %rsp
+        \\fxsave64 (%rsp)
+        \\callq userModeSyscallBridge
+        \\fxrstor64 (%rsp)
+        \\movq %rbp, %rsp
+        \\popq %rbp
+        \\
+        \\popq %r10
+        \\popq %r9
+        \\popq %r8
+        \\popq %rdx
+        \\popq %rsi
+        \\popq %rdi
+        \\popq %r15
+        \\popq %r14
+        \\popq %r13
+        \\popq %r12
+        \\popq %rbp
+        \\popq %rbx
+        \\popq %r11
+        \\popq %rcx
+        \\popq %rsp
+        \\swapgs
+        \\sysretq
     );
 }

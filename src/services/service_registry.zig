@@ -545,4 +545,13 @@ test "service fault revokes capability and prepareRestart bumps generation with 
     const restarted = lookup(res.service_id).?;
     try std.testing.expectEqual(ServiceState.reserved, restarted.state);
     try std.testing.expectEqual(@as(u32, 2), restarted.generation);
+
+    // Multi-generation restart cycle increments fault_count and rotates tokens distinctly
+    try std.testing.expect(updateServiceState(res.service_id, .active));
+    try std.testing.expect(markFaulted(res.service_id, 0x0D, 0xCAFEBABE));
+    const tok3 = prepareRestart(res.service_id) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(tok3 != new_token and tok3 != res.capability_token);
+    const gen3 = lookup(res.service_id).?;
+    try std.testing.expectEqual(@as(u32, 3), gen3.generation);
+    try std.testing.expectEqual(@as(u32, 2), gen3.fault_count);
 }

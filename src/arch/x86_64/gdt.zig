@@ -20,20 +20,31 @@ pub const Tss = packed struct {
 
 pub const MAX_CPUS: usize = 8;
 
-var gdt: [5 + MAX_CPUS * 2]u64 align(16) = undefined;
+pub const SyscallCpuData = extern struct {
+    kernel_rsp: u64 = 0,
+    user_rsp: u64 = 0,
+};
+
+var gdt: [6 + MAX_CPUS * 2]u64 align(16) = undefined;
 pub var gdtr: cpu.DescriptorTablePointer = undefined;
 
 // Dedicated 16KB stack per CPU for IST1 (double-fault handler).
 // Must survive for the entire kernel lifetime.
 var per_cpu_ist1_stacks: [MAX_CPUS][16384]u8 align(16) linksection(".bss") = undefined;
+var per_cpu_syscall_data: [MAX_CPUS]SyscallCpuData align(16) = @splat(.{});
 
 var per_cpu_tss: [MAX_CPUS]Tss align(16) = @splat(.{
     .iopb_offset = @sizeOf(Tss),
 });
 
+pub fn syscallCpuDataAddr(cpu_id: usize) u64 {
+    const id = if (cpu_id < MAX_CPUS) cpu_id else 0;
+    return @intFromPtr(&per_cpu_syscall_data[id]);
+}
+
 pub fn tssSelectorForCpu(cpu_id: usize) u16 {
     const id = if (cpu_id < MAX_CPUS) cpu_id else 0;
-    return @as(u16, @intCast(0x28 + id * 16));
+    return @as(u16, @intCast(0x30 + id * 16));
 }
 
 pub fn initTssForCpu(cpu_id: usize) void {
@@ -43,7 +54,7 @@ pub fn initTssForCpu(cpu_id: usize) void {
 
     const tss_ptr = @intFromPtr(&per_cpu_tss[cpu_id]);
     const tss_limit = @as(u64, @sizeOf(Tss) - 1);
-    const gdt_idx = 5 + cpu_id * 2;
+    const gdt_idx = 6 + cpu_id * 2;
 
     gdt[gdt_idx] = (tss_limit & 0xFFFF) |
         ((tss_ptr & 0xFFFFFF) << 16) |
@@ -59,6 +70,7 @@ pub fn init() void {
     gdt[2] = 0x00af92000000ffff; // Kernel data (0x10)
     gdt[3] = 0x00affb0000000000; // User code (0x18) - DPL 3, Long Mode, Readable
     gdt[4] = 0x00aff30000000000; // User data (0x20) - DPL 3, Writable, Long Mode (Ignored but present)
+    gdt[5] = 0x00affb0000000000; // User code64 for SYSRET (0x28 -> 0x2B)
 
     // Pre-initialize TSS descriptors for all supported cores (0..MAX_CPUS-1)
     for (0..MAX_CPUS) |i| {
@@ -66,7 +78,7 @@ pub fn init() void {
     }
 
     gdtr = cpu.DescriptorTablePointer{
-        .limit = @as(u16, ((5 + MAX_CPUS * 2) * 8) - 1),
+        .limit = @as(u16, ((6 + MAX_CPUS * 2) * 8) - 1),
         .base = @intFromPtr(&gdt),
     };
 
@@ -92,6 +104,7 @@ pub fn init() void {
 
 pub const USER_CODE_SELECTOR: u16 = 0x18;
 pub const USER_DATA_SELECTOR: u16 = 0x20;
+pub const USER_CODE64_SELECTOR: u16 = 0x28;
 pub const KERNEL_CODE_SELECTOR: u16 = 0x08;
 pub const KERNEL_DATA_SELECTOR: u16 = 0x10;
 
@@ -104,11 +117,13 @@ pub fn getCurrentCpuId() usize {
 pub fn setKernelRsp0(rsp: u64) void {
     const cpu_id = getCurrentCpuId();
     per_cpu_tss[cpu_id].rsp0 = rsp;
+    per_cpu_syscall_data[cpu_id].kernel_rsp = rsp;
 }
 
 pub fn setKernelRsp0ForCpu(cpu_id: usize, rsp: u64) void {
     if (cpu_id < MAX_CPUS) {
         per_cpu_tss[cpu_id].rsp0 = rsp;
+        per_cpu_syscall_data[cpu_id].kernel_rsp = rsp;
     }
 }
 
