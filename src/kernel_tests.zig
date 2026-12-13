@@ -21,6 +21,8 @@ test {
     _ = @import("vmm/nested_vmx.zig");
     _ = @import("vmm/buffer_grant.zig");
     _ = @import("vmm/vlapic.zig");
+    _ = @import("vmm/pflash.zig");
+    _ = @import("vmm/ramfb.zig");
     _ = @import("user/protocols/virtual_switch.zig");
     _ = @import("user/protocols/tcp.zig");
     _ = @import("user/protocols/netd_protocol.zig");
