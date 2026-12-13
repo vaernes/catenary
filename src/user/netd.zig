@@ -1031,15 +1031,18 @@ fn vswitchShouldLog(slot: usize) bool {
 
 fn handleGuestFrame(page_hdr: *align(1) const lib.PageHeader, frame: []const u8) void {
     const vmid = microvmIdFromTxEndpoint(page_hdr.src.endpoint) orelse return;
-    var dhcp_reply: [320]u8 = undefined;
+    var bootstrap_reply: [512]u8 = undefined;
     acquireSwitchLock();
     const generation = g_virtual_switch.currentGeneration(vmid) orelse {
         releaseSwitchLock();
         return;
     };
-    if (g_virtual_switch.tryBuildDhcpv4Reply(vmid, generation, frame, &dhcp_reply)) |reply_len| {
+    const maybe_reply_len = g_virtual_switch.tryBuildDhcpv4Reply(vmid, generation, frame, &bootstrap_reply) orelse
+        g_virtual_switch.tryBuildSlaacRaReply(vmid, generation, frame, &bootstrap_reply) orelse
+        g_virtual_switch.tryBuildDnsReply(vmid, generation, frame, &bootstrap_reply);
+    if (maybe_reply_len) |reply_len| {
         releaseSwitchLock();
-        sendGuestFrameToMicrovm(vmid, dhcp_reply[0..reply_len]);
+        sendGuestFrameToMicrovm(vmid, bootstrap_reply[0..reply_len]);
         return;
     }
     const decision = g_virtual_switch.decideCounted(vmid, generation, frame);

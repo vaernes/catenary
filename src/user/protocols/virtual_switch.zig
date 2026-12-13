@@ -481,6 +481,262 @@ pub const Switch = struct {
         return REPLY_LEN;
     }
 
+    /// Built-in RFC 4861 IPv6 SLAAC Router Advertisement responder.
+    /// Intercepts ICMPv6 Router Solicitations (type 133) from bound MicroVM ports
+    /// with an IPv6 binding and returns a valid Router Advertisement (type 134)
+    /// advertising the VM's /64 prefix, gateway link-layer address, and 1500 MTU.
+    pub fn tryBuildSlaacRaReply(
+        self: *const Switch,
+        source_id: PortId,
+        source_generation: AttachmentGeneration,
+        frame: []const u8,
+        out_frame: []u8,
+    ) ?usize {
+        const ICMP_LEN: usize = 16 + 8 + 32 + 8; // RA hdr + SLLAO + Prefix Info + MTU = 64B
+        const REPLY_LEN: usize = 14 + 40 + ICMP_LEN; // 118 bytes
+        if (out_frame.len < REPLY_LEN) return null;
+        if (frame.len < 14 + 40 + 8) return null;
+
+        const port = self.findPortConst(source_id) orelse return null;
+        if (port.generation != source_generation or port.config.ipv6_count == 0) return null;
+        if (!std.mem.eql(u8, frame[6..12], &port.config.mac)) return null;
+        if (std.mem.readInt(u16, frame[12..14], .big) != 0x86DD) return null;
+
+        const ip6 = frame[14..];
+        if ((ip6[0] >> 4) != 6 or ip6[6] != 58) return null; // IPv6 + ICMPv6
+        const icmp = ip6[40..];
+        if (icmp[0] != 133 or icmp[1] != 0) return null; // Router Solicitation
+
+        const server_mac = [6]u8{ 0x02, 0xCA, 0xFE, 0x00, 0x00, 0x01 };
+        const server_ll = [16]u8{ 0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0xCA, 0xFE, 0xFF, 0xFE, 0x00, 0x00, 0x01 };
+        const all_nodes = [16]u8{ 0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        const zero_v6: [16]u8 = @splat(0);
+        const src_unspec = std.mem.eql(u8, ip6[8..24], &zero_v6);
+        const dst_ip6 = if (src_unspec) all_nodes else ip6[8..24].*;
+
+        @memset(out_frame[0..REPLY_LEN], 0);
+        // Ethernet
+        @memcpy(out_frame[0..6], &port.config.mac);
+        @memcpy(out_frame[6..12], &server_mac);
+        std.mem.writeInt(u16, out_frame[12..14], 0x86DD, .big);
+
+        // IPv6 header
+        const out_ip6 = out_frame[14..54];
+        out_ip6[0] = 0x60;
+        std.mem.writeInt(u16, out_ip6[4..6], @intCast(ICMP_LEN), .big);
+        out_ip6[6] = 58; // ICMPv6
+        out_ip6[7] = 255; // Hop limit 255 required by RFC 4861
+        @memcpy(out_ip6[8..24], &server_ll);
+        @memcpy(out_ip6[24..40], &dst_ip6);
+
+        // ICMPv6 Router Advertisement (64 bytes)
+        const out_icmp = out_frame[54 .. 54 + ICMP_LEN];
+        out_icmp[0] = 134; // Router Advertisement
+        out_icmp[1] = 0;
+        out_icmp[4] = 64; // Cur Hop Limit
+        out_icmp[5] = 0; // M=0, O=0 (SLAAC)
+        std.mem.writeInt(u16, out_icmp[6..8], 1800, .big); // Router Lifetime = 1800s
+
+        // Option 1: Source Link-Layer Address (offset 16, 8 bytes)
+        out_icmp[16] = 1;
+        out_icmp[17] = 1;
+        @memcpy(out_icmp[18..24], &server_mac);
+
+        // Option 3: Prefix Information (offset 24, 32 bytes)
+        out_icmp[24] = 3;
+        out_icmp[25] = 4; // 4 * 8 = 32 bytes
+        out_icmp[26] = 64; // /64 prefix
+        out_icmp[27] = 0xC0; // L=1 (on-link), A=1 (autonomous SLAAC)
+        std.mem.writeInt(u32, out_icmp[28..32], 86400, .big); // Valid Lifetime
+        std.mem.writeInt(u32, out_icmp[32..36], 14400, .big); // Preferred Lifetime
+        @memcpy(out_icmp[40..48], port.config.ipv6_addresses[0][0..8]);
+
+        // Option 5: MTU (offset 56, 8 bytes)
+        out_icmp[56] = 5;
+        out_icmp[57] = 1;
+        std.mem.writeInt(u32, out_icmp[60..64], 1500, .big);
+
+        // RFC 4443 ICMPv6 checksum over IPv6 pseudo-header + ICMPv6 message
+        var sum: u32 = 0;
+        var i: usize = 0;
+        while (i < 16) : (i += 2) {
+            sum += (@as(u32, server_ll[i]) << 8) | server_ll[i + 1];
+            sum += (@as(u32, dst_ip6[i]) << 8) | dst_ip6[i + 1];
+        }
+        sum += @as(u32, ICMP_LEN);
+        sum += 58; // Next Header = ICMPv6
+        i = 0;
+        while (i < ICMP_LEN) : (i += 2) {
+            sum += (@as(u32, out_icmp[i]) << 8) | out_icmp[i + 1];
+        }
+        while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+        std.mem.writeInt(u16, out_icmp[2..4], @truncate(~sum), .big);
+
+        return REPLY_LEN;
+    }
+
+    /// Built-in segment-isolated DNSv4 responder (UDP port 53) for bound MicroVMs.
+    /// Resolves `vm<N>` and `vm<N>.catenary.local` (A and AAAA) for ports on the
+    /// same segment as the requester; returns NXDOMAIN for unknown or cross-segment names.
+    pub fn tryBuildDnsReply(
+        self: *const Switch,
+        source_id: PortId,
+        source_generation: AttachmentGeneration,
+        frame: []const u8,
+        out_frame: []u8,
+    ) ?usize {
+        if (frame.len < 14 + 20 + 8 + 12) return null;
+        const port = self.findPortConst(source_id) orelse return null;
+        if (port.generation != source_generation or port.config.ipv4_count == 0) return null;
+        if (!std.mem.eql(u8, frame[6..12], &port.config.mac)) return null;
+        if (std.mem.readInt(u16, frame[12..14], .big) != 0x0800) return null;
+
+        const ip = frame[14..];
+        const ihl = @as(usize, ip[0] & 0x0F) * 4;
+        if ((ip[0] >> 4) != 4 or ihl < 20 or ip[9] != 17 or ip.len < ihl + 8 + 12) return null;
+
+        const src_ip = port.config.ipv4_addresses[0];
+        const gw_ip = [4]u8{ src_ip[0], src_ip[1], src_ip[2], if (src_ip[3] == 1) 254 else 1 };
+        if (!std.mem.eql(u8, ip[12..16], &src_ip)) return null;
+        if (!std.mem.eql(u8, ip[16..20], &gw_ip)) return null;
+
+        const udp = ip[ihl..];
+        const src_port = std.mem.readInt(u16, udp[0..2], .big);
+        const dst_port = std.mem.readInt(u16, udp[2..4], .big);
+        if (dst_port != 53 or src_port == 0) return null;
+        const udp_len: usize = std.mem.readInt(u16, udp[4..6], .big);
+        if (udp_len < 8 + 12 or udp_len > udp.len) return null;
+
+        const dns = udp[8..udp_len];
+        const flags = std.mem.readInt(u16, dns[2..4], .big);
+        const qdcount = std.mem.readInt(u16, dns[4..6], .big);
+        if ((flags & 0x8000) != 0 or qdcount != 1) return null; // must be single standard query
+
+        // Parse QNAME labels (reject compression pointers in query)
+        var pos: usize = 12;
+        var label_count: usize = 0;
+        var labels: [4][]const u8 = undefined;
+        while (pos < dns.len) {
+            const llen: usize = dns[pos];
+            pos += 1;
+            if (llen == 0) break;
+            if (llen > 63 or pos + llen > dns.len or label_count >= 4) return null;
+            labels[label_count] = dns[pos .. pos + llen];
+            label_count += 1;
+            pos += llen;
+        }
+        if (pos + 4 > dns.len or label_count == 0) return null;
+        const q_end = pos + 4;
+        const qtype = std.mem.readInt(u16, dns[pos..][0..2], .big);
+        const qclass = std.mem.readInt(u16, dns[pos + 2 ..][0..2], .big);
+        if (qclass != 1) return null; // IN only
+
+        // Match `vm<N>` or `vm<N>.catenary.local`
+        var target_vmid: ?PortId = null;
+        const suffix_ok = (label_count == 1) or
+            (label_count == 3 and std.ascii.eqlIgnoreCase(labels[1], "catenary") and std.ascii.eqlIgnoreCase(labels[2], "local"));
+        if (suffix_ok and labels[0].len >= 3 and
+            (labels[0][0] == 'v' or labels[0][0] == 'V') and
+            (labels[0][1] == 'm' or labels[0][1] == 'M'))
+        {
+            var parsed_id: u32 = 0;
+            var valid_digits = true;
+            for (labels[0][2..]) |ch| {
+                if (ch < '0' or ch > '9') {
+                    valid_digits = false;
+                    break;
+                }
+                parsed_id = parsed_id *% 10 +% (ch - '0');
+                if (parsed_id > 65535) {
+                    valid_digits = false;
+                    break;
+                }
+            }
+            if (valid_digits and parsed_id > 0) target_vmid = parsed_id;
+        }
+
+        // Resolve target only if attached on the SAME segment
+        var answer_v4: ?[4]u8 = null;
+        var answer_v6: ?[16]u8 = null;
+        if (target_vmid) |tid| {
+            if (self.findPortConst(tid)) |tport| {
+                if (tport.config.segment == port.config.segment) {
+                    if (qtype == 1 and tport.config.ipv4_count > 0) {
+                        answer_v4 = tport.config.ipv4_addresses[0];
+                    } else if (qtype == 28 and tport.config.ipv6_count > 0) {
+                        answer_v6 = tport.config.ipv6_addresses[0];
+                    }
+                }
+            }
+        }
+
+        const rr_len: usize = if (answer_v4 != null) 16 else if (answer_v6 != null) 28 else 0;
+        const dns_reply_len = q_end + rr_len;
+        const reply_len = 14 + 20 + 8 + dns_reply_len;
+        if (reply_len > out_frame.len) return null;
+
+        const server_mac = [6]u8{ 0x02, 0xCA, 0xFE, 0x00, 0x00, 0x01 };
+        @memset(out_frame[0..reply_len], 0);
+
+        // Ethernet
+        @memcpy(out_frame[0..6], &port.config.mac);
+        @memcpy(out_frame[6..12], &server_mac);
+        std.mem.writeInt(u16, out_frame[12..14], 0x0800, .big);
+
+        // IPv4
+        const out_ip = out_frame[14..34];
+        out_ip[0] = 0x45;
+        std.mem.writeInt(u16, out_ip[2..4], @intCast(20 + 8 + dns_reply_len), .big);
+        out_ip[8] = 64;
+        out_ip[9] = 17;
+        @memcpy(out_ip[12..16], &gw_ip);
+        @memcpy(out_ip[16..20], &src_ip);
+        var csum: u32 = 0;
+        var wi: usize = 0;
+        while (wi < 20) : (wi += 2) {
+            csum += (@as(u32, out_ip[wi]) << 8) | out_ip[wi + 1];
+        }
+        while ((csum >> 16) != 0) csum = (csum & 0xFFFF) + (csum >> 16);
+        std.mem.writeInt(u16, out_ip[10..12], @truncate(~csum), .big);
+
+        // UDP
+        const out_udp = out_frame[34..42];
+        std.mem.writeInt(u16, out_udp[0..2], 53, .big);
+        std.mem.writeInt(u16, out_udp[2..4], src_port, .big);
+        std.mem.writeInt(u16, out_udp[4..6], @intCast(8 + dns_reply_len), .big);
+
+        // DNS response
+        const out_dns = out_frame[42 .. 42 + dns_reply_len];
+        @memcpy(out_dns[0..q_end], dns[0..q_end]);
+        const rcode: u16 = if (rr_len > 0) 0 else 3; // NOERROR or NXDOMAIN
+        const rd_bit: u16 = flags & 0x0100;
+        std.mem.writeInt(u16, out_dns[2..4], 0x8400 | rd_bit | rcode, .big); // QR=1, AA=1
+        std.mem.writeInt(u16, out_dns[4..6], 1, .big); // QDCOUNT=1
+        std.mem.writeInt(u16, out_dns[6..8], if (rr_len > 0) 1 else 0, .big); // ANCOUNT
+        std.mem.writeInt(u16, out_dns[8..10], 0, .big);
+        std.mem.writeInt(u16, out_dns[10..12], 0, .big);
+
+        if (answer_v4) |a4| {
+            const rr = out_dns[q_end .. q_end + 16];
+            std.mem.writeInt(u16, rr[0..2], 0xC00C, .big); // pointer to QNAME at offset 12
+            std.mem.writeInt(u16, rr[2..4], 1, .big); // A
+            std.mem.writeInt(u16, rr[4..6], 1, .big); // IN
+            std.mem.writeInt(u32, rr[6..10], 60, .big); // TTL 60s
+            std.mem.writeInt(u16, rr[10..12], 4, .big); // RDLENGTH
+            @memcpy(rr[12..16], &a4);
+        } else if (answer_v6) |a6| {
+            const rr = out_dns[q_end .. q_end + 28];
+            std.mem.writeInt(u16, rr[0..2], 0xC00C, .big);
+            std.mem.writeInt(u16, rr[2..4], 28, .big); // AAAA
+            std.mem.writeInt(u16, rr[4..6], 1, .big); // IN
+            std.mem.writeInt(u32, rr[6..10], 60, .big); // TTL 60s
+            std.mem.writeInt(u16, rr[10..12], 16, .big); // RDLENGTH
+            @memcpy(rr[12..28], &a6);
+        }
+
+        return reply_len;
+    }
+
     pub fn validateEgressForOverlay(
         self: *const Switch,
         source_id: PortId,
@@ -1910,4 +2166,93 @@ test "virtual_switch built-in DHCPv4 responder issues OFFER and ACK for bound VM
     // Spoofed chaddr MAC must be rejected
     req[42 + 33] ^= 0xFF;
     try std.testing.expectEqual(@as(?usize, null), sw.tryBuildDhcpv4Reply(5, gen, &req, &reply));
+}
+
+test "virtual_switch built-in ICMPv6 SLAAC RA and segment-isolated DNS A/AAAA responder" {
+    var sw = Switch{};
+    const mac1 = [6]u8{ 0x02, 0xCA, 0x00, 0x00, 0x00, 0x01 };
+    const mac2 = [6]u8{ 0x02, 0xCA, 0x00, 0x00, 0x00, 0x02 };
+    const mac3 = [6]u8{ 0x02, 0xCA, 0x00, 0x00, 0x00, 0x03 };
+    const v6_1 = [16]u8{ 0xFD, 0x00, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const v6_2 = [16]u8{ 0xFD, 0x00, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    const v6_3 = [16]u8{ 0xFD, 0x00, 0x00, 0x99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3 };
+
+    var cfg1 = PortConfig{ .id = 1, .segment = 1, .mac = mac1, .ipv4_count = 1, .ipv6_count = 1 };
+    cfg1.ipv4_addresses[0] = .{ 10, 77, 0, 1 };
+    cfg1.ipv6_addresses[0] = v6_1;
+    const gen1 = sw.attach(cfg1) orelse return error.TestUnexpectedResult;
+
+    var cfg2 = PortConfig{ .id = 2, .segment = 1, .mac = mac2, .ipv4_count = 1, .ipv6_count = 1 };
+    cfg2.ipv4_addresses[0] = .{ 10, 77, 0, 2 };
+    cfg2.ipv6_addresses[0] = v6_2;
+    _ = sw.attach(cfg2) orelse return error.TestUnexpectedResult;
+
+    // VM 3 is on a DIFFERENT segment (2) and must not be resolvable by VM 1
+    var cfg3 = PortConfig{ .id = 3, .segment = 2, .mac = mac3, .ipv4_count = 1, .ipv6_count = 1 };
+    cfg3.ipv4_addresses[0] = .{ 10, 77, 0, 3 };
+    cfg3.ipv6_addresses[0] = v6_3;
+    _ = sw.attach(cfg3) orelse return error.TestUnexpectedResult;
+
+    // 1. ICMPv6 Router Solicitation -> Router Advertisement
+    var rs: [14 + 40 + 8]u8 = @splat(0);
+    @memcpy(rs[6..12], &mac1);
+    std.mem.writeInt(u16, rs[12..14], 0x86DD, .big);
+    rs[14] = 0x60;
+    rs[14 + 6] = 58; // ICMPv6
+    rs[14 + 7] = 255;
+    rs[54] = 133; // Router Solicitation
+
+    var reply: [512]u8 = undefined;
+    const ra_len = sw.tryBuildSlaacRaReply(1, gen1, &rs, &reply) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 118), ra_len);
+    try std.testing.expectEqual(@as(u8, 255), reply[14 + 7]); // Hop Limit 255
+    try std.testing.expectEqual(@as(u8, 134), reply[54]); // Router Advertisement
+    try std.testing.expectEqualSlices(u8, v6_1[0..8], reply[54 + 40 .. 54 + 48]); // /64 prefix
+
+    // 2. DNS A query for vm2.catenary.local -> 10.77.0.2
+    const vm1_ip = [4]u8{ 10, 77, 0, 1 };
+    const gw_ip = [4]u8{ 10, 77, 0, 254 }; // since VM1 is .1, gateway is .254
+    const buildDnsQuery = struct {
+        fn build(src_mac: [6]u8, src_ip: [4]u8, dst_ip: [4]u8, name_wire: []const u8, qtype: u16, out: []u8) usize {
+            const dns_len = 12 + name_wire.len + 4;
+            const total = 14 + 20 + 8 + dns_len;
+            @memset(out[0..total], 0);
+            @memcpy(out[6..12], &src_mac);
+            std.mem.writeInt(u16, out[12..14], 0x0800, .big);
+            out[14] = 0x45;
+            out[14 + 9] = 17;
+            @memcpy(out[14 + 12 .. 14 + 16], &src_ip);
+            @memcpy(out[14 + 16 .. 14 + 20], &dst_ip);
+            std.mem.writeInt(u16, out[34..36], 54321, .big);
+            std.mem.writeInt(u16, out[36..38], 53, .big);
+            std.mem.writeInt(u16, out[38..40], @intCast(8 + dns_len), .big);
+            std.mem.writeInt(u16, out[42..44], 0x1234, .big);
+            std.mem.writeInt(u16, out[44..46], 0x0100, .big); // RD=1
+            std.mem.writeInt(u16, out[46..48], 1, .big); // QDCOUNT=1
+            @memcpy(out[54 .. 54 + name_wire.len], name_wire);
+            std.mem.writeInt(u16, out[54 + name_wire.len ..][0..2], qtype, .big);
+            std.mem.writeInt(u16, out[54 + name_wire.len + 2 ..][0..2], 1, .big);
+            return total;
+        }
+    }.build;
+
+    var qbuf: [256]u8 = undefined;
+    const vm2_wire = "\x03vm2\x08catenary\x05local\x00";
+    const q_a_len = buildDnsQuery(mac1, vm1_ip, gw_ip, vm2_wire, 1, &qbuf);
+    const r_a_len = sw.tryBuildDnsReply(1, gen1, qbuf[0..q_a_len], &reply) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, reply[42 + 6 .. 42 + 8], .big)); // ANCOUNT=1
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 10, 77, 0, 2 }, reply[r_a_len - 4 .. r_a_len]);
+
+    // 3. DNS AAAA query for vm2.catenary.local -> fd00:10::2
+    const q_aaaa_len = buildDnsQuery(mac1, vm1_ip, gw_ip, vm2_wire, 28, &qbuf);
+    const r_aaaa_len = sw.tryBuildDnsReply(1, gen1, qbuf[0..q_aaaa_len], &reply) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, reply[42 + 6 .. 42 + 8], .big));
+    try std.testing.expectEqualSlices(u8, &v6_2, reply[r_aaaa_len - 16 .. r_aaaa_len]);
+
+    // 4. Cross-segment vm3.catenary.local must return NXDOMAIN (RCODE=3, ANCOUNT=0)
+    const vm3_wire = "\x03vm3\x08catenary\x05local\x00";
+    const q_xseg_len = buildDnsQuery(mac1, vm1_ip, gw_ip, vm3_wire, 1, &qbuf);
+    _ = sw.tryBuildDnsReply(1, gen1, qbuf[0..q_xseg_len], &reply) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, reply[42 + 2 .. 42 + 4], .big) & 0x000F);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, reply[42 + 6 .. 42 + 8], .big));
 }
