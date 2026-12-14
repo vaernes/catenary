@@ -202,25 +202,100 @@ var g_http_probe_sent: bool = false;
 var g_http_probe_socket_id: u32 = 0;
 var g_http_probe_verified: bool = false;
 var g_http_probe_ticks: u32 = 0;
-var g_http_resp_buf: [2048]u8 = @splat(0);
-var g_http_tx_buf: [900]u8 = @splat(0);
+var g_http_resp_buf: [16384]u8 = @splat(0);
+var g_http_tx_buf: [1280]u8 = @splat(0);
 var g_http_enc_last_seq: u64 = 0;
-var g_http_rx_sock_id: u32 = 0;
-var g_http_rx_buf: [2048]u8 = @splat(0);
-var g_http_rx_len: usize = 0;
 
-fn parseHttpContentLength(hdrs: []const u8) usize {
-    var lines = std.mem.splitScalar(u8, hdrs, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r\n");
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            return std.fmt.parseInt(usize, val, 10) catch 0;
+const HTTP_RX_SLOTS: usize = 4;
+const HttpRxSlot = struct {
+    sock_id: u32 = 0,
+    len: usize = 0,
+    buf: [2048]u8 = @splat(0),
+};
+var g_http_rx_slots: [HTTP_RX_SLOTS]HttpRxSlot = @splat(.{});
+var g_http_rx_cursor: usize = 0;
+
+fn findOrAllocHttpRxSlot(sock_id: u32) *HttpRxSlot {
+    for (&g_http_rx_slots) |*slot| {
+        if (slot.sock_id == sock_id) return slot;
+    }
+    for (&g_http_rx_slots) |*slot| {
+        if (slot.sock_id == 0) {
+            slot.sock_id = sock_id;
+            slot.len = 0;
+            return slot;
         }
     }
-    return 0;
+    const idx = g_http_rx_cursor % HTTP_RX_SLOTS;
+    g_http_rx_cursor +%= 1;
+    g_http_rx_slots[idx].sock_id = sock_id;
+    g_http_rx_slots[idx].len = 0;
+    return &g_http_rx_slots[idx];
+}
+
+fn releaseHttpRxSlot(sock_id: u32) void {
+    if (sock_id == 0) return;
+    for (&g_http_rx_slots) |*slot| {
+        if (slot.sock_id == sock_id) {
+            slot.sock_id = 0;
+            slot.len = 0;
+        }
+    }
+}
+
+fn buildHtmlViewContext() http_mgmt.HtmlViewContext {
+    var ctx = http_mgmt.HtmlViewContext{
+        .snap = buildMgmtSnapshotReply(.ok),
+        .local_ipv6 = g_local_node.bytes,
+        .os_version = build_options.os_version_str,
+        .commit_id = build_options.commit_id,
+    };
+
+    var any_overlay = false;
+    for (&g_peers) |*p| {
+        if (p.used and p.overlay_kex_done) {
+            any_overlay = true;
+            break;
+        }
+    }
+
+    var ncount: usize = 0;
+    ctx.nodes[ncount] = .{
+        .node_id = g_local_node_id,
+        .is_local = true,
+        .role = if (g_consensus.role == .leader) .primary else if (g_lease.self_fenced) .fenced else .follower,
+        .authenticated = true,
+        .fenced = g_lease.self_fenced,
+        .overlay_x25519 = any_overlay,
+        .active_vms = g_local_resources.active_vms,
+        .total_mem_pages = g_local_resources.total_mem_pages,
+        .free_mem_pages = g_local_resources.free_mem_pages,
+        .cpu_total = g_local_resources.logical_cpu_total,
+        .cpu_avail = g_local_resources.logical_cpu_available,
+        .ipv6 = g_local_node.bytes,
+    };
+    ncount += 1;
+
+    for (&g_peers) |*p| {
+        if (!p.used or ncount >= clusterd_proto.MGMT_SNAPSHOT_MAX_NODES) continue;
+        ctx.nodes[ncount] = .{
+            .node_id = if (p.node_id != 0) p.node_id else @as(u32, p.node.bytes[15]),
+            .is_local = false,
+            .role = p.role,
+            .authenticated = p.authenticated,
+            .fenced = p.fenced,
+            .overlay_x25519 = p.overlay_kex_done,
+            .active_vms = p.resources.active_vms,
+            .total_mem_pages = p.resources.total_mem_pages,
+            .free_mem_pages = p.resources.free_mem_pages,
+            .cpu_total = p.resources.logical_cpu_total,
+            .cpu_avail = p.resources.logical_cpu_available,
+            .ipv6 = p.node.bytes,
+        };
+        ncount += 1;
+    }
+    ctx.node_count = ncount;
+    return ctx;
 }
 
 fn dispatchParsedHttpMgmt(
@@ -232,27 +307,34 @@ fn dispatchParsedHttpMgmt(
     out_buf: []u8,
 ) []const u8 {
     if (!parsed.valid) {
-        return http_mgmt.formatError(out_buf, 400, "Bad Request", "malformed_http");
+        return http_mgmt.formatError(out_buf, .bad_request, "malformed_http");
     } else if (parsed.route == .dashboard_html) {
-        return http_mgmt.formatDashboardHtml(out_buf);
+        const ctx = buildHtmlViewContext();
+        return http_mgmt.formatDashboardHtmlWithContext(out_buf, &ctx);
+    } else if (parsed.route == .node_html) {
+        const ctx = buildHtmlViewContext();
+        return http_mgmt.formatNodePageHtml(out_buf, &ctx, parsed.path_node_id orelse g_local_node_id);
+    } else if (parsed.route == .favicon_svg) {
+        return http_mgmt.formatFaviconSvg(out_buf);
     } else if (parsed.route == .not_found) {
-        return http_mgmt.formatError(out_buf, 404, "Not Found", "unknown_route");
+        return http_mgmt.formatError(out_buf, .not_found, "unknown_route");
     }
 
     const tok = parsed.auth_token orelse {
         lib.serialWrite("clusterd: HTTP management unauthorized rejected\n");
-        return http_mgmt.formatError(out_buf, 401, "Unauthorized", "missing_or_invalid_token");
+        return http_mgmt.formatError(out_buf, .unauthorized, "missing_or_invalid_token");
     };
 
     const action: clusterd_proto.MgmtAction = switch (parsed.route) {
         .api_status => .get_cluster_status,
-        .api_nodes => .list_nodes,
+        .api_nodes, .api_node_detail => .list_nodes,
         .api_audit => .get_audit_log,
         .api_cluster_init => .init_cluster,
         .api_node_admit => .admit_node,
         .api_node_fence => .fence_node,
         .api_key_rotate => .rotate_key,
         .api_vm_create => .create_vm,
+        .api_vm_stop => .stop_vm,
         else => .get_cluster_status,
     };
 
@@ -269,6 +351,10 @@ fn dispatchParsedHttpMgmt(
     };
 
     const mresp = executeMgmtRequest(bs, scratch_phys, scratch_va, token, &mreq);
+    if (parsed.route == .api_node_detail and mresp.status == .ok) {
+        const ctx = buildHtmlViewContext();
+        return http_mgmt.formatNodeJson(out_buf, &ctx, parsed.path_node_id orelse g_local_node_id);
+    }
     if ((parsed.route == .api_status or parsed.route == .api_nodes or parsed.route == .api_audit) and mresp.status == .ok) {
         const snap = buildMgmtSnapshotReply(.ok);
         return http_mgmt.formatStatusJson(out_buf, &snap);
@@ -866,6 +952,22 @@ fn handleRegistrySync(
     maybeRequestRemoteLaunch(bs, scratch_phys, scratch_va, token);
 }
 
+fn sendNetdMessageReliable(
+    scratch_phys: u64,
+    scratch_va: u64,
+    token: u64,
+    op: netd_proto.Op,
+    payload: []const u8,
+) bool {
+    var attempts: usize = 0;
+    while (attempts < 256) : (attempts += 1) {
+        if (sendNetdMessage(scratch_phys, scratch_va, token, op, payload)) return true;
+        _ = lib.syscall(SYS_YIELD, 0, 0, token);
+        lib.cpuRelax();
+    }
+    return false;
+}
+
 fn sendTcpDataChunked(
     scratch_phys: u64,
     scratch_va: u64,
@@ -874,7 +976,7 @@ fn sendTcpDataChunked(
     bytes: []const u8,
 ) void {
     var off: usize = 0;
-    const chunk_max: usize = 800;
+    const chunk_max: usize = 1024;
     while (off < bytes.len) {
         const chunk_len = @min(chunk_max, bytes.len - off);
         const hdr: *align(1) netd_proto.TcpSendPayload = @ptrCast(&g_http_tx_buf);
@@ -883,7 +985,7 @@ fn sendTcpDataChunked(
             .data_len = @intCast(chunk_len),
         };
         @memcpy(g_http_tx_buf[@sizeOf(netd_proto.TcpSendPayload)..][0..chunk_len], bytes[off .. off + chunk_len]);
-        _ = sendNetdMessage(
+        _ = sendNetdMessageReliable(
             scratch_phys,
             scratch_va,
             token,
@@ -891,6 +993,9 @@ fn sendTcpDataChunked(
             g_http_tx_buf[0 .. @sizeOf(netd_proto.TcpSendPayload) + chunk_len],
         );
         off += chunk_len;
+        if (bytes.len > chunk_max and off < bytes.len) {
+            lib.sleepNs(1_000_000, token);
+        }
     }
 }
 
@@ -917,11 +1022,11 @@ fn handleHttpManagementRequest(
             if (plain_json.len > 0 and plain_json.len <= 512) {
                 resp_bytes = http_mgmt.formatEncryptedResponseJson(&g_http_resp_buf, &g_mgmt_transport_key, dec.seq, &dec.nonce, plain_json);
             } else {
-                resp_bytes = http_mgmt.formatError(&g_http_resp_buf, 500, "Internal Server Error", "encrypted_response_overflow");
+                resp_bytes = http_mgmt.formatError(&g_http_resp_buf, .internal_server_error, "encrypted_response_overflow");
             }
         } else {
             lib.serialWrite("clusterd: encrypted HTTP management replay/auth rejected\n");
-            resp_bytes = http_mgmt.formatError(&g_http_resp_buf, 403, "Forbidden", "encrypted_auth_or_replay_rejected");
+            resp_bytes = http_mgmt.formatError(&g_http_resp_buf, .forbidden, "encrypted_auth_or_replay_rejected");
         }
     } else {
         resp_bytes = dispatchParsedHttpMgmt(bs, scratch_phys, scratch_va, token, parsed, &g_http_resp_buf);
@@ -930,9 +1035,14 @@ fn handleHttpManagementRequest(
     if (resp_bytes.len > 0) {
         sendTcpDataChunked(scratch_phys, scratch_va, token, socket_id, resp_bytes);
         lib.serialWrite("clusterd: HTTP management request served\n");
+        if (resp_bytes.len > 1024) {
+            lib.sleepNs(2_000_000, token);
+        } else {
+            _ = lib.syscall(SYS_YIELD, 0, 0, token);
+        }
     }
     const close_req = netd_proto.TcpClosePayload{ .socket_id = socket_id };
-    _ = sendNetdMessage(scratch_phys, scratch_va, token, .tcp_close, std.mem.asBytes(&close_req));
+    _ = sendNetdMessageReliable(scratch_phys, scratch_va, token, .tcp_close, std.mem.asBytes(&close_req));
 }
 
 fn handleNetdProtocol(
@@ -1017,36 +1127,32 @@ fn handleNetdProtocol(
                 return;
             }
 
-            if (g_http_rx_sock_id != trecv.socket_id) {
-                g_http_rx_sock_id = trecv.socket_id;
-                g_http_rx_len = 0;
-            }
-            const copy_len = @min(data.len, g_http_rx_buf.len - g_http_rx_len);
+            const slot = findOrAllocHttpRxSlot(trecv.socket_id);
+            const copy_len = @min(data.len, slot.buf.len - slot.len);
             if (copy_len > 0) {
-                @memcpy(g_http_rx_buf[g_http_rx_len..][0..copy_len], data[0..copy_len]);
-                g_http_rx_len += copy_len;
+                @memcpy(slot.buf[slot.len..][0..copy_len], data[0..copy_len]);
+                slot.len += copy_len;
             }
-            const acc = g_http_rx_buf[0..g_http_rx_len];
-            if (std.mem.indexOf(u8, acc, "\r\n\r\n")) |hdr_end| {
-                const need_body = parseHttpContentLength(acc[0..hdr_end]);
-                const have_body = acc.len - (hdr_end + 4);
+            const acc = slot.buf[0..slot.len];
+            if (http_mgmt.findHeadEnd(acc)) |head_end| {
+                const need_body: usize = if (std.http.Server.Request.Head.parse(acc[0..head_end])) |h|
+                    @intCast(h.content_length orelse 0)
+                else |_|
+                    0;
+                const have_body = acc.len - head_end;
                 if (have_body >= need_body) {
                     handleHttpManagementRequest(bs, scratch_phys, scratch_va, token, trecv.socket_id, acc);
-                    g_http_rx_sock_id = 0;
-                    g_http_rx_len = 0;
+                    releaseHttpRxSlot(trecv.socket_id);
                 }
-            } else if (std.mem.indexOf(u8, acc, "\n\n")) |hdr_end| {
-                const need_body = parseHttpContentLength(acc[0..hdr_end]);
-                const have_body = acc.len - (hdr_end + 2);
-                if (have_body >= need_body) {
-                    handleHttpManagementRequest(bs, scratch_phys, scratch_va, token, trecv.socket_id, acc);
-                    g_http_rx_sock_id = 0;
-                    g_http_rx_len = 0;
-                }
-            } else if (g_http_rx_len >= g_http_rx_buf.len) {
+            } else if (slot.len >= slot.buf.len) {
                 handleHttpManagementRequest(bs, scratch_phys, scratch_va, token, trecv.socket_id, acc);
-                g_http_rx_sock_id = 0;
-                g_http_rx_len = 0;
+                releaseHttpRxSlot(trecv.socket_id);
+            }
+        },
+        .tcp_closed => {
+            if (msg_payload_len >= @sizeOf(netd_proto.TcpClosedPayload)) {
+                const tclosed: *align(1) const netd_proto.TcpClosedPayload = @ptrFromInt(msg_payload_va);
+                releaseHttpRxSlot(tclosed.socket_id);
             }
         },
         .peer_snapshot_reply => {

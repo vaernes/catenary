@@ -1525,11 +1525,14 @@ fn txFrame(frame: []const u8) void {
     defer releaseTxLock();
 
     // Ensure previous TX is done (single-descriptor TX, wait for it).
-    var spin: u32 = 100_000;
+    var spin: u32 = 1_000_000;
     const used = txUsed();
+    const used_idx_ptr: *const volatile u16 = &used.idx;
     const avail = txAvail();
-    while (avail.idx != g_tx_last_used and used.idx == g_tx_last_used and spin > 0) spin -= 1;
-    if (used.idx != g_tx_last_used) g_tx_last_used = used.idx;
+    while (avail.idx != g_tx_last_used and used_idx_ptr.* == g_tx_last_used and spin > 0) : (spin -= 1) {
+        lib.cpuRelax();
+    }
+    if (used_idx_ptr.* != g_tx_last_used) g_tx_last_used = used_idx_ptr.*;
 
     // Write virtio-net header + frame into TX buffer VA.
     const hdr: *VirtioNetHdr = lib.ptrFrom(*VirtioNetHdr, TXBUF_VA);
@@ -1546,6 +1549,11 @@ fn txFrame(frame: []const u8) void {
         .next = 0,
     };
     avail.ring[avail.idx % QUEUE_SIZE] = 0;
+    if (comptime @import("builtin").cpu.arch == .x86_64) {
+        asm volatile ("sfence" ::: .{ .memory = true });
+    } else if (comptime @import("builtin").cpu.arch == .aarch64) {
+        asm volatile ("dmb ishst" ::: .{ .memory = true });
+    }
     avail.idx +%= 1;
     g_tx_avail_idx = avail.idx;
     outw(g_io_base + VIRTIO_PCI_QUEUE_NOTIFY, 1);
@@ -1788,6 +1796,15 @@ fn publishKernelNodeAddress(bs: *const BootstrapDescriptor, token: u64) bool {
 pub const TCP_MAX_SOCKETS: usize = 16;
 const OUR_IPV4: [4]u8 = .{ 10, 0, 2, 15 };
 
+fn isOurIpv4(ip: *const [4]u8) bool {
+    if (std.mem.eql(u8, ip, &OUR_IPV4)) return true;
+    const node_octet = g_our_ipv6[15];
+    if (node_octet >= 16 and node_octet <= 254) {
+        if (ip[0] == 10 and ip[1] == 0 and ip[2] == 2 and ip[3] == node_octet) return true;
+    }
+    return false;
+}
+
 pub const Socket = struct {
     id: u32 = 0,
     in_use: bool = false,
@@ -1795,6 +1812,7 @@ pub const Socket = struct {
     state: tcp.State = .closed,
     local_port: u16 = 0,
     remote_port: u16 = 0,
+    local_ipv4: [4]u8 = OUR_IPV4,
     remote_ip: [16]u8 = @splat(0),
     remote_ipv4: [4]u8 = @splat(0),
     remote_mac: [6]u8 = @splat(0),
@@ -1882,6 +1900,17 @@ fn allocTcpSocket() ?*Socket {
             return s;
         }
     }
+    // Reclaim a stale closing/time-wait socket if all slots are busy.
+    for (&g_tcp_sockets) |*s| {
+        if (s.state == .time_wait or s.state == .fin_wait_2 or s.state == .fin_wait_1 or s.state == .last_ack) {
+            s.* = Socket{};
+            s.id = g_tcp_next_id;
+            g_tcp_next_id +%= 1;
+            if (g_tcp_next_id == 0) g_tcp_next_id = 1;
+            s.in_use = true;
+            return s;
+        }
+    }
     return null;
 }
 
@@ -1952,6 +1981,7 @@ fn sendTcpSegment(
 }
 
 fn sendTcpSegmentV4(
+    src_ipv4: *const [4]u8,
     dst_mac: *const [6]u8,
     dst_ipv4: *const [4]u8,
     src_port: u16,
@@ -1982,7 +2012,7 @@ fn sendTcpSegmentV4(
     frame[22] = 64;
     frame[23] = tcp.TCP_PROTOCOL_NUMBER;
     put_be16(frame[24..26], 0);
-    @memcpy(frame[26..30], &OUR_IPV4);
+    @memcpy(frame[26..30], src_ipv4);
     @memcpy(frame[30..34], dst_ipv4);
     const ip_cksum = tcp.computeIpv4HeaderChecksum(frame[14..34]);
     put_be16(frame[24..26], ip_cksum);
@@ -2002,13 +2032,14 @@ fn sendTcpSegmentV4(
         @memcpy(frame[54 .. 54 + payload.len], payload);
     }
 
-    const cksum = tcp.computeTcpChecksumV4(&OUR_IPV4, dst_ipv4, frame[34..total_eth_len]);
+    const cksum = tcp.computeTcpChecksumV4(src_ipv4, dst_ipv4, frame[34..total_eth_len]);
     put_be16(frame[50..52], cksum);
 
     txFrame(frame);
 }
 
 fn sendReplySegment(
+    local_ipv4: *const [4]u8,
     dst_mac: *const [6]u8,
     dst_ip: *const [16]u8,
     is_ipv4: bool,
@@ -2021,13 +2052,14 @@ fn sendReplySegment(
     payload: []const u8,
 ) void {
     if (is_ipv4) {
-        sendTcpSegmentV4(dst_mac, dst_ip[12..16][0..4], src_port, dst_port, seq, ack, flags, window, payload);
+        sendTcpSegmentV4(local_ipv4, dst_mac, dst_ip[12..16][0..4], src_port, dst_port, seq, ack, flags, window, payload);
     } else {
         sendTcpSegment(dst_mac, dst_ip, src_port, dst_port, seq, ack, flags, window, payload);
     }
 }
 
 fn sendTcpRst(
+    local_ipv4: *const [4]u8,
     dst_mac: *const [6]u8,
     dst_ip: *const [16]u8,
     is_ipv4: bool,
@@ -2037,7 +2069,7 @@ fn sendTcpRst(
     ack: u32,
     flags: u8,
 ) void {
-    sendReplySegment(dst_mac, dst_ip, is_ipv4, src_port, dst_port, seq, ack, flags, 0, &[_]u8{});
+    sendReplySegment(local_ipv4, dst_mac, dst_ip, is_ipv4, src_port, dst_port, seq, ack, flags, 0, &[_]u8{});
 }
 
 fn sendTcpConnectAckToOwner(sock: *Socket, status: u16) void {
@@ -2181,6 +2213,7 @@ fn handleTcpSend(page_hdr: *align(1) const lib.PageHeader, payload_va: u64, payl
     if (sock.state != .established and sock.state != .close_wait) return;
 
     sendReplySegment(
+        &sock.local_ipv4,
         &sock.remote_mac,
         &sock.remote_ip,
         sock.is_ipv4,
@@ -2206,6 +2239,7 @@ fn handleTcpClose(page_hdr: *align(1) const lib.PageHeader, payload_va: u64, pay
 
     if (sock.state == .established) {
         sendReplySegment(
+            &sock.local_ipv4,
             &sock.remote_mac,
             &sock.remote_ip,
             sock.is_ipv4,
@@ -2221,6 +2255,7 @@ fn handleTcpClose(page_hdr: *align(1) const lib.PageHeader, payload_va: u64, pay
         sock.state = .fin_wait_1;
     } else if (sock.state == .close_wait) {
         sendReplySegment(
+            &sock.local_ipv4,
             &sock.remote_mac,
             &sock.remote_ip,
             sock.is_ipv4,
@@ -2267,6 +2302,7 @@ fn handleTcpStatus(page_hdr: *align(1) const lib.PageHeader, payload_va: u64, pa
 }
 
 fn processTcpSegment(
+    local_ipv4: *const [4]u8,
     src_mac: *const [6]u8,
     src_ip: *const [16]u8,
     is_ipv4: bool,
@@ -2297,6 +2333,7 @@ fn processTcpSegment(
                     sock.snd_una = ack_num;
                     sock.state = .established;
                     sendReplySegment(
+                        &sock.local_ipv4,
                         &sock.remote_mac,
                         &sock.remote_ip,
                         sock.is_ipv4,
@@ -2323,6 +2360,7 @@ fn processTcpSegment(
                             sock.rx_len += copy_len;
                         }
                         sendReplySegment(
+                            &sock.local_ipv4,
                             &sock.remote_mac,
                             &sock.remote_ip,
                             sock.is_ipv4,
@@ -2353,6 +2391,7 @@ fn processTcpSegment(
                         sock.rx_len += copy_len;
                     }
                     sendReplySegment(
+                        &sock.local_ipv4,
                         &sock.remote_mac,
                         &sock.remote_ip,
                         sock.is_ipv4,
@@ -2373,6 +2412,7 @@ fn processTcpSegment(
                     sock.rcv_nxt +%= 1;
                     sock.state = .close_wait;
                     sendReplySegment(
+                        &sock.local_ipv4,
                         &sock.remote_mac,
                         &sock.remote_ip,
                         sock.is_ipv4,
@@ -2387,6 +2427,7 @@ fn processTcpSegment(
                     sendTcpClosedToOwner(sock, 0);
                     sock.state = .last_ack;
                     sendReplySegment(
+                        &sock.local_ipv4,
                         &sock.remote_mac,
                         &sock.remote_ip,
                         sock.is_ipv4,
@@ -2408,6 +2449,7 @@ fn processTcpSegment(
                 if (flags & tcp.Flags.FIN != 0) {
                     sock.rcv_nxt +%= 1;
                     sendReplySegment(
+                        &sock.local_ipv4,
                         &sock.remote_mac,
                         &sock.remote_ip,
                         sock.is_ipv4,
@@ -2428,6 +2470,7 @@ fn processTcpSegment(
                 if (flags & tcp.Flags.FIN != 0) {
                     sock.rcv_nxt +%= 1;
                     sendReplySegment(
+                        &sock.local_ipv4,
                         &sock.remote_mac,
                         &sock.remote_ip,
                         sock.is_ipv4,
@@ -2464,6 +2507,7 @@ fn processTcpSegment(
             new_sock.state = .syn_received;
             new_sock.local_port = dst_port;
             new_sock.remote_port = src_port;
+            if (is_ipv4) @memcpy(&new_sock.local_ipv4, local_ipv4);
             @memcpy(&new_sock.remote_ip, src_ip);
             if (is_ipv4) @memcpy(&new_sock.remote_ipv4, src_ip[12..16]);
             @memcpy(&new_sock.remote_mac, src_mac);
@@ -2478,6 +2522,7 @@ fn processTcpSegment(
             new_sock.snd_wnd = window;
 
             sendReplySegment(
+                local_ipv4,
                 src_mac,
                 src_ip,
                 is_ipv4,
@@ -2495,9 +2540,9 @@ fn processTcpSegment(
 
     if (flags & tcp.Flags.RST == 0) {
         if (flags & tcp.Flags.ACK != 0) {
-            sendTcpRst(src_mac, src_ip, is_ipv4, dst_port, src_port, ack_num, 0, tcp.Flags.RST);
+            sendTcpRst(local_ipv4, src_mac, src_ip, is_ipv4, dst_port, src_port, ack_num, 0, tcp.Flags.RST);
         } else {
-            sendTcpRst(src_mac, src_ip, is_ipv4, dst_port, src_port, 0, seq_num +% 1, tcp.Flags.RST | tcp.Flags.ACK);
+            sendTcpRst(local_ipv4, src_mac, src_ip, is_ipv4, dst_port, src_port, 0, seq_num +% 1, tcp.Flags.RST | tcp.Flags.ACK);
         }
     }
 }
@@ -2530,7 +2575,7 @@ fn handleTcpFrame(f: []const u8, frame_len: usize, token: u64) void {
     const payload = f[54 + tcp_hdr_len .. tcp_end];
 
     learnNeighbor(src_ip, src_mac);
-    processTcpSegment(src_mac, src_ip, false, src_port, dst_port, seq_num, ack_num, flags, window, payload);
+    processTcpSegment(&OUR_IPV4, src_mac, src_ip, false, src_port, dst_port, seq_num, ack_num, flags, window, payload);
 }
 
 fn ipv4HeaderChecksumValid(hdr: []const u8) bool {
@@ -2558,7 +2603,8 @@ fn handleIpv4TcpFrame(f: []const u8, frame_len: usize) void {
     const total_len: usize = be16(f[16..18]);
     if (total_len < ihl + tcp.TCP_HEADER_MIN_SIZE or 14 + total_len > frame_len) return;
     if (f[23] != tcp.TCP_PROTOCOL_NUMBER) return;
-    if (!std.mem.eql(u8, f[30..34], &OUR_IPV4)) return;
+    const dst_ipv4 = f[30..34][0..4];
+    if (!isOurIpv4(dst_ipv4)) return;
 
     const tcp_off = 14 + ihl;
     const tcp_end = 14 + total_len;
@@ -2577,7 +2623,7 @@ fn handleIpv4TcpFrame(f: []const u8, frame_len: usize) void {
 
     var mapped_src: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0 };
     @memcpy(mapped_src[12..16], f[26..30]);
-    processTcpSegment(src_mac, &mapped_src, true, src_port, dst_port, seq_num, ack_num, flags, window, payload);
+    processTcpSegment(dst_ipv4, src_mac, &mapped_src, true, src_port, dst_port, seq_num, ack_num, flags, window, payload);
 }
 
 // ---------------------------------------------------------------------------
@@ -2590,9 +2636,10 @@ fn handleFrame(frame_va: u64, frame_len: u32, token: u64) void {
     const ethertype = be16(f[12..14]);
 
     if (ethertype == 0x0806 and frame_len >= 42) {
-        // ARP request for our management IPv4 (10.0.2.15) -> reply with g_our_mac
+        // ARP request for our management IPv4 (10.0.2.15 or 10.0.<node_id>.15) -> reply with g_our_mac
         if (be16(f[14..16]) == 1 and be16(f[16..18]) == 0x0800 and f[18] == 6 and f[19] == 4 and be16(f[20..22]) == 1) {
-            if (std.mem.eql(u8, f[38..42], &OUR_IPV4)) {
+            const target_ip = f[38..42][0..4];
+            if (isOurIpv4(target_ip)) {
                 var arp_rep: [42]u8 = undefined;
                 @memcpy(arp_rep[0..6], f[22..28]);
                 @memcpy(arp_rep[6..12], &g_our_mac);
@@ -2604,7 +2651,7 @@ fn handleFrame(frame_va: u64, frame_len: u32, token: u64) void {
                 arp_rep[19] = 4;
                 put_be16(arp_rep[20..22], 2); // ARP Reply
                 @memcpy(arp_rep[22..28], &g_our_mac);
-                @memcpy(arp_rep[28..32], &OUR_IPV4);
+                @memcpy(arp_rep[28..32], target_ip);
                 @memcpy(arp_rep[32..38], f[22..28]);
                 @memcpy(arp_rep[38..42], f[28..32]);
                 txFrame(&arp_rep);

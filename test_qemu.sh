@@ -1197,6 +1197,21 @@ status_obj = json.loads(status_raw)
 assert st == 200 and status_obj["status"] == "ok", f"status probe failed: {status_raw}"
 print(f"[+] HTTP GET /api/v1/status verified: {status_raw.strip()}")
 
+# 2b. Per-node HTML page, SVG favicon, and 404 missing-node page
+local_id = status_obj["local_node"]
+st_node, node_html = http_req("GET", f"/nodes/{local_id}")
+assert st_node == 200 and f"Node #{local_id} - Catenary OS Cluster Console" in node_html, (
+    f"per-node HTML probe failed: {st_node}"
+)
+st_fav, fav_svg = http_req("GET", "/favicon.ico")
+assert st_fav == 200 and "<svg" in fav_svg, f"favicon probe failed: {st_fav}"
+try:
+    http_req("GET", "/nodes/999")
+    raise SystemExit("Expected 404 for /nodes/999")
+except urllib.error.HTTPError as err:
+    assert err.code == 404, f"expected 404 for /nodes/999, got {err.code}"
+print(f"[+] HTTP GET /nodes/{local_id}, /favicon.ico, and /nodes/999 (404) verified")
+
 # 3. POST /api/v1/cluster/init with signed cluster_admin token
 admin0_tok = make_token(1, 3, 0, 999999)
 st, init_raw = http_req("POST", "/api/v1/cluster/init", {

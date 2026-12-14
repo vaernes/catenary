@@ -67,13 +67,42 @@ mac_for_tag() {
     esac
 }
 
+port_for_tag() {
+    case "$1" in
+        A) echo "18081" ;;
+        B) echo "18082" ;;
+        C) echo "18083" ;;
+        *) return 1 ;;
+    esac
+}
+
 start_node() {
     local tag="$1"
     local mac="$2"
     local log="${3:-qemu_serial_${tag}.log}"
     local pid="qemu_${tag}.pid"
     local disk="test_disk_${tag}.img"
-    echo "[+] Starting Node ${tag} (accel=${ACCEL}, mac=${mac}, log=${log})..."
+    local http_port
+    http_port=$(port_for_tag "$tag")
+    echo "[+] Starting Node ${tag} (accel=${ACCEL}, mac=${mac}, http=http://127.0.0.1:${http_port}/, log=${log})..."
+
+    local net_args=()
+    if [ "$tag" = "A" ]; then
+        net_args=(
+            -netdev socket,id=mcast0,mcast=230.0.0.1:1234,localaddr=127.0.0.1
+            -netdev hubport,id=hp_mcast,hubid=0,netdev=mcast0
+            -netdev "user,id=user0,ipv6=off,net=10.0.2.0/24,hostfwd=tcp:127.0.0.1:18081-10.0.2.86:8080,hostfwd=tcp:127.0.0.1:18082-10.0.2.87:8080,hostfwd=tcp:127.0.0.1:18083-10.0.2.88:8080"
+            -netdev hubport,id=hp_user,hubid=0,netdev=user0
+            -netdev hubport,id=hp_nic,hubid=0
+            -device "virtio-net-pci,disable-modern=on,netdev=hp_nic,mac=${mac},addr=02.0"
+        )
+    else
+        net_args=(
+            -netdev socket,id=net0,mcast=230.0.0.1:1234,localaddr=127.0.0.1
+            -device "virtio-net-pci,disable-modern=on,netdev=net0,mac=${mac},addr=02.0"
+        )
+    fi
+
     GTK_PATH= stdbuf -o0 qemu-system-x86_64 \
         -M q35 -m 1024 \
         -cpu "${CPU}" -accel "${ACCEL}" \
@@ -85,8 +114,7 @@ start_node() {
         -pidfile "${pid}" \
         -no-reboot \
         -daemonize \
-        -netdev socket,id=net0,mcast=230.0.0.1:1234,localaddr=127.0.0.1 \
-        -device "virtio-net-pci,disable-modern=on,netdev=net0,mac=${mac},addr=02.0" \
+        "${net_args[@]}" \
         -device "nvme,serial=catenary${tag},drive=nvm${tag}" \
         -drive "file=${disk},format=raw,if=none,id=nvm${tag}"
 }
@@ -178,6 +206,53 @@ for tag in A B C; do
         exit 1
     fi
 done
+
+echo "[+] Stage 1b: Verifying live per-node HTTP HTML pages on all 3 nodes (18081, 18082, 18083)..."
+python3 - <<'PY'
+import time
+import urllib.error
+import urllib.request
+
+NODES = [(86, 18081), (87, 18082), (88, 18083)]
+
+def get(port: int, path: str):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="GET")
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return resp.status, resp.read().decode("utf-8", errors="replace")
+
+for nid, port in NODES:
+    for attempt in range(12):
+        try:
+            st, html = get(port, "/")
+            assert st == 200, f"GET / status={st}"
+            assert "Catenary OS Cluster Console" in html, "missing console title"
+            assert f"Local Node #{nid}" in html, f"missing Local Node #{nid} on port {port}"
+            for peer_id, _ in NODES:
+                assert f"/nodes/{peer_id}" in html, f"missing /nodes/{peer_id} link on port {port}"
+            break
+        except Exception as exc:
+            if attempt == 11:
+                raise SystemExit(f"Node #{nid} (port {port}) GET / failed: {exc}")
+            time.sleep(0.5)
+
+    for target_id, _ in NODES:
+        st, nhtml = get(port, f"/nodes/{target_id}")
+        assert st == 200 and f"Node #{target_id} - Catenary OS Cluster Console" in nhtml, (
+            f"Node #{nid} /nodes/{target_id} mismatch: status={st}"
+        )
+
+    st_fav, fav = get(port, "/favicon.ico")
+    assert st_fav == 200 and "<svg" in fav, f"favicon failed on port {port}"
+
+    try:
+        get(port, "/nodes/999")
+        raise SystemExit(f"Expected 404 for /nodes/999 on port {port}")
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", errors="replace")
+        assert err.code == 404 and "Node Not Found" in body, f"unexpected 404 body on port {port}: {err.code}"
+
+print("[+] Stage 1b OK: All 3 nodes serving rich HTML overview, per-node /nodes/<id> pages, SVG favicon, and 404 handler.")
+PY
 
 echo "[+] Stage 2: Killing initial leader Node ${leader_tag} to trigger failover & Span-Weave repair..."
 kill -9 "$(cat "qemu_${leader_tag}.pid")" >/dev/null 2>&1 || true
