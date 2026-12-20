@@ -167,6 +167,8 @@ const proto_netd = @import("protocols/netd_protocol.zig");
 const proto_clusterd = @import("protocols/clusterd_protocol.zig");
 const cluster_keys = @import("protocols/cluster_keys.zig");
 
+var local_node_id: u32 = 0;
+var local_node_addr_known: bool = false;
 var g_mgmt_key: [32]u8 = @splat(0);
 const TOKEN_EXPIRY_SEQ: u64 = 0x00FF_FFFF_FFFF_FFFF;
 
@@ -287,6 +289,78 @@ fn sendClusterdMessage(dma_phys: u64, token: u64, op: proto_clusterd.Op, payload
         @memcpy(scratch[lib.DIPC_HEADER_SIZE + @sizeOf(proto_clusterd.ClusterdHeader) ..][0..payload.len], payload);
     }
     return lib.syscall(SYS_SEND_PAGE, scratch_phys, 0, token) == 0;
+}
+
+fn requestNetdNodeAddr(dma_phys: u64, token: u64) void {
+    const scratch_phys = dma_phys + DMA_SCRATCH_SLOT * lib.PAGE_SIZE;
+    const scratch_va = DMA_BASE_VA + DMA_SCRATCH_SLOT * lib.PAGE_SIZE;
+    const scratch: [*]u8 = lib.ptrFrom([*]u8, scratch_va);
+    const header: *align(1) lib.PageHeader = @ptrFromInt(@intFromPtr(scratch));
+    header.* = .{
+        .magic = lib.WireMagic,
+        .version = lib.WireVersion,
+        .header_len = @intCast(lib.DIPC_HEADER_SIZE),
+        .payload_len = @sizeOf(proto_netd.NetdHeader),
+        .auth_tag = 0,
+        .src = .{ .node = lib.Ipv6Addr.loopback(), .endpoint = @backingInt(lib.ReservedEndpoint.windowd) },
+        .dst = .{ .node = lib.Ipv6Addr.loopback(), .endpoint = @backingInt(lib.ReservedEndpoint.netd) },
+    };
+    const nh: *align(1) proto_netd.NetdHeader = @ptrFromInt(@intFromPtr(scratch) + lib.DIPC_HEADER_SIZE);
+    nh.* = .{ .op = .get_node_addr };
+    _ = lib.syscall(SYS_SEND_PAGE, scratch_phys, 0, token);
+}
+
+fn activeLocalNodeId() u32 {
+    if (local_node_addr_known and local_node_id != 0) return local_node_id;
+    if (cluster_snapshot_valid and cluster_snapshot.local_node_id != 0) return cluster_snapshot.local_node_id;
+    return 0;
+}
+
+pub fn formatNodeWebUrl(buf: []u8, node_id: u32, include_node_path: bool) []const u8 {
+    var pos: usize = 0;
+    appendStr(buf, &pos, "http://");
+    var ip_tmp: [16]u8 = undefined;
+    appendStr(buf, &pos, formatGuestIpShort(&ip_tmp, node_id));
+    appendStr(buf, &pos, ":8080/");
+    if (include_node_path and node_id != 0) {
+        appendStr(buf, &pos, "nodes/");
+        appendDec(buf, &pos, node_id);
+    }
+    return buf[0..pos];
+}
+
+fn isMultiNodeCluster() bool {
+    return cluster_snapshot_valid and cluster_snapshot.node_count > 1;
+}
+
+pub fn hostWebHintPort(node_id: u32, multi_node: bool) u16 {
+    if (multi_node and node_id >= 86 and node_id <= 88) {
+        return @intCast(18081 + (node_id - 86));
+    }
+    return 18080;
+}
+
+pub fn formatHostWebHintUrl(buf: []u8, node_id: u32, multi_node: bool, include_node_path: bool) []const u8 {
+    var pos: usize = 0;
+    appendStr(buf, &pos, "http://127.0.0.1:");
+    appendDec(buf, &pos, hostWebHintPort(node_id, multi_node));
+    appendStr(buf, &pos, "/");
+    if (include_node_path and node_id != 0) {
+        appendStr(buf, &pos, "nodes/");
+        appendDec(buf, &pos, node_id);
+    }
+    return buf[0..pos];
+}
+
+pub fn formatGuestIpShort(buf: []u8, node_id: u32) []const u8 {
+    var pos: usize = 0;
+    appendStr(buf, &pos, "10.0.2.");
+    if (node_id >= 16 and node_id <= 254) {
+        appendDec(buf, &pos, node_id);
+    } else {
+        appendStr(buf, &pos, "15");
+    }
+    return buf[0..pos];
 }
 
 fn requestClusterMgmtSnapshot(dma_phys: u64, token: u64) void {
@@ -927,6 +1001,9 @@ pub export fn umain() noreturn {
         if (needs_vm_refresh or last_poll > 600_000) {
             requestVmList(bs, dma_phys, token);
             requestClusterSummary(dma_phys, token);
+            if (!local_node_addr_known) {
+                requestNetdNodeAddr(dma_phys, token);
+            }
             needs_vm_refresh = false;
             last_poll = 0;
         }
@@ -1795,6 +1872,28 @@ fn handleMessage(page_va: u64, bs: *const lib.BootstrapDescriptor, dma_phys: u64
         return;
     }
 
+    if (hdr.src.endpoint == @backingInt(lib.ReservedEndpoint.netd) and
+        hdr.payload_len >= @sizeOf(proto_netd.NetdHeader))
+    {
+        const nh: *align(1) const proto_netd.NetdHeader = @ptrFromInt(payload_va);
+        if (nh.magic == proto_netd.MAGIC and nh.op == .node_addr_reply and
+            hdr.payload_len == @sizeOf(proto_netd.NetdHeader) + @sizeOf(proto_netd.NodeAddrReply))
+        {
+            const reply: *align(1) const proto_netd.NodeAddrReply = @ptrFromInt(payload_va + @sizeOf(proto_netd.NetdHeader));
+            local_node_id = @as(u32, reply.addr[15]);
+            local_node_addr_known = true;
+            damage_tracker.addDamage(header_rect);
+            if (focused_pane == .cluster_ops) {
+                damage_tracker.addDamage(cluster_work_rect);
+            }
+            if (help_modal.isOpen()) {
+                damage_tracker.addDamage(help_modal.rect);
+            }
+            needs_redraw = true;
+        }
+        return;
+    }
+
     if (hdr.src.endpoint == @backingInt(lib.ReservedEndpoint.configd) and
         hdr.payload_len >= @sizeOf(proto_configd.ConfigdHeader))
     {
@@ -1842,9 +1941,18 @@ fn handleMessage(page_va: u64, bs: *const lib.BootstrapDescriptor, dma_phys: u64
             } else if (ch.op == .mgmt_snapshot_reply and ch.payload_len == @sizeOf(proto_clusterd.MgmtSnapshotReply)) {
                 const snap: *align(1) const proto_clusterd.MgmtSnapshotReply = @ptrFromInt(c_body_va);
                 if (snap.status == .ok) {
+                    const was_multi = isMultiNodeCluster();
                     cluster_snapshot = snap.*;
                     cluster_snapshot_valid = true;
                     cluster_epoch_retry_done = false;
+                    if (!local_node_addr_known and snap.local_node_id != 0) {
+                        local_node_id = snap.local_node_id;
+                        local_node_addr_known = true;
+                        damage_tracker.addDamage(header_rect);
+                    }
+                    if (was_multi != isMultiNodeCluster()) {
+                        damage_tracker.addDamage(header_rect);
+                    }
                     if (cluster_selected_node >= cluster_snapshot.node_count and cluster_snapshot.node_count > 0) {
                         cluster_selected_node = cluster_snapshot.node_count - 1;
                     }
@@ -2065,7 +2173,7 @@ fn drawHeader(surface: Surface) void {
     appendStr(&cpu_gauge, &gp, "] ");
     appendDec(&cpu_gauge, &gp, @as(u64, cpu_bars) * 10);
     appendStr(&cpu_gauge, &gp, "%");
-    surface.drawText(0, 22, color.COLOR_GOLDEN_YELLOW, color.COLOR_TERRACOTTA, cpu_gauge[0..gp]);
+    surface.drawText(0, 18, color.COLOR_GOLDEN_YELLOW, color.COLOR_TERRACOTTA, cpu_gauge[0..gp]);
 
     // RAM gauge
     const mem_bars = @min(@as(usize, total_vms) * 2 + 2, 10);
@@ -2079,10 +2187,19 @@ fn drawHeader(surface: Surface) void {
     appendStr(&mem_gauge, &mp, "] ");
     appendDec(&mem_gauge, &mp, @as(u64, mem_bars) * 10);
     appendStr(&mem_gauge, &mp, "%");
-    surface.drawText(0, 48, color.COLOR_HIGHLIGHT, color.COLOR_TERRACOTTA, mem_gauge[0..mp]);
+    surface.drawText(0, 41, color.COLOR_HIGHLIGHT, color.COLOR_TERRACOTTA, mem_gauge[0..mp]);
 
-    // SMP & Network info
-    surface.drawText(0, 72, color.COLOR_WHITE, color.COLOR_TERRACOTTA, "SMP: 2 Cores | IPv6 Ready");
+    // Web UI URL (host localhost forward + guest NAT IP hint)
+    const node_id = activeLocalNodeId();
+    var hdr_url_buf: [48]u8 = undefined;
+    var up: usize = 0;
+    appendStr(&hdr_url_buf, &up, "http://127.0.0.1:");
+    appendDec(&hdr_url_buf, &up, hostWebHintPort(node_id, isMultiNodeCluster()));
+    appendStr(&hdr_url_buf, &up, " (");
+    var guest_ip_tmp: [16]u8 = undefined;
+    appendStr(&hdr_url_buf, &up, formatGuestIpShort(&guest_ip_tmp, node_id));
+    appendStr(&hdr_url_buf, &up, ")");
+    surface.drawText(0, 64, color.COLOR_WHITE, color.COLOR_TERRACOTTA, hdr_url_buf[0..up]);
 }
 
 fn drawLeftPane(surface: Surface) void {
@@ -2613,6 +2730,30 @@ fn drawClusterOpsPane(surface: Surface) void {
         surface.drawText(22, 3, color.COLOR_DIM, color.COLOR_INPUT_BG, "(No cluster nodes reported yet)");
     }
 
+    const local_id = activeLocalNodeId();
+    const multi_node = isMultiNodeCluster();
+
+    var host_line: [48]u8 = undefined;
+    var hp: usize = 0;
+    appendStr(&host_line, &hp, "Host:   ");
+    var host_url_tmp: [32]u8 = undefined;
+    appendStr(&host_line, &hp, formatHostWebHintUrl(&host_url_tmp, local_id, multi_node, false));
+    surface.drawText(62, 3, color.COLOR_HIGHLIGHT, color.COLOR_INPUT_BG, host_line[0..hp]);
+
+    var node_line: [48]u8 = undefined;
+    var nlp: usize = 0;
+    appendStr(&node_line, &nlp, "Node:   ");
+    var node_url_tmp: [40]u8 = undefined;
+    appendStr(&node_line, &nlp, formatHostWebHintUrl(&node_url_tmp, selectedClusterTargetNodeId(), multi_node, true));
+    surface.drawText(64, 3, color.COLOR_GOLDEN_YELLOW, color.COLOR_INPUT_BG, node_line[0..nlp]);
+
+    var guest_line: [48]u8 = undefined;
+    var glp: usize = 0;
+    appendStr(&guest_line, &glp, "Guest:  ");
+    var guest_url_tmp: [32]u8 = undefined;
+    appendStr(&guest_line, &glp, formatNodeWebUrl(&guest_url_tmp, local_id, false));
+    surface.drawText(66, 3, color.COLOR_DIM, color.COLOR_INPUT_BG, guest_line[0..glp]);
+
     // Right Card: Live RBAC Audit Log Tail
     surface.fillRect(408, 132, 376, 428, color.COLOR_INPUT_BG);
     surface.drawText(17, 52, color.COLOR_GOLDEN_YELLOW, color.COLOR_INPUT_BG, "--- ManagementPlane RBAC Audit Log ---");
@@ -2669,8 +2810,24 @@ fn drawHelpModal(surface: Surface) void {
 
     surface.drawText(base_row + 24, col, color.COLOR_GOLDEN_YELLOW, color.COLOR_MODAL_BG, "SYSTEM SHORTCUTS:");
     surface.drawText(base_row + 26, col, color.COLOR_WHITE, color.COLOR_MODAL_BG, "  [F5] Refresh telemetry  |  [F12] Quit  |  [F1] / '?' Help");
+    const help_node_id = activeLocalNodeId();
+    var help_host_line: [72]u8 = undefined;
+    var hhp: usize = 0;
+    appendStr(&help_host_line, &hhp, "  Host Web UI: ");
+    var help_host_tmp: [32]u8 = undefined;
+    appendStr(&help_host_line, &hhp, formatHostWebHintUrl(&help_host_tmp, help_node_id, isMultiNodeCluster(), false));
+    appendStr(&help_host_line, &hhp, " (cluster :18081-83)");
+    surface.drawText(base_row + 28, col, color.COLOR_HIGHLIGHT, color.COLOR_MODAL_BG, help_host_line[0..hhp]);
 
-    surface.drawText(base_row + 30, col + 12, color.COLOR_HIGHLIGHT, color.COLOR_MODAL_BG, "Press [Esc] or [Enter] to Close Help");
+    var help_guest_line: [72]u8 = undefined;
+    var hgp: usize = 0;
+    appendStr(&help_guest_line, &hgp, "  Guest HTTP:  ");
+    var help_guest_tmp: [32]u8 = undefined;
+    appendStr(&help_guest_line, &hgp, formatNodeWebUrl(&help_guest_tmp, help_node_id, false));
+    appendStr(&help_guest_line, &hgp, " (QEMU NAT)");
+    surface.drawText(base_row + 30, col, color.COLOR_WHITE, color.COLOR_MODAL_BG, help_guest_line[0..hgp]);
+
+    surface.drawText(base_row + 33, col + 12, color.COLOR_HIGHLIGHT, color.COLOR_MODAL_BG, "Press [Esc] or [Enter] to Close Help");
 }
 
 test "vNIC binding command accepts explicit dual-stack addresses" {
@@ -2758,4 +2915,25 @@ test "vNIC firewall commands parse allow rules and clear" {
     try std.testing.expect(parseNetworkBindCommand("vnic-allow 1 out udp 10.77.0.2 53 extra") == .invalid);
     try std.testing.expect(parseNetworkBindCommand("vnic-clear 3 extra") == .invalid);
     try std.testing.expect(parseNetworkBindCommand("vnic-clear") == .invalid);
+}
+
+test "formatNodeWebUrl formats overview and per-node URLs" {
+    var buf: [48]u8 = undefined;
+    try std.testing.expectEqualStrings("http://10.0.2.15:8080/", formatNodeWebUrl(&buf, 0, false));
+    try std.testing.expectEqualStrings("http://10.0.2.86:8080/", formatNodeWebUrl(&buf, 86, false));
+    try std.testing.expectEqualStrings("http://10.0.2.87:8080/nodes/87", formatNodeWebUrl(&buf, 87, true));
+}
+
+test "formatHostWebHintUrl maps single-node and cluster hostfwd ports" {
+    var buf: [48]u8 = undefined;
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080/", formatHostWebHintUrl(&buf, 0, false, false));
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080/", formatHostWebHintUrl(&buf, 86, false, false));
+    try std.testing.expectEqualStrings("http://127.0.0.1:18081/", formatHostWebHintUrl(&buf, 86, true, false));
+    try std.testing.expectEqualStrings("http://127.0.0.1:18082/nodes/87", formatHostWebHintUrl(&buf, 87, true, true));
+    try std.testing.expectEqualStrings("http://127.0.0.1:18083/nodes/88", formatHostWebHintUrl(&buf, 88, true, true));
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080/", formatHostWebHintUrl(&buf, 99, true, false));
+
+    var ip_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("10.0.2.15", formatGuestIpShort(&ip_buf, 0));
+    try std.testing.expectEqualStrings("10.0.2.86", formatGuestIpShort(&ip_buf, 86));
 }

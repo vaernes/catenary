@@ -38,6 +38,36 @@ if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
     CPU="host"
 fi
 
+CLUSTER_SECRET="catenary-dev-cluster-secret"
+for arg in ${ZIG_BUILD_ARGS:-}; do
+    case "$arg" in
+        -Dcluster_secret=*)
+            CLUSTER_SECRET="${arg#-Dcluster_secret=}"
+            ;;
+    esac
+done
+
+echo "[+] Web UI: http://127.0.0.1:18080/"
+if command -v python3 >/dev/null 2>&1; then
+    CATENARY_SECRET="${CLUSTER_SECRET}" python3 - <<'EOF'
+import hashlib, hmac, os, struct
+
+secret = os.environ["CATENARY_SECRET"].encode()
+prk = hmac.new(b"catenary-os-cluster-kdf-salt-v1", secret, hashlib.sha256).digest()
+mgmt_key = hmac.new(prk, b"catenary-mgmt-auth-v1\x01", hashlib.sha256).digest()
+
+def make_token(actor_id: int, role_id: int, epoch: int, expiry: int) -> str:
+    h = hashlib.sha256()
+    h.update(b"CATENARY-MGMT-TOKEN-V1")
+    h.update(mgmt_key)
+    h.update(struct.pack("<IBQQ", actor_id, role_id, epoch, expiry))
+    return f"{actor_id}:{role_id}:{epoch}:{expiry}:{h.hexdigest()}"
+
+print(f"    cluster_admin token (epoch 0, before Init): {make_token(100, 3, 0, 999999)}")
+print(f"    cluster_admin token (epoch 1, after Init):  {make_token(100, 3, 1, 999999)}")
+EOF
+fi
+
 echo "[+] Launching QEMU (accel=${ACCEL}, smp=${SMP:-2})..."
 exec qemu-system-x86_64 \
     -M q35 -m 1G \
