@@ -17,6 +17,9 @@ jobs:
         with:
           version: 0.17.1
 
+      - name: Download Linux guest kernel
+        run: ./dev/download_linux.sh
+
       - name: Build x86_64 kernel and Ring-3 services
         run: zig build --summary all
 

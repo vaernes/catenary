@@ -37,7 +37,7 @@ fi
 
 echo "Downloading ${DOWNLOAD_URL}..."
 if command -v curl >/dev/null 2>&1; then
-    curl -L -o "${OUTPUT_PATH}" "${DOWNLOAD_URL}"
+    curl -fL -o "${OUTPUT_PATH}" "${DOWNLOAD_URL}"
 elif command -v wget >/dev/null 2>&1; then
     wget -O "${OUTPUT_PATH}" "${DOWNLOAD_URL}"
 else

@@ -66,7 +66,7 @@ All 8 services are statically linked freestanding ELFs verified at boot against 
 - **Zig `0.17.1`** (matching `.zigversion`)
 - **QEMU** (`qemu-system-x86_64`, KVM recommended for VMX profiles) and **`xorriso`**
 - **Limine** binaries placed in `./limine/` (`limine`, `limine-bios.sys`, `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`)
-- Optional Linux guest kernel at `assets/guest/linux-bzImage` (`./dev/download_linux.sh`)
+- Linux guest kernel at `assets/guest/linux-bzImage` for x86_64 builds (`./dev/download_linux.sh`)
 
 ### Build & Unit Tests
 
