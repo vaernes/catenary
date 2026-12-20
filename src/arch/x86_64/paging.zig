@@ -1,11 +1,16 @@
+const std = @import("std");
+const builtin = @import("builtin");
 pub const cpu = @import("cpu.zig");
 const pmm = @import("../../kernel/pmm.zig");
+const limine = @import("../../kernel/limine.zig");
 
 pub const UpdateError = error{ NotMapped, InvalidAddress, AlreadyMapped, OutOfMemory, LargePageConflict };
 
 const ENTRY_PRESENT: u64 = 1 << 0;
 const ENTRY_RW: u64 = 1 << 1;
 const ENTRY_USER: u64 = 1 << 2;
+const ENTRY_PWT: u64 = 1 << 3;
+const ENTRY_PCD: u64 = 1 << 4;
 const ENTRY_ACCESSED: u64 = 1 << 5;
 const ENTRY_DIRTY: u64 = 1 << 6;
 const ENTRY_LARGE: u64 = 1 << 7;
@@ -13,6 +18,39 @@ const ENTRY_NX: u64 = @as(u64, 1) << 63;
 const PAGE_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const PHYS_MASK_1G: u64 = 0x000F_FFFF_C000_0000;
 const PHYS_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
+const LARGE_SPLIT_FLAGS_MASK: u64 = ENTRY_PRESENT | ENTRY_RW | ENTRY_USER | ENTRY_PWT | ENTRY_PCD | ENTRY_NX;
+
+var paging_lock: bool = false;
+
+fn acquirePagingLock() u64 {
+    var flags: u64 = 0;
+    if (comptime builtin.cpu.arch == .x86_64 and !builtin.is_test) {
+        asm volatile (
+            \\pushfq
+            \\popq %[flags]
+            \\cli
+            : [flags] "=r" (flags),
+        );
+    }
+    while (@atomicRmw(bool, &paging_lock, .Xchg, true, .seq_cst)) {
+        if (comptime builtin.cpu.arch == .x86_64) {
+            asm volatile ("pause");
+        }
+    }
+    return flags;
+}
+
+fn releasePagingLock(flags: u64) void {
+    @atomicStore(bool, &paging_lock, false, .seq_cst);
+    if (comptime builtin.cpu.arch == .x86_64 and !builtin.is_test) {
+        asm volatile (
+            \\pushq %[flags]
+            \\popfq
+            :
+            : [flags] "r" (flags),
+        );
+    }
+}
 
 pub fn isCanonical(addr: u64) bool {
     const sign = (addr >> 47) & 1;
@@ -83,16 +121,122 @@ pub fn checkKernelBounds(range: KernelRange, virt: u64) bool {
     return range.includes(virt);
 }
 
-/// Create an unmapped guard page at `virt`.
+fn splitPdpteLargePage(hhdm_offset: u64, pdpte: *u64) UpdateError!void {
+    const entry = pdpte.*;
+    const base_phys = entry & PHYS_MASK_1G;
+    const flags = (entry & LARGE_SPLIT_FLAGS_MASK) | ENTRY_LARGE;
+    const pd_phys = try allocPageTable(hhdm_offset);
+    const pd = tablePtr(pd_phys, hhdm_offset);
+    const step: u64 = 2 * 1024 * 1024;
+    for (0..512) |i| {
+        pd[i] = (base_phys + @as(u64, @intCast(i)) * step) | flags;
+    }
+    const parent_flags = (entry & (ENTRY_PRESENT | ENTRY_RW | ENTRY_USER));
+    pdpte.* = (pd_phys & PAGE_MASK) | parent_flags;
+}
+
+fn splitPdeLargePage(hhdm_offset: u64, pde: *u64) UpdateError!void {
+    const entry = pde.*;
+    const base_phys = entry & PHYS_MASK_2M;
+    const flags = entry & LARGE_SPLIT_FLAGS_MASK;
+    const pt_phys = try allocPageTable(hhdm_offset);
+    const pt = tablePtr(pt_phys, hhdm_offset);
+    for (0..512) |i| {
+        pt[i] = (base_phys + @as(u64, @intCast(i)) * pmm.PAGE_SIZE) | flags;
+    }
+    const parent_flags = (entry & (ENTRY_PRESENT | ENTRY_RW | ENTRY_USER));
+    pde.* = (pt_phys & PAGE_MASK) | parent_flags;
+}
+
+/// Unmap a 4 KiB guard page in `pml4_phys`, splitting any enclosing 1 GiB or 2 MiB
+/// large page (such as Limine's HHDM mappings) so surrounding pages stay mapped.
+pub fn mapGuardPageInPml4(hhdm_offset: u64, pml4_phys: u64, virt: u64) UpdateError!void {
+    if (!isCanonical(virt)) return error.InvalidAddress;
+
+    const pml4 = tablePtr(pml4_phys, hhdm_offset);
+    const pml4e = &pml4[@as(usize, @intCast((virt >> 39) & 0x1FF))];
+    if ((pml4e.* & ENTRY_PRESENT) == 0) return error.NotMapped;
+
+    const pdpt = tablePtr(pml4e.*, hhdm_offset);
+    const pdpte = &pdpt[@as(usize, @intCast((virt >> 30) & 0x1FF))];
+    if ((pdpte.* & ENTRY_PRESENT) == 0) return error.NotMapped;
+    if ((pdpte.* & ENTRY_LARGE) != 0) {
+        try splitPdpteLargePage(hhdm_offset, pdpte);
+    }
+
+    const pd = tablePtr(pdpte.*, hhdm_offset);
+    const pde = &pd[@as(usize, @intCast((virt >> 21) & 0x1FF))];
+    if ((pde.* & ENTRY_PRESENT) == 0) return error.NotMapped;
+    if ((pde.* & ENTRY_LARGE) != 0) {
+        try splitPdeLargePage(hhdm_offset, pde);
+    }
+
+    const pt = tablePtr(pde.*, hhdm_offset);
+    const pt_idx: usize = @intCast((virt >> 12) & 0x1FF);
+    pt[pt_idx] = 0;
+    if (!builtin.is_test and comptime builtin.cpu.arch == .x86_64) {
+        invlpg(virt);
+    }
+}
+
+/// Restore a previously unmapped 4 KiB HHDM guard page mapping before freeing the frame.
+pub fn restoreGuardPageInPml4(hhdm_offset: u64, pml4_phys: u64, virt: u64, phys: u64) UpdateError!void {
+    if (!isCanonical(virt)) return error.InvalidAddress;
+
+    const pml4 = tablePtr(pml4_phys, hhdm_offset);
+    const pml4e = &pml4[@as(usize, @intCast((virt >> 39) & 0x1FF))];
+    if ((pml4e.* & ENTRY_PRESENT) == 0) return error.NotMapped;
+
+    const pdpt = tablePtr(pml4e.*, hhdm_offset);
+    const pdpte = &pdpt[@as(usize, @intCast((virt >> 30) & 0x1FF))];
+    if ((pdpte.* & ENTRY_PRESENT) == 0) return error.NotMapped;
+    if ((pdpte.* & ENTRY_LARGE) != 0) return;
+
+    const pd = tablePtr(pdpte.*, hhdm_offset);
+    const pde = &pd[@as(usize, @intCast((virt >> 21) & 0x1FF))];
+    if ((pde.* & ENTRY_PRESENT) == 0) return error.NotMapped;
+    if ((pde.* & ENTRY_LARGE) != 0) return;
+
+    const pt = tablePtr(pde.*, hhdm_offset);
+    const pt_idx: usize = @intCast((virt >> 12) & 0x1FF);
+    pt[pt_idx] = (phys & PAGE_MASK) | ENTRY_PRESENT | ENTRY_RW | ENTRY_NX;
+    if (!builtin.is_test and comptime builtin.cpu.arch == .x86_64) {
+        invlpg(virt);
+    }
+}
+
+/// Create an unmapped guard page at `virt` in the active address space.
 ///
-/// Guard pages are used to bound kernel stacks, guard-paged allocations, and
-/// isolated service memory regions. An access to a guard page triggers a
-/// #PF(present=0) which the kernel can distinguish from a legitimate miss.
-///
-/// This is a best-effort operation: if the page is not currently mapped we
-/// treat it as already guarded (nothing to unmap) and return success.
+/// Splits 1 GiB / 2 MiB HHDM large pages as needed and broadcasts a synchronous
+/// TLB shootdown across peer CPUs.
 pub fn mapGuardPage(hhdm_offset: u64, virt: u64) void {
-    unmap(hhdm_offset, virt) catch {};
+    const flags = acquirePagingLock();
+    mapGuardPageInPml4(hhdm_offset, cpu.readCr3(), virt) catch {};
+    releasePagingLock(flags);
+    if (!builtin.is_test and comptime builtin.cpu.arch == .x86_64) {
+        @import("smp.zig").broadcastTlbShootdown(virt);
+    }
+}
+
+/// Restore a previously guarded 4 KiB HHDM page in the active address space.
+pub fn restoreGuardPage(hhdm_offset: u64, virt: u64, phys: u64) void {
+    const flags = acquirePagingLock();
+    restoreGuardPageInPml4(hhdm_offset, cpu.readCr3(), virt, phys) catch {};
+    releasePagingLock(flags);
+}
+
+/// Unmap both leading and trailing HHDM guard frames of a `pmm.GuardedRegion`.
+pub fn applyGuardPages(hhdm_offset: u64, region: pmm.GuardedRegion) void {
+    if (builtin.is_test) return;
+    mapGuardPage(hhdm_offset, region.guard_low_phys + hhdm_offset);
+    mapGuardPage(hhdm_offset, region.guard_high_phys + hhdm_offset);
+}
+
+/// Restore both leading and trailing HHDM guard frames before calling `pmm.freeGuardedRegion`.
+pub fn unapplyGuardPages(hhdm_offset: u64, region: pmm.GuardedRegion) void {
+    if (builtin.is_test) return;
+    restoreGuardPage(hhdm_offset, region.guard_low_phys + hhdm_offset, region.guard_low_phys);
+    restoreGuardPage(hhdm_offset, region.guard_high_phys + hhdm_offset, region.guard_high_phys);
 }
 
 fn tablePtr(table_phys: u64, hhdm_offset: u64) [*]u64 {
@@ -346,4 +490,52 @@ pub fn cloneKernelPml4(hhdm_offset: u64) ?u64 {
 
 pub fn loadPml4(pml4_phys: u64) void {
     cpu.writeCr3(pml4_phys & PAGE_MASK);
+}
+
+test "paging: mapGuardPageInPml4 splits 1GiB and 2MiB large pages and restores cleanly" {
+    const TestMem = struct {
+        var backing: [16][4096]u8 align(4096) = undefined;
+    };
+    @memset(std.mem.asBytes(&TestMem.backing), 0);
+    const hhdm = @intFromPtr(&TestMem.backing);
+
+    var entry = limine.MemmapEntry{
+        .base = 0,
+        .length = @sizeOf(@TypeOf(TestMem.backing)),
+        .kind = limine.MEMMAP_USABLE,
+    };
+    var entries = [_]*limine.MemmapEntry{&entry};
+    var memmap = limine.MemmapResponse{
+        .revision = 0,
+        .entry_count = 1,
+        .entries = @ptrCast(&entries),
+    };
+    pmm.init(&memmap, hhdm);
+
+    const pml4_phys = pmm.allocPage() orelse return error.TestUnexpectedResult;
+    const pdpt_phys = pmm.allocPage() orelse return error.TestUnexpectedResult;
+    const pml4 = tablePtr(pml4_phys, hhdm);
+    const pdpt = tablePtr(pdpt_phys, hhdm);
+
+    // Map 0xFFFF_8000_0000_0000 as a 1 GiB large page covering phys 0x0..0x4000_0000.
+    const virt_base: u64 = 0xFFFF_8000_0000_0000;
+    const pml4_idx: usize = @intCast((virt_base >> 39) & 0x1FF);
+    const pdpt_idx: usize = @intCast((virt_base >> 30) & 0x1FF);
+    pml4[pml4_idx] = pdpt_phys | ENTRY_PRESENT | ENTRY_RW;
+    pdpt[pdpt_idx] = 0x0000_0000 | ENTRY_PRESENT | ENTRY_RW | ENTRY_LARGE | ENTRY_NX;
+
+    const guard_virt: u64 = virt_base + 0x0020_5000; // Inside 2nd 2 MiB slice, 4 KiB page 5
+    try mapGuardPageInPml4(hhdm, pml4_phys, guard_virt);
+
+    // Guard page is unmapped; adjacent 4 KiB pages remain mapped to their physical addresses.
+    const testing = std.testing;
+    try testing.expectEqual(@as(?u64, null), translateInAddressSpace(hhdm, pml4_phys, guard_virt));
+    try testing.expectEqual(@as(?u64, 0x0020_4000), translateInAddressSpace(hhdm, pml4_phys, guard_virt - 0x1000));
+    try testing.expectEqual(@as(?u64, 0x0020_6000), translateInAddressSpace(hhdm, pml4_phys, guard_virt + 0x1000));
+    // A page inside a completely different 2 MiB slice stays mapped too.
+    try testing.expectEqual(@as(?u64, 0x0000_1000), translateInAddressSpace(hhdm, pml4_phys, virt_base + 0x1000));
+
+    // Restoring the guard page makes it reachable again.
+    try restoreGuardPageInPml4(hhdm, pml4_phys, guard_virt, 0x0020_5000);
+    try testing.expectEqual(@as(?u64, 0x0020_5000), translateInAddressSpace(hhdm, pml4_phys, guard_virt));
 }

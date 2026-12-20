@@ -23,6 +23,7 @@ pub const HandleError = (error{
 } || dipc.AllocError || router.RouteError);
 
 fn serialWrite(s: []const u8) void {
+    if (@import("builtin").is_test) return;
     const arch_layer = @import("../arch.zig");
     arch_layer.smp.serialAcquire();
     defer arch_layer.smp.serialRelease();
@@ -163,10 +164,52 @@ fn isAuthorizedControlSource(hdr: *const dipc.PageHeader, op: control_protocol.C
 }
 
 fn isAuthorizedMicrovmSource(hdr: *const dipc.PageHeader) bool {
+    if (!node_config.isLocalAddress(hdr.src.node)) return false;
     const ep = hdr.src.endpoint;
     return ep == @backingInt(identity.ReservedEndpoint.clusterd) or
         ep == @backingInt(identity.ReservedEndpoint.windowd) or
         ep == @backingInt(identity.ReservedEndpoint.configd);
+}
+
+pub const MAX_APPROVED_GUEST_IMAGES: usize = 8;
+
+const ApprovedGuestImage = struct {
+    in_use: bool = false,
+    phys: u64 = 0,
+    size: u64 = 0,
+};
+
+var approved_guest_images: [MAX_APPROVED_GUEST_IMAGES]ApprovedGuestImage = @splat(.{});
+
+/// Register a kernel-trusted physical extent (e.g. a verified Limine boot module)
+/// that may be referenced by `create_microvm`.
+pub fn registerApprovedGuestImage(phys: u64, size: u64) bool {
+    if (phys == 0 or size == 0) return false;
+    _ = std.math.add(u64, phys, size) catch return false;
+    for (&approved_guest_images) |*e| {
+        if (e.in_use and e.phys == phys and e.size == size) return true;
+    }
+    for (&approved_guest_images) |*e| {
+        if (!e.in_use) {
+            e.* = .{ .in_use = true, .phys = phys, .size = size };
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Returns true iff `(phys, size)` is either `(0, 0)` (use embedded kernel blob)
+/// or lies strictly within a kernel-approved boot-image extent.
+pub fn isApprovedGuestImageSpan(phys: u64, size: u64) bool {
+    if (phys == 0 and size == 0) return true;
+    if (phys == 0 or size == 0) return false;
+    const end = std.math.add(u64, phys, size) catch return false;
+    for (approved_guest_images) |e| {
+        if (!e.in_use) continue;
+        const e_end = std.math.add(u64, e.phys, e.size) catch continue;
+        if (phys >= e.phys and end <= e_end) return true;
+    }
+    return false;
 }
 
 pub fn handleKernelControlPage(
@@ -360,9 +403,15 @@ pub fn handleKernelControlPage(
             };
         },
         .registry_sync => {
+            if (hdr.src.endpoint != @backingInt(identity.ReservedEndpoint.kernel_control)) {
+                serialWrite("Control: reject: registry_sync src_endpoint mismatch\n");
+                return error.Unauthorized;
+            }
             if (remaining != @sizeOf(control_protocol.RegistrySyncPayload)) return error.BadPayload;
             const p: *const control_protocol.RegistrySyncPayload = @ptrCast(@alignCast(payload_ptr));
             const sr = @import("../services/service_registry.zig");
+            _ = std.enums.fromInt(service_bootstrap.ServiceKind, p.service_kind) orelse return error.BadPayload;
+            _ = std.enums.fromInt(sr.ServiceState, p.state) orelse return error.BadPayload;
             if (!sr.registerRemoteService(p.service_id, p.service_kind, p.state, hdr.src.node)) {
                 serialWrite("kernel_control: registry sync failed to register remote service\n");
             } else {
@@ -435,6 +484,14 @@ pub fn handleKernelControlPage(
             const table_const: *const endpoint_table.EndpointTable = table;
             const microvm_registry = @import("../vmm/microvm_registry.zig");
             if (p.vcpus == 0 or p.vcpus > microvm_registry.MAX_VCPUS) {
+                reply.status = .invalid_payload;
+                try sendControlReply(control_protocol.CreateMicrovmResult, hhdm_offset, table_const, hdr, .create_microvm, reply);
+                return;
+            }
+            if (!isApprovedGuestImageSpan(p.kernel_phys, p.kernel_size) or
+                !isApprovedGuestImageSpan(p.initramfs_phys, p.initramfs_size))
+            {
+                serialWrite("Control: reject: create_microvm unapproved guest image physical span\n");
                 reply.status = .invalid_payload;
                 try sendControlReply(control_protocol.CreateMicrovmResult, hhdm_offset, table_const, hdr, .create_microvm, reply);
                 return;
@@ -623,4 +680,75 @@ pub fn handleKernelControlPage(
             _ = try router.routePageWithLocalNode(hhdm_offset, table_const, msg_page);
         },
     }
+}
+
+test "control_handler: rejects remote microvm ops, forged registry_sync, and unapproved guest phys spans" {
+    const saved_approved = approved_guest_images;
+    defer approved_guest_images = saved_approved;
+    approved_guest_images = @splat(.{});
+
+    var remote_node = dipc.Ipv6Addr{ .bytes = @splat(0) };
+    remote_node.bytes[0] = 0xFD;
+    remote_node.bytes[15] = 0x42;
+
+    const remote_hdr = dipc.PageHeader{
+        .magic = dipc.WireMagic,
+        .version = dipc.WireVersion,
+        .header_len = @intCast(dipc.HEADER_SIZE),
+        .payload_len = 0,
+        .auth_tag = 0,
+        .src = .{ .node = remote_node, .endpoint = @backingInt(identity.ReservedEndpoint.clusterd) },
+        .dst = .{ .node = node_config.getLocalNode(), .endpoint = @backingInt(identity.ReservedEndpoint.kernel_control) },
+    };
+    try std.testing.expect(!isAuthorizedMicrovmSource(&remote_hdr));
+
+    const local_hdr = dipc.PageHeader{
+        .magic = dipc.WireMagic,
+        .version = dipc.WireVersion,
+        .header_len = @intCast(dipc.HEADER_SIZE),
+        .payload_len = 0,
+        .auth_tag = 0,
+        .src = .{ .node = node_config.getLocalNode(), .endpoint = @backingInt(identity.ReservedEndpoint.clusterd) },
+        .dst = .{ .node = node_config.getLocalNode(), .endpoint = @backingInt(identity.ReservedEndpoint.kernel_control) },
+    };
+    try std.testing.expect(isAuthorizedMicrovmSource(&local_hdr));
+
+    try std.testing.expect(isApprovedGuestImageSpan(0, 0));
+    try std.testing.expect(!isApprovedGuestImageSpan(0x200000, 0x1000));
+    try std.testing.expect(!isApprovedGuestImageSpan(0x200000, 0));
+    try std.testing.expect(!isApprovedGuestImageSpan(0, 0x1000));
+    try std.testing.expect(registerApprovedGuestImage(0x200000, 0x4000));
+    try std.testing.expect(isApprovedGuestImageSpan(0x200000, 0x4000));
+    try std.testing.expect(isApprovedGuestImageSpan(0x201000, 0x2000));
+    try std.testing.expect(!isApprovedGuestImageSpan(0x200000, 0x5000));
+    try std.testing.expect(!isApprovedGuestImageSpan(std.math.maxInt(u64) - 0x10, 0x100));
+
+    // Verify forged registry_sync from non-kernel_control endpoint returns error.Unauthorized
+    var page_buf: [pmm.PAGE_SIZE]u8 align(16) = @splat(0);
+    const hdr: *dipc.PageHeader = @ptrCast(@alignCast(&page_buf));
+    const ctrl_hdr: *align(1) control_protocol.ControlHeader = @ptrCast(page_buf[dipc.HEADER_SIZE..].ptr);
+    const sync_p: *align(1) control_protocol.RegistrySyncPayload = @ptrCast(page_buf[dipc.HEADER_SIZE + @sizeOf(control_protocol.ControlHeader) ..].ptr);
+    ctrl_hdr.* = .{
+        .op = .registry_sync,
+        .payload_len = @sizeOf(control_protocol.RegistrySyncPayload),
+    };
+    sync_p.* = .{
+        .service_id = 5,
+        .service_kind = @backingInt(service_bootstrap.ServiceKind.netd),
+        .state = 3,
+    };
+    const plen = @sizeOf(control_protocol.ControlHeader) + @sizeOf(control_protocol.RegistrySyncPayload);
+    hdr.* = .{
+        .magic = dipc.WireMagic,
+        .version = dipc.WireVersion,
+        .header_len = @intCast(dipc.HEADER_SIZE),
+        .payload_len = plen,
+        .auth_tag = 0,
+        .src = .{ .node = remote_node, .endpoint = @backingInt(identity.ReservedEndpoint.netd) },
+        .dst = .{ .node = node_config.getLocalNode(), .endpoint = @backingInt(identity.ReservedEndpoint.kernel_control) },
+    };
+    hdr.auth_tag = dipc.computeAuthTag(hdr.src, hdr.dst, page_buf[dipc.HEADER_SIZE..][0..plen]);
+    var tbl: endpoint_table.EndpointTable = undefined;
+    tbl.init();
+    try std.testing.expectError(error.Unauthorized, handleKernelControlPage(0, &tbl, @intFromPtr(&page_buf)));
 }

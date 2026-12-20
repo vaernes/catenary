@@ -28,9 +28,12 @@ pub const SyscallCpuData = extern struct {
 var gdt: [6 + MAX_CPUS * 2]u64 align(16) = undefined;
 pub var gdtr: cpu.DescriptorTablePointer = undefined;
 
-// Dedicated 16KB stack per CPU for IST1 (double-fault handler).
-// Must survive for the entire kernel lifetime.
+// Dedicated IST stacks per CPU. Must survive for the entire kernel lifetime.
+// IST1: #DF (16KB), IST2: NMI (8KB), IST3: #DB (8KB), IST4: #MC (8KB).
 var per_cpu_ist1_stacks: [MAX_CPUS][16384]u8 align(16) linksection(".bss") = undefined;
+var per_cpu_ist2_stacks: [MAX_CPUS][8192]u8 align(16) linksection(".bss") = undefined;
+var per_cpu_ist3_stacks: [MAX_CPUS][8192]u8 align(16) linksection(".bss") = undefined;
+var per_cpu_ist4_stacks: [MAX_CPUS][8192]u8 align(16) linksection(".bss") = undefined;
 var per_cpu_syscall_data: [MAX_CPUS]SyscallCpuData align(16) = @splat(.{});
 
 var per_cpu_tss: [MAX_CPUS]Tss align(16) = @splat(.{
@@ -50,6 +53,9 @@ pub fn tssSelectorForCpu(cpu_id: usize) u16 {
 pub fn initTssForCpu(cpu_id: usize) void {
     if (cpu_id >= MAX_CPUS) return;
     per_cpu_tss[cpu_id].ist1 = @intFromPtr(&per_cpu_ist1_stacks[cpu_id]) + per_cpu_ist1_stacks[cpu_id].len;
+    per_cpu_tss[cpu_id].ist2 = @intFromPtr(&per_cpu_ist2_stacks[cpu_id]) + per_cpu_ist2_stacks[cpu_id].len;
+    per_cpu_tss[cpu_id].ist3 = @intFromPtr(&per_cpu_ist3_stacks[cpu_id]) + per_cpu_ist3_stacks[cpu_id].len;
+    per_cpu_tss[cpu_id].ist4 = @intFromPtr(&per_cpu_ist4_stacks[cpu_id]) + per_cpu_ist4_stacks[cpu_id].len;
     per_cpu_tss[cpu_id].iopb_offset = @sizeOf(Tss);
 
     const tss_ptr = @intFromPtr(&per_cpu_tss[cpu_id]);
@@ -109,9 +115,7 @@ pub const KERNEL_CODE_SELECTOR: u16 = 0x08;
 pub const KERNEL_DATA_SELECTOR: u16 = 0x10;
 
 pub fn getCurrentCpuId() usize {
-    const c1 = cpu.cpuid(1, 0);
-    const lapic_id: usize = @as(usize, @intCast((c1.ebx >> 24) & 0xFF));
-    return if (lapic_id < MAX_CPUS) lapic_id else 0;
+    return @import("smp.zig").getCurrentCpuId();
 }
 
 pub fn setKernelRsp0(rsp: u64) void {

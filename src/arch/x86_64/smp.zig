@@ -26,8 +26,8 @@ pub const CpuCore = struct {
 var cpus: [MAX_CPUS]CpuCore = @splat(.{
     .id = 0,
     .lapic_id = 0,
-    .online = true,
-    .is_bsp = true,
+    .online = false,
+    .is_bsp = false,
 });
 
 var cpu_count: usize = 1;
@@ -156,7 +156,8 @@ pub const TLB_SHOOTDOWN_VECTOR: u8 = 0xEE;
 
 var tlb_shootdown_lock: bool = false;
 var tlb_shootdown_vaddr: u64 = 0;
-var tlb_shootdown_acks: u32 = 0;
+var tlb_shootdown_seq: u64 = 0;
+var tlb_cpu_acked_seq: [MAX_CPUS]u64 = @splat(0);
 
 pub fn lapicEoi() void {
     if (g_lapic_va != 0) {
@@ -164,19 +165,31 @@ pub fn lapicEoi() void {
     }
 }
 
-pub export fn catenary_tlbShootdownBridge() void {
-    if (comptime builtin.cpu.arch == .x86_64 and !builtin.is_test) {
-        const va = @atomicLoad(u64, &tlb_shootdown_vaddr, .seq_cst);
-        if (va == 0) {
-            cpu.writeCr3(cpu.readCr3());
-        } else {
-            asm volatile ("invlpg (%[va])"
-                :
-                : [va] "r" (va),
-                : .{ .memory = true });
-        }
+/// Service any pending TLB shootdown targeting this CPU. Safe to call both from
+/// the `TLB_SHOOTDOWN_VECTOR` ISR and from IRQ-disabled spin-wait loops to
+/// prevent mutual-shootdown / lock-wait deadlocks.
+pub fn servicePendingTlbShootdown() void {
+    if (builtin.is_test or comptime builtin.cpu.arch != .x86_64) return;
+    const seq = @atomicLoad(u64, &tlb_shootdown_seq, .seq_cst);
+    if (seq == 0) return;
+    const my_cpu = getCurrentCpuId();
+    if (my_cpu >= MAX_CPUS) return;
+    if (@atomicLoad(u64, &tlb_cpu_acked_seq[my_cpu], .seq_cst) >= seq) return;
+
+    const va = @atomicLoad(u64, &tlb_shootdown_vaddr, .seq_cst);
+    if (va == 0) {
+        cpu.writeCr3(cpu.readCr3());
+    } else {
+        asm volatile ("invlpg (%[va])"
+            :
+            : [va] "r" (va),
+            : .{ .memory = true });
     }
-    _ = @atomicRmw(u32, &tlb_shootdown_acks, .Add, 1, .seq_cst);
+    @atomicStore(u64, &tlb_cpu_acked_seq[my_cpu], seq, .seq_cst);
+}
+
+pub export fn catenary_tlbShootdownBridge() void {
+    servicePendingTlbShootdown();
     lapicEoi();
 }
 
@@ -211,25 +224,43 @@ pub fn tlbShootdownInterrupt() callconv(.naked) void {
     );
 }
 
-/// Broadcast a TLB shootdown IPI (`TLB_SHOOTDOWN_VECTOR`) to all other online CPUs.
+/// Broadcast a synchronous TLB shootdown IPI (`TLB_SHOOTDOWN_VECTOR`) to all
+/// other online CPUs and wait until every online peer acknowledges completion
+/// before returning (so subsequent `pmm.freePage()` cannot suffer stale-TLB UAF).
 /// `vaddr == 0` triggers a full CR3 flush; non-zero invalidates that single page via `invlpg`.
-/// Uses bounded waiting so a peer CPU currently inside an IRQ-disabled syscall cannot deadlock.
+/// Spin-waiting cores call `servicePendingTlbShootdown()` to prevent deadlocks
+/// when IRQs are masked.
 pub fn broadcastTlbShootdown(vaddr: u64) void {
     if (builtin.is_test or comptime builtin.cpu.arch != .x86_64) return;
     if (g_lapic_va == 0) return;
     const online = @atomicLoad(usize, &cpu_count, .seq_cst);
     if (online <= 1) return;
 
-    var lock_spin: u32 = 0;
+    const self_cpu = getCurrentCpuId();
+    var has_peer = false;
+    for (0..online) |c| {
+        if (c != self_cpu and cpus[c].online) {
+            has_peer = true;
+            break;
+        }
+    }
+    if (!has_peer) return;
+
     while (@atomicRmw(bool, &tlb_shootdown_lock, .Xchg, true, .seq_cst)) {
-        lock_spin += 1;
-        if (lock_spin > 50_000) return;
+        servicePendingTlbShootdown();
         asm volatile ("pause");
     }
     defer @atomicStore(bool, &tlb_shootdown_lock, false, .seq_cst);
 
+    // Clear any earlier shootdown that targeted this core before starting ours.
+    servicePendingTlbShootdown();
+
+    const target_seq = @atomicLoad(u64, &tlb_shootdown_seq, .seq_cst) + 1;
     @atomicStore(u64, &tlb_shootdown_vaddr, vaddr, .seq_cst);
-    @atomicStore(u32, &tlb_shootdown_acks, 0, .seq_cst);
+    if (self_cpu < MAX_CPUS) {
+        @atomicStore(u64, &tlb_cpu_acked_seq[self_cpu], target_seq, .seq_cst);
+    }
+    @atomicStore(u64, &tlb_shootdown_seq, target_seq, .seq_cst);
 
     // ICR_LOW: Destination Shorthand = 11b (All Excluding Self), Level = Assert (1<<14),
     // Delivery Mode = Fixed (000b), Vector = TLB_SHOOTDOWN_VECTOR (0xEE).
@@ -238,10 +269,11 @@ pub fn broadcastTlbShootdown(vaddr: u64) void {
     lapicWrite(ICR_LOW, (3 << 18) | (1 << 14) | @as(u32, TLB_SHOOTDOWN_VECTOR));
     lapicWaitIdle();
 
-    const expected: u32 = @intCast(online - 1);
-    var ack_spin: u32 = 0;
-    while (@atomicLoad(u32, &tlb_shootdown_acks, .seq_cst) < expected and ack_spin < 50_000) : (ack_spin += 1) {
-        asm volatile ("pause");
+    for (0..online) |c| {
+        if (c == self_cpu or !cpus[c].online) continue;
+        while (@atomicLoad(u64, &tlb_cpu_acked_seq[c], .seq_cst) < target_seq) {
+            asm volatile ("pause");
+        }
     }
 }
 
@@ -496,7 +528,12 @@ pub fn init(hhdm_offset: u64) void {
     const c1 = cpu.cpuid(1, 0);
     const bsp_apic_id: u32 = @truncate(c1.ebx >> 24);
     const max_ids: u8 = @truncate((c1.ebx >> 16) & 0xFF);
-    cpus[0].lapic_id = bsp_apic_id;
+    cpus[0] = .{
+        .id = 0,
+        .lapic_id = bsp_apic_id,
+        .online = true,
+        .is_bsp = true,
+    };
 
     const topo = acpi.getTopology();
     const lapic_phys = if (topo.valid and topo.lapic_phys_base != 0) topo.lapic_phys_base else LAPIC_PHYS_BASE;
@@ -575,6 +612,15 @@ pub fn init(hhdm_offset: u64) void {
         const target_apic_id: u32 = target_ap_ids[i];
         const stack_top: u64 = @intFromPtr(&ap_stacks[i]) + AP_STACK_SIZE;
 
+        // Pre-populate APIC ID -> logical CPU slot before INIT/SIPI so apEntry
+        // resolves its own logical index immediately upon startup.
+        cpus[i + 1] = .{
+            .id = @as(u32, @intCast(i + 1)),
+            .lapic_id = target_apic_id,
+            .online = false,
+            .is_bsp = false,
+        };
+
         setApParams(hhdm_offset, stack_top, ap_idx);
         @atomicStore(bool, &ap_online_flag, false, .seq_cst);
 
@@ -612,11 +658,14 @@ pub fn init(hhdm_offset: u64) void {
 
         if (@atomicLoad(bool, &ap_online_flag, .seq_cst)) {
             cpus[i + 1].online = true;
-            cpus[i + 1].lapic_id = target_apic_id;
-            cpus[i + 1].id = @as(u32, @intCast(i + 1));
-            cpus[i + 1].is_bsp = false;
             online_count += 1;
         } else {
+            cpus[i + 1] = .{
+                .id = 0,
+                .lapic_id = 0,
+                .online = false,
+                .is_bsp = false,
+            };
             serialAcquire();
             serialWrite("SMP: AP core ");
             serialWriteDec(ap_idx);
@@ -647,14 +696,47 @@ pub fn isBsp() bool {
     return getCurrentCpuId() == 0;
 }
 
+pub fn logicalCpuForLapicId(lapic_id: u32) usize {
+    for (0..MAX_CPUS) |i| {
+        if ((i == 0 or cpus[i].id != 0) and cpus[i].lapic_id == lapic_id) {
+            return i;
+        }
+    }
+    return 0;
+}
+
 pub fn getCurrentCpuId() usize {
+    if (builtin.is_test) return 0;
     if (comptime builtin.cpu.arch == .x86_64) {
         const c1 = cpu.cpuid(1, 0);
         const lapic_id: u32 = @as(u32, @intCast((c1.ebx >> 24) & 0xFF));
-        for (0..cpu_count) |i| {
-            if (cpus[i].lapic_id == lapic_id) return i;
-        }
-        if (lapic_id < MAX_CPUS) return lapic_id;
+        return logicalCpuForLapicId(lapic_id);
     }
     return 0;
+}
+
+test "smp: logicalCpuForLapicId maps non-contiguous APIC IDs safely" {
+    const saved_cpus = cpus;
+    const saved_count = cpu_count;
+    defer {
+        cpus = saved_cpus;
+        cpu_count = saved_count;
+    }
+
+    cpus = @splat(.{ .id = 0, .lapic_id = 0, .online = false, .is_bsp = false });
+    cpus[0] = .{ .id = 0, .lapic_id = 0, .online = true, .is_bsp = true };
+    cpus[1] = .{ .id = 1, .lapic_id = 2, .online = true, .is_bsp = false };
+    cpus[2] = .{ .id = 2, .lapic_id = 4, .online = true, .is_bsp = false };
+    cpus[3] = .{ .id = 3, .lapic_id = 8, .online = true, .is_bsp = false };
+    cpus[4] = .{ .id = 4, .lapic_id = 12, .online = false, .is_bsp = false };
+    cpu_count = 4;
+
+    try std.testing.expectEqual(@as(usize, 0), logicalCpuForLapicId(0));
+    try std.testing.expectEqual(@as(usize, 1), logicalCpuForLapicId(2));
+    try std.testing.expectEqual(@as(usize, 2), logicalCpuForLapicId(4));
+    try std.testing.expectEqual(@as(usize, 3), logicalCpuForLapicId(8));
+    // Pre-populated AP during bring-up resolves before online=true
+    try std.testing.expectEqual(@as(usize, 4), logicalCpuForLapicId(12));
+    // Unknown APIC ID safely falls back to 0 rather than indexing out of bounds
+    try std.testing.expectEqual(@as(usize, 0), logicalCpuForLapicId(99));
 }

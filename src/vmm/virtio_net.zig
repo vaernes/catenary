@@ -387,29 +387,37 @@ fn processDescriptorChain(inst: *DeviceInstance, qidx: u8, head_idx: u16) void {
 
 fn dispatchTxChain(inst: *DeviceInstance, descs: []const TxDescSnapshot, total_len: usize) void {
     const table = system_endpoint_table orelse return;
-    var stage: [dipc.MAX_PAYLOAD]u8 = undefined;
-
-    var offset: usize = 0;
-    for (descs) |desc| {
-        const dlen = @as(usize, desc.len);
-        if (offset + dlen > total_len) return;
-        if (dlen > 0 and !readGuestBytes(inst.vmid, desc.addr, stage[offset .. offset + dlen])) return;
-        offset += dlen;
-    }
-    if (offset != total_len) return;
-
-    const msg_phys = dipc.allocPageMessage(
+    const msg = dipc.allocEmptyPageMessage(
         hhdm_offset,
         .{
             .node = dipc.Ipv6Addr.loopback(),
             .endpoint = identity.MICROVM_GUEST_TX_ENDPOINT_BASE + @as(u64, inst.vmid),
         },
         .{ .node = dipc.Ipv6Addr.loopback(), .endpoint = @backingInt(identity.ReservedEndpoint.netd) },
-        stage[0..total_len],
+        total_len,
     ) catch return;
 
-    _ = router.routePageWithLocalNode(hhdm_offset, table, msg_phys) catch {
-        dipc.freePageMessage(msg_phys);
+    var offset: usize = 0;
+    for (descs) |desc| {
+        const dlen = @as(usize, desc.len);
+        if (offset + dlen > total_len) {
+            dipc.freePageMessage(msg.page_phys);
+            return;
+        }
+        if (dlen > 0 and !readGuestBytes(inst.vmid, desc.addr, msg.payload[offset .. offset + dlen])) {
+            dipc.freePageMessage(msg.page_phys);
+            return;
+        }
+        offset += dlen;
+    }
+    if (offset != total_len) {
+        dipc.freePageMessage(msg.page_phys);
+        return;
+    }
+
+    dipc.finalizePageMessage(hhdm_offset, msg.page_phys);
+    _ = router.routePageWithLocalNode(hhdm_offset, table, msg.page_phys) catch {
+        dipc.freePageMessage(msg.page_phys);
     };
 }
 

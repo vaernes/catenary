@@ -7,6 +7,7 @@ const gdt = @import("../arch.zig").gdt;
 const smp = arch.smp;
 
 pub const THREAD_TARGET_COUNT = 64;
+pub const KERNEL_STACK_PAGES: usize = 8; // 32 KiB per kernel / VMX thread stack
 
 pub const Thread = struct {
     rsp: u64,
@@ -39,13 +40,17 @@ pub const Thread = struct {
     dipc_eligible: bool = true,
     /// Function pointer for kernel worker threads spawned via spawn().
     entry_fn: ?*const fn () void = null,
-    /// Physical address of this thread's kernel stack page (0 if not PMM-owned).
-    kernel_stack_phys: u64 = 0,
+    /// Guarded region for this thread's kernel stack (null if not PMM-owned).
+    kernel_stack_region: ?pmm.GuardedRegion = null,
+    /// Guarded region for this thread's Ring-3 trap/interrupt stack (TSS.rsp0).
+    kernel_int_stack_region: ?pmm.GuardedRegion = null,
     /// Per-thread x87/SSE/MXCSR save area (512 bytes, 16-byte aligned) preserved across switches.
     fpu_state: [512]u8 align(16) = @splat(0),
     fpu_initialized: bool = false,
     /// Monotonic nanosecond deadline for timed sleep (0 = not sleeping on a timer).
     wake_at_ns: u64 = 0,
+    /// True once this thread belongs to a faulted/terminated service undergoing teardown.
+    terminated: bool = false,
 
     pub const State = enum {
         Empty,
@@ -102,7 +107,7 @@ pub var current_thread_per_cpu: [smp.MAX_CPUS]usize = @splat(0);
 pub var current_thread_idx: usize = 0;
 var next_thread_id: u32 = 1;
 var hhdm_offset: u64 = 0;
-pub var last_tsc_stamp: u64 = 0;
+pub var last_tsc_per_cpu: [smp.MAX_CPUS]u64 = @splat(0);
 pub var scheduler_active: bool = false;
 
 var schedule_spinlock: bool = false;
@@ -114,7 +119,7 @@ var ap_task_logged: [smp.MAX_CPUS][THREAD_TARGET_COUNT]bool = @splat(@splat(fals
 
 fn acquireScheduleLock() void {
     var flags: u64 = 0;
-    if (comptime builtin.cpu.arch == .x86_64) {
+    if (comptime builtin.cpu.arch == .x86_64 and !builtin.is_test) {
         asm volatile (
             \\pushfq
             \\popq %[flags]
@@ -129,6 +134,7 @@ fn acquireScheduleLock() void {
     lock_depth[cpu_id] += 1;
 
     while (@atomicRmw(bool, &schedule_spinlock, .Xchg, true, .seq_cst)) {
+        smp.servicePendingTlbShootdown();
         arch.cpu.pause();
     }
 }
@@ -146,7 +152,7 @@ fn releaseScheduleLock() void {
     }
     @atomicStore(bool, &schedule_spinlock, false, .seq_cst);
     if (should_restore_flags) {
-        if (comptime builtin.cpu.arch == .x86_64) {
+        if (comptime builtin.cpu.arch == .x86_64 and !builtin.is_test) {
             asm volatile (
                 \\pushq %[flags]
                 \\popfq
@@ -190,7 +196,10 @@ pub fn init(offset: u64) void {
     current_thread_per_cpu[0] = 0;
     current_thread_idx = 0;
     thread_active[0] = true;
-    last_tsc_stamp = arch.cpu.rdtsc();
+    const init_tsc = arch.cpu.rdtsc();
+    for (0..smp.MAX_CPUS) |c| {
+        last_tsc_per_cpu[c] = init_tsc;
+    }
 
     // Dedicated idle thread slots for AP cores
     for (1..smp.MAX_CPUS) |c| {
@@ -235,6 +244,15 @@ fn fmtVmxName(vmid: u32) [16]u8 {
     return buf;
 }
 
+fn allocGuardedKernelStack() !struct { region: pmm.GuardedRegion, top: u64 } {
+    const region = pmm.allocGuardedRegion(KERNEL_STACK_PAGES) orelse return error.OutOfMemory;
+    if (!builtin.is_test) {
+        arch.paging.applyGuardPages(hhdm_offset, region);
+    }
+    const top = region.data_phys + hhdm_offset + (KERNEL_STACK_PAGES * pmm.PAGE_SIZE);
+    return .{ .region = region, .top = top };
+}
+
 pub fn spawnThreadForService(sid: u32, kind: @import("../services/service_bootstrap.zig").ServiceKind) !u32 {
     if (comptime builtin.cpu.arch != .x86_64) return error.OutOfMemory;
     acquireScheduleLock();
@@ -244,8 +262,8 @@ pub fn spawnThreadForService(sid: u32, kind: @import("../services/service_bootst
     for (0..max_slots) |i| {
         if (threads[i].state == .Empty) {
             arch.cpu.outb(0x3F8, 'S');
-            const stack_p = pmm.allocPage() orelse return error.OutOfMemory;
-            const stack_top = stack_p + hhdm_offset + 4096;
+            const stack = try allocGuardedKernelStack();
+            const stack_top = stack.top;
 
             // Corrected Stack Layout for switchContext:
             // When switchContext runs the first time for a new thread, it pops 6 regs and then RETS.
@@ -281,6 +299,7 @@ pub fn spawnThreadForService(sid: u32, kind: @import("../services/service_bootst
                 .sid = sid,
                 .state = .Ready,
                 .user_pml4 = pml4,
+                .kernel_stack_region = stack.region,
             };
             threads[i].setName(serviceKindName(kind));
 
@@ -326,8 +345,8 @@ pub fn spawn(entry: *const fn () void, name: []const u8) !u32 {
     const max_slots = THREAD_TARGET_COUNT - smp.MAX_CPUS;
     for (0..max_slots) |i| {
         if (threads[i].state == .Empty) {
-            const stack_p = pmm.allocPage() orelse return error.OutOfMemory;
-            const stack_top = stack_p + hhdm_offset + 4096;
+            const stack = try allocGuardedKernelStack();
+            const stack_top = stack.top;
             const st: [*]u64 = @ptrFromInt(stack_top - 64);
             st[0] = 0; // r15
             st[1] = 0; // r14
@@ -345,6 +364,7 @@ pub fn spawn(entry: *const fn () void, name: []const u8) !u32 {
                 .id = id,
                 .state = .Ready,
                 .entry_fn = entry,
+                .kernel_stack_region = stack.region,
             };
             threads[i].setName(name);
             return id;
@@ -413,7 +433,7 @@ pub fn wakeExpiredSleepers(now_ns: u64) usize {
     const max_runnable = THREAD_TARGET_COUNT - smp.MAX_CPUS;
     var woken: usize = 0;
     for (1..max_runnable) |idx| {
-        if (threads[idx].state == .Waiting and threads[idx].wake_at_ns != 0 and now_ns >= threads[idx].wake_at_ns) {
+        if (threads[idx].state == .Waiting and !threads[idx].terminated and threads[idx].wake_at_ns != 0 and now_ns >= threads[idx].wake_at_ns) {
             threads[idx].wake_at_ns = 0;
             threads[idx].state = .Ready;
             woken += 1;
@@ -426,7 +446,7 @@ pub fn send(tid: u32, data: u64) bool {
     acquireScheduleLock();
     defer releaseScheduleLock();
     for (0..THREAD_TARGET_COUNT) |i| {
-        if (threads[i].state != .Empty and threads[i].id == tid) {
+        if (threads[i].state != .Empty and !threads[i].terminated and threads[i].id == tid) {
             if (threads[i].mailbox.isFull()) return false;
             if (threads[i].mailbox.push(data)) {
                 if (threads[i].state == .Waiting) {
@@ -447,6 +467,7 @@ pub fn sendToService(sid: u32, data: u64) bool {
     // primary receive loop rather than a background polling thread.
     for (0..THREAD_TARGET_COUNT) |i| {
         if (threads[i].state == .Waiting and
+            !threads[i].terminated and
             threads[i].sid == sid and
             threads[i].dipc_eligible and
             !threads[i].mailbox.isFull())
@@ -460,6 +481,7 @@ pub fn sendToService(sid: u32, data: u64) bool {
     // Second pass: fall back to any DIPC-eligible, non-full thread.
     for (0..THREAD_TARGET_COUNT) |i| {
         if (threads[i].state != .Empty and
+            !threads[i].terminated and
             threads[i].sid == sid and
             threads[i].dipc_eligible and
             !threads[i].mailbox.isFull())
@@ -476,6 +498,70 @@ pub fn sendToService(sid: u32, data: u64) bool {
     return false;
 }
 
+/// Mark every thread belonging to `sid` as terminated and park ready siblings.
+/// The faulting thread (`except_tid`) is parked by its trap handler right before
+/// yielding so it stays alive long enough to switch away safely.
+pub fn terminateServiceThreads(sid: u32, except_tid: u32) void {
+    if (sid == 0) return;
+    acquireScheduleLock();
+    defer releaseScheduleLock();
+    const max_runnable = THREAD_TARGET_COUNT - smp.MAX_CPUS;
+    for (1..max_runnable) |i| {
+        if (threads[i].state != .Empty and threads[i].sid == sid) {
+            threads[i].terminated = true;
+            threads[i].dipc_eligible = false;
+            threads[i].wake_at_ns = 0;
+            if (threads[i].id != except_tid and threads[i].state == .Ready) {
+                threads[i].state = .Waiting;
+            }
+        }
+    }
+}
+
+/// Reap all terminated threads of `sid` once none of them is Running, Ready,
+/// or actively being switched off a CPU. Returns false if any sibling is still
+/// live so the supervisor retries on a later tick.
+pub fn reapTerminatedServiceThreads(sid: u32) bool {
+    if (sid == 0) return false;
+    acquireScheduleLock();
+    const max_runnable = THREAD_TARGET_COUNT - smp.MAX_CPUS;
+    for (1..max_runnable) |i| {
+        if (threads[i].state != .Empty and threads[i].sid == sid) {
+            if (threads[i].state == .Running or threads[i].state == .Ready or thread_active[i]) {
+                releaseScheduleLock();
+                return false;
+            }
+        }
+    }
+    var to_free: [THREAD_TARGET_COUNT * 2]pmm.GuardedRegion = undefined;
+    var free_count: usize = 0;
+    for (1..max_runnable) |i| {
+        if (threads[i].state != .Empty and threads[i].sid == sid) {
+            if (threads[i].kernel_stack_region) |reg| {
+                to_free[free_count] = reg;
+                free_count += 1;
+            }
+            if (threads[i].kernel_int_stack_region) |reg| {
+                to_free[free_count] = reg;
+                free_count += 1;
+            }
+            threads[i] = Thread{
+                .rsp = 0,
+                .id = 0,
+                .state = .Empty,
+            };
+        }
+    }
+    releaseScheduleLock();
+    for (to_free[0..free_count]) |reg| {
+        if (!builtin.is_test) {
+            arch.paging.unapplyGuardPages(hhdm_offset, reg);
+        }
+        pmm.freeGuardedRegion(reg);
+    }
+    return true;
+}
+
 /// Spawn an additional Ring-3 thread for an existing service (SYS_SPAWN_THREAD).
 /// The new thread shares the service's address space and capability token but
 /// is NOT eligible for inbound DIPC delivery (dipc_eligible = false).
@@ -489,8 +575,8 @@ pub fn spawnUserThread(sid: u32, entry_va: u64, stack_va: u64) !u32 {
     const max_slots = THREAD_TARGET_COUNT - smp.MAX_CPUS;
     for (0..max_slots) |i| {
         if (threads[i].state == .Empty) {
-            const stack_p = pmm.allocPage() orelse return error.OutOfMemory;
-            const stack_top = stack_p + hhdm_offset + 4096;
+            const stack = try allocGuardedKernelStack();
+            const stack_top = stack.top;
 
             // Stack frame consumed by switchContext on first dispatch:
             //   [rsp+0..40] = callee-saved regs (r15..rbx) — zeroed
@@ -520,6 +606,7 @@ pub fn spawnUserThread(sid: u32, entry_va: u64, stack_va: u64) !u32 {
                 .user_stack_va = stack_va,
                 .user_pml4 = pml4,
                 .dipc_eligible = false,
+                .kernel_stack_region = stack.region,
             };
 
             // Name: "service/N" where N is the count of sibling threads.
@@ -551,8 +638,8 @@ pub fn spawnWithVmx(entry: ?*const fn () void, is_vmx: bool, vmid: u32, vcpu_idx
     const max_slots = THREAD_TARGET_COUNT - smp.MAX_CPUS;
     for (0..max_slots) |i| {
         if (threads[i].state == .Empty) {
-            const stack_p = pmm.allocPage() orelse return error.OutOfMemory;
-            const stack_top = stack_p + hhdm_offset + 4096;
+            const stack = try allocGuardedKernelStack();
+            const stack_top = stack.top;
             var rsp = stack_top;
 
             if (is_vmx) {
@@ -596,7 +683,7 @@ pub fn spawnWithVmx(entry: ?*const fn () void, is_vmx: bool, vmid: u32, vcpu_idx
                 .vcpu_idx = vcpu_idx,
                 .pinned_cpu = pinned_cpu,
                 .entry_fn = entry,
-                .kernel_stack_phys = stack_p,
+                .kernel_stack_region = stack.region,
             };
             if (is_vmx) {
                 threads[i].name = fmtVmxName(vmid);
@@ -637,25 +724,36 @@ pub fn hasActiveVmxThread(vmid: u32) bool {
 
 pub fn reclaimVmxThreadForVm(vmid: u32) bool {
     acquireScheduleLock();
-    defer releaseScheduleLock();
     const max_slots = THREAD_TARGET_COUNT - smp.MAX_CPUS;
     for (0..max_slots) |i| {
         if (threads[i].state != .Empty and threads[i].is_vmx and threads[i].vmid == vmid) {
-            if (threads[i].state != .Waiting or thread_active[i]) return false;
+            if (threads[i].state != .Waiting or thread_active[i]) {
+                releaseScheduleLock();
+                return false;
+            }
         }
     }
+    var to_free: [THREAD_TARGET_COUNT]pmm.GuardedRegion = undefined;
+    var free_count: usize = 0;
     for (0..max_slots) |i| {
         if (threads[i].state != .Empty and threads[i].is_vmx and threads[i].vmid == vmid) {
-            const stack_phys = threads[i].kernel_stack_phys;
+            if (threads[i].kernel_stack_region) |reg| {
+                to_free[free_count] = reg;
+                free_count += 1;
+            }
             threads[i] = Thread{
                 .rsp = 0,
                 .id = 0,
                 .state = .Empty,
             };
-            if (stack_phys != 0) {
-                pmm.freePage(stack_phys);
-            }
         }
+    }
+    releaseScheduleLock();
+    for (to_free[0..free_count]) |reg| {
+        if (!builtin.is_test) {
+            arch.paging.unapplyGuardPages(hhdm_offset, reg);
+        }
+        pmm.freeGuardedRegion(reg);
     }
     return true;
 }
@@ -703,6 +801,7 @@ fn logApTaskExecution(cpu_id: usize, task_idx: usize) void {
 
 pub fn apScheduleLoop(cpu_id: usize) noreturn {
     while (!@atomicLoad(bool, &scheduler_active, .seq_cst)) {
+        smp.servicePendingTlbShootdown();
         arch.cpu.pause();
     }
 
@@ -710,8 +809,14 @@ pub fn apScheduleLoop(cpu_id: usize) noreturn {
     threads[idle_idx].state = .Running;
     current_thread_per_cpu[cpu_id] = idle_idx;
     thread_active[idle_idx] = true;
+    last_tsc_per_cpu[cpu_id] = arch.cpu.rdtsc();
+
+    if (comptime builtin.cpu.arch == .x86_64) {
+        asm volatile ("sti");
+    }
 
     while (true) {
+        smp.servicePendingTlbShootdown();
         schedule();
         arch.cpu.pause();
     }
@@ -782,8 +887,8 @@ pub fn schedule() void {
 
     // Accounting
     const now = arch.cpu.rdtsc();
-    threads[old_idx].total_tsc += now -% last_tsc_stamp;
-    last_tsc_stamp = now;
+    threads[old_idx].total_tsc += now -% last_tsc_per_cpu[cpu_id];
+    last_tsc_per_cpu[cpu_id] = now;
 
     // Update states
     const my_idle_idx = if (cpu_id == 0) 0 else (THREAD_TARGET_COUNT - cpu_id);
@@ -871,6 +976,21 @@ pub export fn catenary_vmx_guest_done() callconv(.c) noreturn {
     }
 }
 
+pub fn runningTscForThread(thread_idx: usize, now: u64) u64 {
+    if (thread_idx >= threads.len) return 0;
+    var tsc = threads[thread_idx].total_tsc;
+    if (threads[thread_idx].state == .Running) {
+        for (0..smp.MAX_CPUS) |c| {
+            if (current_thread_per_cpu[c] == thread_idx) {
+                const stamp = last_tsc_per_cpu[c];
+                if (now > stamp) tsc += (now - stamp);
+                break;
+            }
+        }
+    }
+    return tsc;
+}
+
 test "scheduler wakeExpiredSleepers wakes only due timers and clears wake_at_ns" {
     init(0);
     threads[1] = .{ .rsp = 0, .id = 1, .state = .Waiting, .wake_at_ns = 1_000 };
@@ -890,4 +1010,33 @@ test "scheduler wakeExpiredSleepers wakes only due timers and clears wake_at_ns"
     try std.testing.expectEqual(Thread.State.Ready, threads[2].state);
     try std.testing.expectEqual(@as(u64, 0), threads[2].wake_at_ns);
     try std.testing.expectEqual(Thread.State.Waiting, threads[3].state);
+}
+
+test "scheduler terminateServiceThreads and reapTerminatedServiceThreads wait for siblings" {
+    init(0);
+    threads[1] = .{ .rsp = 0, .id = 10, .sid = 7, .state = .Waiting };
+    threads[2] = .{ .rsp = 0, .id = 11, .sid = 7, .state = .Ready };
+    threads[3] = .{ .rsp = 0, .id = 12, .sid = 7, .state = .Running };
+    threads[4] = .{ .rsp = 0, .id = 20, .sid = 8, .state = .Ready };
+
+    terminateServiceThreads(7, 10);
+    try std.testing.expect(threads[1].terminated);
+    try std.testing.expect(threads[2].terminated);
+    try std.testing.expectEqual(Thread.State.Waiting, threads[2].state);
+    try std.testing.expect(threads[3].terminated);
+    try std.testing.expect(!threads[4].terminated);
+    try std.testing.expect(!send(11, 0x1234));
+    try std.testing.expect(!sendToService(7, 0x1234));
+
+    // Sibling thread 12 is still Running -> reap must refuse.
+    try std.testing.expect(!reapTerminatedServiceThreads(7));
+    try std.testing.expectEqual(Thread.State.Waiting, threads[1].state);
+
+    // Once all siblings are parked, reap clears all slots for sid=7 only.
+    threads[3].state = .Waiting;
+    try std.testing.expect(reapTerminatedServiceThreads(7));
+    try std.testing.expectEqual(Thread.State.Empty, threads[1].state);
+    try std.testing.expectEqual(Thread.State.Empty, threads[2].state);
+    try std.testing.expectEqual(Thread.State.Empty, threads[3].state);
+    try std.testing.expectEqual(Thread.State.Ready, threads[4].state);
 }

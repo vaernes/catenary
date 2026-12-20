@@ -1810,28 +1810,17 @@ fn cmdTop() void {
     const now = if (!builtin.is_test) arch.cpu.rdtsc() else 100_000_000;
     var sum: u64 = 0;
 
-    for (scheduler.threads) |*t| {
+    for (scheduler.threads, 0..) |*t, idx| {
         if (t.state == .Empty) continue;
-        var tsc = t.total_tsc;
-        if (t.state == .Running) {
-            if (now > scheduler.last_tsc_stamp) {
-                tsc += (now - scheduler.last_tsc_stamp);
-            }
-        }
-        sum += tsc;
+        sum += scheduler.runningTscForThread(idx, now);
     }
 
     if (sum == 0) sum = 1;
 
-    for (scheduler.threads) |*t| {
+    for (scheduler.threads, 0..) |*t, idx| {
         if (t.state == .Empty) continue;
 
-        var tsc = t.total_tsc;
-        if (t.state == .Running) {
-            if (now > scheduler.last_tsc_stamp) {
-                tsc += (now - scheduler.last_tsc_stamp);
-            }
-        }
+        const tsc = scheduler.runningTscForThread(idx, now);
 
         const pct = (tsc * 100) / sum;
 

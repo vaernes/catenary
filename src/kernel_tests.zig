@@ -8,6 +8,7 @@ test {
     _ = @import("ipc/identity.zig");
     _ = @import("ipc/dipc.zig");
     _ = @import("ipc/router.zig");
+    _ = @import("control/control_handler.zig");
     _ = @import("vmm/microvm_registry.zig");
     _ = @import("vmm/virtio_blk.zig");
     _ = @import("vmm/virtio_net.zig");
@@ -41,6 +42,8 @@ test {
     _ = @import("user/protocols/http_mgmt.zig");
     _ = @import("user/protocols/cluster_keys.zig");
     _ = @import("arch/x86_64/acpi.zig");
+    _ = @import("arch/x86_64/paging.zig");
+    _ = @import("arch/x86_64/smp.zig");
     _ = @import("arch/x86_64/user_access.zig");
     _ = @import("arch/x86_64/io_policy.zig");
     _ = @import("arch/x86_64/ioapic.zig");

@@ -148,29 +148,45 @@ pub fn verifyPageAuth(hhdm_offset: u64, page_phys: u64) bool {
     return std.crypto.timing_safe.eql([8]u8, u64le(hdr.auth_tag), u64le(expected));
 }
 
-pub fn allocPageMessage(hhdm_offset: u64, src: Address, dst: Address, payload: []const u8) AllocError!u64 {
-    if (payload.len > MAX_PAYLOAD) return error.PayloadTooLarge;
+pub const EmptyPageMessage = struct {
+    page_phys: u64,
+    payload: []u8,
+};
+
+pub fn allocEmptyPageMessage(hhdm_offset: u64, src: Address, dst: Address, payload_len: usize) AllocError!EmptyPageMessage {
+    if (payload_len > MAX_PAYLOAD) return error.PayloadTooLarge;
 
     const page_phys = pmm.allocPage() orelse return error.OutOfMemory;
-    errdefer pmm.freePage(page_phys);
-
     const page_virt = page_phys + hhdm_offset;
     const hdr: *PageHeader = @ptrFromInt(page_virt);
     hdr.* = .{
         .magic = WireMagic,
         .version = WireVersion,
         .header_len = @as(u16, @intCast(HEADER_SIZE)),
-        .payload_len = @as(u32, @intCast(payload.len)),
+        .payload_len = @as(u32, @intCast(payload_len)),
         .auth_tag = 0,
         .src = src,
         .dst = dst,
     };
-
     const payload_dst: [*]u8 = @ptrFromInt(page_virt + HEADER_SIZE);
-    @memcpy(payload_dst[0..payload.len], payload);
-    hdr.auth_tag = computeAuthTag(src, dst, payload);
+    return .{
+        .page_phys = page_phys,
+        .payload = payload_dst[0..payload_len],
+    };
+}
 
-    return page_phys;
+pub fn finalizePageMessage(hhdm_offset: u64, page_phys: u64) void {
+    const page_virt = page_phys + hhdm_offset;
+    const hdr: *PageHeader = @ptrFromInt(page_virt);
+    const payload_ptr: [*]const u8 = @ptrFromInt(page_virt + HEADER_SIZE);
+    hdr.auth_tag = computeAuthTag(hdr.src, hdr.dst, payload_ptr[0..@as(usize, hdr.payload_len)]);
+}
+
+pub fn allocPageMessage(hhdm_offset: u64, src: Address, dst: Address, payload: []const u8) AllocError!u64 {
+    const msg = try allocEmptyPageMessage(hhdm_offset, src, dst, payload.len);
+    @memcpy(msg.payload, payload);
+    finalizePageMessage(hhdm_offset, msg.page_phys);
+    return msg.page_phys;
 }
 
 pub fn headerFromPage(hhdm_offset: u64, page_phys: u64) *const PageHeader {

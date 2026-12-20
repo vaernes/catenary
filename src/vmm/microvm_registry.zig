@@ -223,6 +223,9 @@ pub const Instance = struct {
     ap_vcpu_started: [MAX_VCPUS]bool = @splat(false),
     ap_vcpu_halted: [MAX_VCPUS]bool = @splat(false),
     ap_vcpu_rip: [MAX_VCPUS]u64 = @splat(0),
+    /// Dedicated guarded VMX host exit stack per vCPU so time-sliced vCPUs
+    /// sharing a physical core never overwrite each other's suspended VM-exit frame.
+    vcpu_host_stack_region: [MAX_VCPUS]?pmm.GuardedRegion = @splat(null),
     ept_pml4_phys: ?u64 = null,
     /// Host-physical address of the guest-specific page pool.
     pool_phys: ?u64 = null,
@@ -263,6 +266,7 @@ pub const Instance = struct {
         self.ap_vcpu_started = @splat(false);
         self.ap_vcpu_halted = @splat(false);
         self.ap_vcpu_rip = @splat(0);
+        self.vcpu_host_stack_region = @splat(null);
         self.ept_pml4_phys = null;
         self.pool_phys = null;
         self.pool_used = 0;
@@ -497,6 +501,9 @@ fn canDeleteState(state: MicrovmState) bool {
 }
 
 fn canDeleteInstance(instance: *const Instance) bool {
+    for (0..MAX_VCPUS) |idx| {
+        if (instance.vcpu_host_stack_region[idx] != null) return false;
+    }
     for (1..MAX_VCPUS) |idx| {
         if (instance.ap_vmcs_phys[idx] != null or instance.ap_vmcs_active_cpu[idx] != null) return false;
     }

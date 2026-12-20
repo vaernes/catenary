@@ -9,6 +9,8 @@ const service_launch = @import("service_launch.zig");
 const service_bootstrap = @import("service_bootstrap.zig");
 const task_loader = @import("task_loader.zig");
 const trust = @import("../kernel/trust.zig");
+const arch = @import("../arch.zig");
+const smp = arch.smp;
 
 const main = @import("../main.zig");
 const kernel = @import("../main.zig");
@@ -281,6 +283,21 @@ pub fn superviseFaultedServices(hhdm_offset: u64, local_node: dipc.Ipv6Addr) usi
         if (slot.state != .faulted) continue;
         const ptr = entry.elf_ptr orelse continue;
         const elf_bytes = ptr[0..entry.elf_len];
+
+        // Wait until every sibling thread of the faulted service is parked and inactive
+        // before freeing DMA buffers, destroying its PML4, or spawning a replacement.
+        if (!scheduler.reapTerminatedServiceThreads(entry.sid)) continue;
+        smp.broadcastTlbShootdown(0);
+
+        var dma_pages: [16]u64 = @splat(0);
+        const dma_count = service_registry.drainDmaPages(entry.sid, &dma_pages);
+        for (dma_pages[0..dma_count]) |p| {
+            pmm.freePage(p);
+        }
+        const old_pml4 = service_registry.clearBoundAddressSpace(entry.sid);
+        if (old_pml4 != 0) {
+            task_loader.destroyUserAddressSpace(old_pml4, hhdm_offset);
+        }
 
         _ = service_registry.prepareRestart(entry.sid) orelse continue;
         const task = task_loader.loadElfIntoNewSpace(elf_bytes, hhdm_offset) catch continue;

@@ -113,12 +113,14 @@ pub fn service_trampoline_bridge() callconv(.c) void {
             cpu.hlt();
         }
     };
+    host_paging.applyGuardPages(hhdm_offset, region);
     const stack_top_virt = region.data_phys + @as(u64, region.n_pages) * 4096 + hhdm_offset;
 
     if (service_registry.getTaskBoundAddressSpace(sid)) |pml4_phys| {
         thread.user_pml4 = pml4_phys;
         cpu.writeCr3(pml4_phys);
     }
+    thread.kernel_int_stack_region = region;
     thread.kernel_int_stack_top = stack_top_virt;
     gdt.setKernelRsp0(stack_top_virt);
 
@@ -145,12 +147,14 @@ pub fn service_extra_thread_trampoline() callconv(.c) void {
             cpu.hlt();
         }
     };
+    host_paging.applyGuardPages(hhdm_offset, region);
     const stack_top_virt = region.data_phys + @as(u64, region.n_pages) * 4096 + hhdm_offset;
 
     if (service_registry.getTaskBoundAddressSpace(sid)) |pml4_phys| {
         thread.user_pml4 = pml4_phys;
         cpu.writeCr3(pml4_phys);
     }
+    thread.kernel_int_stack_region = region;
     thread.kernel_int_stack_top = stack_top_virt;
     gdt.setKernelRsp0(stack_top_virt);
 
@@ -193,6 +197,97 @@ fn pciCfgRead32(bus: u8, dev: u8, func: u8, off: u8) u32 {
     defer pciRelease();
     cpu.outl(0xcf8, 0x80000000 | (@as(u32, bus) << 16) | (@as(u32, dev) << 11) | (@as(u32, func) << 8) | (off & 0xfc));
     return cpu.inl(0xcfc);
+}
+
+fn pciCfgWrite32(bus: u8, dev: u8, func: u8, off: u8, val: u32) void {
+    const acpi_mod = @import("acpi.zig");
+    if (acpi_mod.ecamPhysAddr(bus, dev, func, off & 0xFC)) |ecam_phys| {
+        @as(*volatile u32, @ptrFromInt(ecam_phys + hhdm_offset)).* = val;
+        return;
+    }
+    pciAcquire();
+    defer pciRelease();
+    cpu.outl(0xcf8, 0x80000000 | (@as(u32, bus) << 16) | (@as(u32, dev) << 11) | (@as(u32, func) << 8) | (off & 0xfc));
+    cpu.outl(0xcfc, val);
+}
+
+fn pciCfgWrite16(bus: u8, dev: u8, func: u8, off: u8, val: u16) void {
+    const acpi_mod = @import("acpi.zig");
+    if (acpi_mod.ecamPhysAddr(bus, dev, func, off & 0xFE)) |ecam_phys| {
+        @as(*volatile u16, @ptrFromInt(ecam_phys + hhdm_offset)).* = val;
+        return;
+    }
+    pciAcquire();
+    defer pciRelease();
+    cpu.outl(0xcf8, 0x80000000 | (@as(u32, bus) << 16) | (@as(u32, dev) << 11) | (@as(u32, func) << 8) | (off & 0xfc));
+    cpu.outw(0xcfc + @as(u16, off & 2), val);
+}
+
+/// Probe the real base and size of all memory BARs on `(bus, dev, func)` with
+/// I/O and memory decoding temporarily disabled.
+fn probeDeviceMmioBars(bus: u8, dev: u8, func: u8) [io_policy.MAX_MMIO_BARS]io_policy.MmioBar {
+    var bars: [io_policy.MAX_MMIO_BARS]io_policy.MmioBar = @splat(.{});
+    const orig_cmd: u16 = @truncate(pciCfgRead32(bus, dev, func, 0x04));
+    pciCfgWrite16(bus, dev, func, 0x04, orig_cmd & ~@as(u16, 0x0003));
+    defer pciCfgWrite16(bus, dev, func, 0x04, orig_cmd);
+
+    var idx: usize = 0;
+    while (idx < io_policy.MAX_MMIO_BARS) {
+        const off: u8 = @intCast(0x10 + idx * 4);
+        const orig_lo = pciCfgRead32(bus, dev, func, off);
+        if ((orig_lo & 1) != 0) {
+            // I/O space BAR
+            idx += 1;
+            continue;
+        }
+        const bar_type = (orig_lo >> 1) & 0x3;
+        const is_64 = (bar_type == 2) and (idx + 1 < io_policy.MAX_MMIO_BARS);
+        const orig_hi: u32 = if (is_64) pciCfgRead32(bus, dev, func, off + 4) else 0;
+
+        pciCfgWrite32(bus, dev, func, off, 0xFFFF_FFFF);
+        const mask_lo = pciCfgRead32(bus, dev, func, off);
+        const mask_hi: u32 = if (is_64) blk: {
+            pciCfgWrite32(bus, dev, func, off + 4, 0xFFFF_FFFF);
+            break :blk pciCfgRead32(bus, dev, func, off + 4);
+        } else 0;
+
+        pciCfgWrite32(bus, dev, func, off, orig_lo);
+        if (is_64) {
+            pciCfgWrite32(bus, dev, func, off + 4, orig_hi);
+        }
+
+        if (is_64) {
+            const base = (@as(u64, orig_hi) << 32) | @as(u64, orig_lo & ~@as(u32, 0xF));
+            const mask = (@as(u64, mask_hi) << 32) | @as(u64, mask_lo & ~@as(u32, 0xF));
+            const size = if (mask == 0) 0 else (~mask) +% 1;
+            if (base != 0 and size != 0 and size <= (1 << 36) and base <= std.math.maxInt(u64) - size) {
+                bars[idx] = .{ .base = base, .size = size };
+            }
+            idx += 2;
+        } else {
+            const base: u64 = orig_lo & ~@as(u32, 0xF);
+            const mask32: u32 = mask_lo & ~@as(u32, 0xF);
+            const size: u64 = if (mask32 == 0) 0 else @as(u64, (~mask32) +% 1);
+            if (base != 0 and size != 0 and base <= std.math.maxInt(u64) - size) {
+                bars[idx] = .{ .base = base, .size = size };
+            }
+            idx += 1;
+        }
+    }
+    return bars;
+}
+
+fn mmioRangeAllowedForService(sid: u32, phys: u64, len: u64) bool {
+    pciAcquire();
+    defer pciRelease();
+    return pci_claims.mmioRangeAllowed(sid, phys, len);
+}
+
+pub fn releasePciClaimsForService(sid: u32) void {
+    pciAcquire();
+    pci_claims.releaseService(sid);
+    pciRelease();
+    @import("vtd.zig").detachService(sid);
 }
 
 fn serviceClass(kind: service_bootstrap.ServiceKind) ?u8 {
@@ -314,10 +409,27 @@ pub export fn userModeGpBridge(error_code: u64, rip: u64, cs: u64, flags: u64, r
     scheduler.schedule();
 }
 
+pub export fn userModeBadSysretBridge(bad_rip: u64) callconv(.c) noreturn {
+    clearSmapAccessIfActive();
+    serialWrite("\n[SECURITY] non-canonical or kernel sysret RIP=0x");
+    printHex(bad_rip);
+    serialWrite("\n");
+    const t = scheduler.get_current_thread();
+    reclaimFaultedServiceResources(t.sid, 0x0D, bad_rip);
+    t.terminated = true;
+    t.state = .Waiting;
+    while (true) {
+        scheduler.schedule();
+        cpu.pause();
+    }
+}
+
 fn reclaimFaultedServiceResources(sid: u32, fault_code: u64, fault_addr: u64) void {
     if (sid == 0) return;
     _ = service_registry.markFaulted(sid, fault_code, fault_addr);
+    scheduler.terminateServiceThreads(sid, scheduler.get_current_thread().id);
     @import("irq_broker.zig").releaseAllForService(sid);
+    releasePciClaimsForService(sid);
     const recv_phys = service_registry.clearRecvPage(sid);
     if (recv_phys != 0) {
         pmm.freePage(recv_phys);
@@ -588,12 +700,20 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             var displaced_va: [16]u64 = @splat(0);
             var n_displaced: usize = 0;
             var idx5: u32 = 0;
+            const vtd_mod = @import("vtd.zig");
             while (idx5 < num5) : (idx5 += 1) {
                 const dma_va: u64 = 0x0000_7D00_0000_0000 + (@as(u64, slot5 + idx5)) * pmm.PAGE_SIZE;
                 host_paging.unmapUserPage(hhdm_offset, pml4_5, dma_va) catch {};
                 const dma_flags: u64 = task_loader.USER_DATA_PAGE_FLAGS | (1 << 3) | (1 << 4);
                 const page_phys = phys5 + @as(u64, idx5) * pmm.PAGE_SIZE;
+                if (!vtd_mod.mapServiceDmaPage(sid5, page_phys, true)) {
+                    serialWrite("dma_alloc: VT-d DMA map failed\n");
+                    var rest: u32 = idx5;
+                    while (rest < num5) : (rest += 1) pmm.freePage(phys5 + @as(u64, rest) * pmm.PAGE_SIZE);
+                    break;
+                }
                 task_loader.mapPageInAddressSpace(pml4_5, hhdm_offset, dma_va, page_phys, dma_flags) catch {
+                    vtd_mod.unmapServiceDmaPage(sid5, page_phys);
                     serialWrite("dma_alloc: failed to map DMA window\n");
                     // Frames not yet handed to the service go straight back.
                     var rest: u32 = idx5;
@@ -610,7 +730,10 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             const mapped_all = idx5 == num5;
             cpu.writeCr3(pml4_5);
             for (displaced_va[0..n_displaced]) |va| smp.broadcastTlbShootdown(va);
-            for (displaced[0..n_displaced]) |old| pmm.freePage(old);
+            for (displaced[0..n_displaced]) |old| {
+                vtd_mod.unmapServiceDmaPage(sid5, old);
+                pmm.freePage(old);
+            }
             if (!mapped_all) return 0;
             {
                 userSerialAcquire();
@@ -751,10 +874,18 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             if (num7 == 0 or num7 > 256) return 0;
             const total_bytes = @as(u64, num7) * pmm.PAGE_SIZE;
             if (phys7 < 0x10_0000 or phys7 > std.math.maxInt(u64) - total_bytes) return 0;
-            // Reject any mapping that overlaps host RAM (usable, reclaimable, NVS, kernel image).
-            // Uses the recorded memory map, so BARs in the PCI hole below 4 GiB stay mappable.
+            // Reject any mapping that overlaps host RAM or host-reserved MMIO (LAPIC, IOAPIC,
+            // HPET, VT-d DRHDs, MCFG ECAM), or lies outside a PCI BAR claimed by this service.
             if (pmm.rangeOverlapsHostRam(phys7, total_bytes)) {
                 serialWrite("[SECURITY] SYS_MAP_MMIO denied: target overlaps host RAM\n");
+                return 0;
+            }
+            if (io_policy.isHostReservedMmio(phys7, total_bytes, @import("acpi.zig").getTopology())) {
+                serialWrite("[SECURITY] SYS_MAP_MMIO denied: target overlaps host-reserved MMIO\n");
+                return 0;
+            }
+            if (!mmioRangeAllowedForService(sid7, phys7, total_bytes)) {
+                serialWrite("[SECURITY] SYS_MAP_MMIO denied: target outside claimed device BARs\n");
                 return 0;
             }
             const IO_VA: u64 = 0x0000_7E00_0000_0000;
@@ -762,13 +893,24 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             const io_flags: u64 = task_loader.USER_DATA_PAGE_FLAGS | (1 << 3) | (1 << 4);
             var idx7: u32 = 0;
             while (idx7 < num7) : (idx7 += 1) {
+                const io_va = IO_VA + @as(u64, idx7) * pmm.PAGE_SIZE;
+                host_paging.unmapUserPage(hhdm_offset, pml4_7, io_va) catch {};
                 task_loader.mapPageInAddressSpace(
                     pml4_7,
                     hhdm_offset,
-                    IO_VA + @as(u64, idx7) * pmm.PAGE_SIZE,
+                    io_va,
                     phys7 + @as(u64, idx7) * pmm.PAGE_SIZE,
                     io_flags,
                 ) catch return 0;
+            }
+            cpu.writeCr3(pml4_7);
+            if (num7 <= 16) {
+                var s7: u32 = 0;
+                while (s7 < num7) : (s7 += 1) {
+                    smp.broadcastTlbShootdown(IO_VA + @as(u64, s7) * pmm.PAGE_SIZE);
+                }
+            } else {
+                smp.broadcastTlbShootdown(0);
             }
             return IO_VA;
         },
@@ -832,6 +974,7 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
             };
             service_registry.setRecvPage(sid17, page17);
             cpu.writeCr3(pml4_17);
+            smp.broadcastTlbShootdown(RECV_VA);
             return RECV_VA;
         },
         // op=18: SYS_FB_DRAW_COLORED — draw text at (col, row) with explicit fg/bg colors.
@@ -922,10 +1065,26 @@ pub export fn userModeSyscallBridge(op: u64, arg0: u64, arg1: u64, rip: u64, tok
                 }
                 const cur_cmd: u16 = @truncate(pciCfgRead32(bus, dev, func, 0x04));
                 val = io_policy.mergeCommand(cur_cmd, val);
+                const bdf = io_policy.ClaimTable.pack(bus, dev, func);
                 pciAcquire();
-                const claimed = pci_claims.add(sid, io_policy.ClaimTable.pack(bus, dev, func));
+                const already_claimed = pci_claims.has(sid, bdf);
                 pciRelease();
-                if (!claimed) return 0xFFFFFFFF;
+                if (!already_claimed) {
+                    const bars = probeDeviceMmioBars(bus, dev, func);
+                    var existing_dma: [16]u64 = @splat(0);
+                    const dma_count = service_registry.getDmaPages(sid, &existing_dma);
+                    if (!@import("vtd.zig").attachServiceDevice(sid, bdf, existing_dma[0..dma_count])) {
+                        serialWrite("[SECURITY] SYS_PCI_WRITE_CONFIG denied: VT-d domain attach failed\n");
+                        return 0xFFFFFFFF;
+                    }
+                    pciAcquire();
+                    const claimed = pci_claims.addWithBars(sid, bdf, bars);
+                    pciRelease();
+                    if (!claimed) {
+                        @import("vtd.zig").detachService(sid);
+                        return 0xFFFFFFFF;
+                    }
+                }
             }
 
             // Prefer PCIe ECAM MMIO (discovered via ACPI MCFG) when available; fall back to 0xCF8/0xCFC.
@@ -1385,8 +1544,6 @@ pub export fn syscallIsr() callconv(.naked) void {
         \\movw $0x23, %cx
         \\movw %cx, %ds
         \\movw %cx, %es
-        \\movw %cx, %fs
-        \\movw %cx, %gs
         \\popq %rcx
         \\
         \\iretq
@@ -1430,6 +1587,13 @@ pub export fn fastSyscallEntry() callconv(.naked) void {
         \\movq %rbp, %rsp
         \\popq %rbp
         \\
+        \\movq $~0x37100, %r10
+        \\andq %r10, 96(%rsp)
+        \\movq 104(%rsp), %r10
+        \\shrq $47, %r10
+        \\testq %r10, %r10
+        \\jnz 1f
+        \\
         \\popq %r10
         \\popq %r9
         \\popq %r8
@@ -1447,5 +1611,9 @@ pub export fn fastSyscallEntry() callconv(.naked) void {
         \\cli
         \\popq %rsp
         \\sysretq
+        \\1:
+        \\movq 104(%rsp), %rdi
+        \\andq $-16, %rsp
+        \\callq userModeBadSysretBridge
     );
 }

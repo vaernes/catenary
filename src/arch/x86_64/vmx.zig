@@ -807,7 +807,7 @@ pub var current_instance_id: ?u32 = null;
 
 var vmx_hhdm_offset: u64 = 0;
 var vmx_host_cr3: u64 = 0;
-const HOST_STACK_PAGES: u64 = 4;
+const HOST_STACK_PAGES: u64 = 8; // 32 KiB guarded host exit stack per vCPU
 var vmexit_count: usize = 0;
 pub var per_cpu_vmx_start_tsc: [smp.MAX_CPUS]u64 = @splat(0);
 pub var vmx_start_tsc: u64 = 0;
@@ -1245,6 +1245,23 @@ pub fn setCurrentInstanceId(vmid: ?u32) void {
     current_instance_id = vmid;
 }
 
+const paging = @import("paging.zig");
+pub fn ensureHostStackForVcpu(inst: *microvm_registry.Instance, vcpu_idx: u32) VmxError!u64 {
+    if (vcpu_idx >= microvm_registry.MAX_VCPUS) return error.Unsupported;
+    if (inst.vcpu_host_stack_region[vcpu_idx]) |reg| {
+        return reg.data_phys;
+    }
+    const region = pmm.allocGuardedRegion(@intCast(HOST_STACK_PAGES)) orelse return error.OutOfMemory;
+    if (!@import("builtin").is_test) {
+        paging.applyGuardPages(vmx_hhdm_offset, region);
+    }
+    inst.vcpu_host_stack_region[vcpu_idx] = region;
+    if (vcpu_idx == 0 and vmx_host_stack_phys == null) {
+        vmx_host_stack_phys = region.data_phys;
+    }
+    return region.data_phys;
+}
+
 pub fn ensureHostStackForCpu(cpu_id: usize) VmxError!u64 {
     const id = if (cpu_id < smp.MAX_CPUS) cpu_id else 0;
     if (per_cpu_host_stack[id] == null) {
@@ -1546,7 +1563,16 @@ pub fn stageGuestForInstance(inst: *microvm_registry.Instance) VmxError!void {
     gdt_entries[2] = 0x00af9a000000ffff; // __BOOT_CS selector 0x10
     gdt_entries[3] = 0x00af92000000ffff; // __BOOT_DS selector 0x18
 
-    // Parse guest image (either from instance buffer or embedded kernel blob)
+    // Parse guest image (either from kernel-approved instance buffer or embedded kernel blob)
+    const control_handler = @import("../../control/control_handler.zig");
+    if (!control_handler.isApprovedGuestImageSpan(inst.kernel_phys, inst.kernel_size) or
+        !control_handler.isApprovedGuestImageSpan(inst.initramfs_phys, inst.initramfs_size))
+    {
+        serialWrite("VMX: rejected unapproved guest image span for VM ");
+        printDec(inst.instance_id);
+        serialWrite("\n");
+        return error.GuestImageInvalid;
+    }
     const image_slice: []const u8 = if (inst.kernel_phys != 0 and inst.kernel_size != 0)
         @as([*]const u8, @ptrFromInt(inst.kernel_phys + vmx_hhdm_offset))[0..inst.kernel_size]
     else
@@ -1974,10 +2000,7 @@ fn loadControlFields(vmx_basic: u64, instance: *microvm_registry.Instance) VmxEr
     const entry_msr = if (use_true) IA32_VMX_TRUE_ENTRY_CTLS else IA32_VMX_ENTRY_CTLS;
     const proc2_msr = if (use_true) IA32_VMX_TRUE_PROCBASED_CTLS2 else IA32_VMX_PROCBASED_CTLS2;
 
-    const pin_requested: u32 = if (preferLinuxEntry())
-        PIN_BASED_PREEMPTION_TIMER | PIN_BASED_EXTERNAL_INTERRUPT_EXITING
-    else
-        0;
+    const pin_requested: u32 = PIN_BASED_PREEMPTION_TIMER | PIN_BASED_EXTERNAL_INTERRUPT_EXITING;
     const pin_based = adjustVmxControls(pin_msr, pin_requested);
     const proc_based_requested = PRIMARY_CTL_HLT_EXITING | PRIMARY_CTL_IO_EXITING | PRIMARY_CTL_MSR_EXITING |
         (if (VMX_USE_EPT) PRIMARY_CTL_SECONDARY else 0);
@@ -1987,8 +2010,7 @@ fn loadControlFields(vmx_basic: u64, instance: *microvm_registry.Instance) VmxEr
     else
         adjustVmxControls(proc2_msr, 0);
 
-    const vmexit_requested = EXIT_CTL_HOST_IA32E | EXIT_CTL_SAVE_PAT | EXIT_CTL_LOAD_PAT | EXIT_CTL_SAVE_EFER | EXIT_CTL_LOAD_EFER |
-        (if (preferLinuxEntry()) EXIT_CTL_ACK_INTERRUPT else 0);
+    const vmexit_requested = EXIT_CTL_HOST_IA32E | EXIT_CTL_SAVE_PAT | EXIT_CTL_LOAD_PAT | EXIT_CTL_SAVE_EFER | EXIT_CTL_LOAD_EFER | EXIT_CTL_ACK_INTERRUPT;
     const vmexit = adjustVmxControls(exit_msr, vmexit_requested);
     const vmentry_requested = ENTRY_CTL_IA32E_GUEST | ENTRY_CTL_LOAD_PAT | ENTRY_CTL_LOAD_EFER;
     const vmentry = adjustVmxControls(entry_msr, vmentry_requested);
@@ -2011,16 +2033,15 @@ fn loadControlFields(vmx_basic: u64, instance: *microvm_registry.Instance) VmxEr
         try vmwriteChecked(VMCS_CTRL_EPT_POINTER, eptp);
     }
 
-    if (preferLinuxEntry() and (pin_based & PIN_BASED_PREEMPTION_TIMER) != 0) {
+    if ((pin_based & PIN_BASED_PREEMPTION_TIMER) != 0) {
         try vmwriteChecked(VMCS_VMX_PREEMPTION_TIMER_VALUE, PREEMPTION_TIMER_INITIAL);
         preemption_timer_active = true;
     }
 }
 
-fn loadHostStateForCore(core_id: usize) VmxError!void {
+fn loadHostStateForVcpu(core_id: usize, host_stack_phys: u64) VmxError!void {
     serialWrite("VMX: host H0\n");
-    const stack_phys = try ensureHostStackForCpu(core_id);
-    const stack_top = stack_phys + vmx_hhdm_offset + (HOST_STACK_PAGES * pmm.PAGE_SIZE);
+    const stack_top = host_stack_phys + vmx_hhdm_offset + (HOST_STACK_PAGES * pmm.PAGE_SIZE);
     const host_rsp = (stack_top & ~@as(u64, 0xF)) - 8;
 
     var local_gdtr: cpu.DescriptorTablePointer = .{ .limit = 0, .base = 0 };
@@ -2051,6 +2072,11 @@ fn loadHostStateForCore(core_id: usize) VmxError!void {
     try vmwriteChecked(VMCS_HOST_IA32_PAT, cpu.rdmsr(IA32_PAT));
     try vmwriteChecked(VMCS_HOST_IA32_EFER, cpu.rdmsr(IA32_EFER));
     serialWrite("VMX: host H1\n");
+}
+
+fn loadHostStateForCore(core_id: usize) VmxError!void {
+    const stack_phys = try ensureHostStackForCpu(core_id);
+    return loadHostStateForVcpu(core_id, stack_phys);
 }
 
 fn loadHostState() VmxError!void {
@@ -3837,6 +3863,7 @@ fn yieldToHostScheduler(vmid: ?u32, cur_vcpu: u32) void {
 
 pub export fn catenary_vmx_vmexit_bridge(regs: *GuestRegs) u8 {
     const tsc_end = cpu.rdtsc();
+    smp.servicePendingTlbShootdown();
     const core_id = smp.getCurrentCpuId();
     const active_vmid = if (core_id < smp.MAX_CPUS) current_instance_per_cpu[core_id] else current_instance_id;
     const start_tsc = if (core_id < smp.MAX_CPUS) per_cpu_vmx_start_tsc[core_id] else vmx_start_tsc;
@@ -4325,7 +4352,7 @@ pub fn setupVmcs(instance: *microvm_registry.Instance, core_id: usize) !void {
     const basic = cpu.rdmsr(IA32_VMX_BASIC);
     const revision_id: u32 = @as(u32, @truncate(basic & 0x7FFF_FFFF));
 
-    _ = try ensureHostStackForCpu(core_id);
+    const host_stack_phys = try ensureHostStackForVcpu(instance, 0);
 
     if (instance.ept_pml4_phys == null) {
         instance.ept_pml4_phys = pmm.allocPage() orelse return error.OutOfMemory;
@@ -4345,7 +4372,7 @@ pub fn setupVmcs(instance: *microvm_registry.Instance, core_id: usize) !void {
     }
 
     try loadControlFields(basic, instance);
-    try loadHostStateForCore(core_id);
+    try loadHostStateForVcpu(core_id, host_stack_phys);
     const launch_state: *const GuestLaunchState = if (instance.instance_id < per_instance_launch_state.len and per_instance_launch_state[instance.instance_id].guest_rip != 0)
         &per_instance_launch_state[instance.instance_id]
     else
@@ -4381,7 +4408,7 @@ pub fn setupApVmcs(instance: *microvm_registry.Instance, vcpu_idx: u32, core_id:
     const basic = cpu.rdmsr(IA32_VMX_BASIC);
     const revision_id: u32 = @as(u32, @truncate(basic & 0x7FFF_FFFF));
 
-    _ = try ensureHostStackForCpu(core_id);
+    const ap_host_stack_phys = try ensureHostStackForVcpu(instance, vcpu_idx);
     if (instance.ept_pml4_phys == null) return error.Unsupported;
 
     _ = try ensureRegion(&instance.ap_vmcs_phys[vcpu_idx], vmx_hhdm_offset, revision_id);
@@ -4396,7 +4423,7 @@ pub fn setupApVmcs(instance: *microvm_registry.Instance, vcpu_idx: u32, core_id:
     current_vcpu_per_cpu[core_id] = vcpu_idx;
 
     try loadControlFields(basic, instance);
-    try loadHostStateForCore(core_id);
+    try loadHostStateForVcpu(core_id, ap_host_stack_phys);
     const base_state: *const GuestLaunchState = if (instance.instance_id < per_instance_launch_state.len and per_instance_launch_state[instance.instance_id].guest_rip != 0)
         &per_instance_launch_state[instance.instance_id]
     else
@@ -4675,6 +4702,16 @@ pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
     if (!@import("builtin").is_test) {
         const scheduler = @import("../../kernel/scheduler.zig");
         if (!scheduler.reclaimVmxThreadForVm(instance.instance_id)) return false;
+    }
+
+    for (0..microvm_registry.MAX_VCPUS) |v_i| {
+        if (instance.vcpu_host_stack_region[v_i]) |reg| {
+            if (!@import("builtin").is_test) {
+                paging.unapplyGuardPages(vmx_hhdm_offset, reg);
+            }
+            pmm.freeGuardedRegion(reg);
+            instance.vcpu_host_stack_region[v_i] = null;
+        }
     }
 
     microvm_bridge.dropForVm(instance.instance_id);

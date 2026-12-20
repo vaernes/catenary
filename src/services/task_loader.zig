@@ -162,3 +162,61 @@ pub fn loadElfIntoNewSpace(elf_bytes: []const u8, hhdm_offset: u64) LoadError!Lo
 
     return .{ .cr3 = pml4_phys, .entry = loaded.entry, .stack_top = stack_top_vaddr };
 }
+
+fn isNonOwnedUserWindowVa(va: u64) bool {
+    // DMA (0x7D00_0000_0000..+64KiB), MMIO (0x7E00_0000_0000..+1MiB), and DIPC recv
+    // (0x7F00_0000_0000..+4KiB) frames are reclaimed separately by their owners.
+    if (va >= 0x0000_7D00_0000_0000 and va < 0x0000_7D00_0001_0000) return true;
+    if (va >= 0x0000_7E00_0000_0000 and va < 0x0000_7E00_0010_0000) return true;
+    if (va >= 0x0000_7F00_0000_0000 and va < 0x0000_7F00_0000_1000) return true;
+    return false;
+}
+
+/// Reclaim all lower-half user RAM leaf frames and page-table pages belonging to
+/// a dead Ring-3 service address space. Never touches higher-half entries 256..511.
+pub fn destroyUserAddressSpace(pml4_phys: u64, hhdm_offset: u64) void {
+    if (pml4_phys == 0 or (pml4_phys & (PAGE_SIZE - 1)) != 0) return;
+    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    const LARGE_BIT: u64 = 1 << 7;
+    const pml4: [*]u64 = @ptrFromInt(pml4_phys + hhdm_offset);
+
+    for (0..256) |idx4| {
+        const pml4e = pml4[idx4];
+        if ((pml4e & ENTRY_PRESENT) == 0) continue;
+        const pdpt_phys = pml4e & ADDR_MASK;
+        const pdpt: [*]u64 = @ptrFromInt(pdpt_phys + hhdm_offset);
+
+        for (0..512) |idx3| {
+            const pdpte = pdpt[idx3];
+            if ((pdpte & ENTRY_PRESENT) == 0 or (pdpte & LARGE_BIT) != 0) continue;
+            const pd_phys = pdpte & ADDR_MASK;
+            const pd: [*]u64 = @ptrFromInt(pd_phys + hhdm_offset);
+
+            for (0..512) |idx2| {
+                const pde = pd[idx2];
+                if ((pde & ENTRY_PRESENT) == 0 or (pde & LARGE_BIT) != 0) continue;
+                const pt_phys = pde & ADDR_MASK;
+                const pt: [*]u64 = @ptrFromInt(pt_phys + hhdm_offset);
+
+                for (0..512) |idx1| {
+                    const pte = pt[idx1];
+                    if ((pte & ENTRY_PRESENT) == 0) continue;
+                    const va = (@as(u64, idx4) << 39) | (@as(u64, idx3) << 30) | (@as(u64, idx2) << 21) | (@as(u64, idx1) << 12);
+                    const frame = pte & ADDR_MASK;
+                    if (!isNonOwnedUserWindowVa(va) and pmm.isManagedRam(frame)) {
+                        pmm.freePage(frame);
+                    }
+                    pt[idx1] = 0;
+                }
+                pmm.freePage(pt_phys);
+                pd[idx2] = 0;
+            }
+            pmm.freePage(pd_phys);
+            pdpt[idx3] = 0;
+        }
+        pmm.freePage(pdpt_phys);
+        pml4[idx4] = 0;
+    }
+
+    pmm.freePage(pml4_phys);
+}

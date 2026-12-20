@@ -312,6 +312,10 @@ pub fn prepareRestart(service_id: u32) ?u64 {
     slot.inflight_dipc_pages = 0;
     slot.receive_page_phys = 0;
     slot.pending_recv_pages = @splat(0);
+    slot.dma_pages = @splat(0);
+    slot.pml4_phys = 0;
+    slot.bootstrap_page_phys = 0;
+    slot.heap_next_va = 0x0000_6000_0000_0000;
     slot.state = .reserved;
     return rotateCapability(service_id);
 }
@@ -439,6 +443,41 @@ pub fn reserveHeapRange(service_id: u32, num_pages: u32) ?u64 {
     const base = slot.heap_next_va;
     slot.heap_next_va += bytes;
     return base;
+}
+
+/// Copy all non-zero DMA physical pages owned by `service_id` without clearing them.
+pub fn getDmaPages(service_id: u32, out: *[16]u64) usize {
+    const slot = findMutable(service_id) orelse return 0;
+    var count: usize = 0;
+    for (slot.dma_pages) |p| {
+        if (p != 0) {
+            out[count] = p;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Drain and clear all DMA physical pages owned by `service_id` (used on fault teardown).
+pub fn drainDmaPages(service_id: u32, out: *[16]u64) usize {
+    const slot = findMutable(service_id) orelse return 0;
+    var count: usize = 0;
+    for (&slot.dma_pages) |*p| {
+        if (p.* != 0) {
+            out[count] = p.*;
+            p.* = 0;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Clear and return the bound user PML4 physical address for `service_id`.
+pub fn clearBoundAddressSpace(service_id: u32) u64 {
+    const slot = findMutable(service_id) orelse return 0;
+    const old = slot.pml4_phys;
+    slot.pml4_phys = 0;
+    return old;
 }
 
 /// Drain all pending delivered receive pages for `service_id` (used on fault/exit cleanup).

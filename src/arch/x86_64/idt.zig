@@ -126,6 +126,26 @@ fn dbIsr() callconv(.naked) void {
     );
 }
 
+fn nmiIsr() callconv(.naked) void {
+    asm volatile (
+        \\movq 0(%rsp), %rdx
+        \\movq $0, %rsi
+        \\movq $0, %rcx
+        \\movb $2, %dil
+        \\callq catenary_fatalTrap
+    );
+}
+
+fn mcIsr() callconv(.naked) void {
+    asm volatile (
+        \\movq 0(%rsp), %rdx
+        \\movq $0, %rsi
+        \\movq $0, %rcx
+        \\movb $18, %dil
+        \\callq catenary_fatalTrap
+    );
+}
+
 fn bpIsr() callconv(.naked) void {
     asm volatile (
         \\movq 0(%rsp), %rsi
@@ -189,13 +209,15 @@ pub fn init() void {
         setGate(@as(u8, @intCast(i)), ignoreIsr, 0x8E);
     }
 
-    setGateWithIst(8, dfIsr, 0x8E, 1); // Double Fault — IST1 for dedicated stack
+    setGateWithIst(8, dfIsr, 0x8E, 1); // Double Fault — IST1
     setGate(0, deIsr, 0x8E);
-    setGate(1, dbIsr, 0x8E);
+    setGateWithIst(1, dbIsr, 0x8E, 3); // Debug — IST3
+    setGateWithIst(2, nmiIsr, 0x8E, 2); // NMI — IST2
     setGate(3, user_mode.breakpointIsr, 0xEE);
     setGate(6, udIsr, 0x8E);
     setGate(13, user_mode.gpIsr, 0xEE);
     setGate(14, user_mode.pfIsr, 0xEE);
+    setGateWithIst(18, mcIsr, 0x8E, 4); // Machine Check — IST4
     setGate(0x80, user_mode.syscallIsr, 0xEE);
     setGate(0x20, timer.timerInterrupt, 0x8E);
     setGate(0x21, keyboard.keyboardInterrupt, 0x8E);

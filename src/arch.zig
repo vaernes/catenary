@@ -28,10 +28,13 @@ pub const idt = switch (builtin.cpu.arch) {
 pub const paging = switch (builtin.cpu.arch) {
     .x86_64 => @import("arch/x86_64/paging.zig"),
     else => struct {
+        const pmm = @import("kernel/pmm.zig");
         pub fn initKasrl(_: u64) void {}
         pub fn isCanonical(_: u64) bool {
             return true;
         }
+        pub fn applyGuardPages(_: u64, _: pmm.GuardedRegion) void {}
+        pub fn unapplyGuardPages(_: u64, _: pmm.GuardedRegion) void {}
     },
 };
 
@@ -53,6 +56,7 @@ pub const smp = switch (builtin.cpu.arch) {
         }
         pub fn serialAcquire() void {}
         pub fn serialRelease() void {}
+        pub fn servicePendingTlbShootdown() void {}
     },
 };
 
