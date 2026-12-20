@@ -21,7 +21,7 @@
 
 A **catenary** is the curve a cable forms under its own weight. **Catenary OS** is an experimental bare-metal operating system and Type-1 hypervisor built from scratch in freestanding Zig (`0.17.1`). It avoids a monolithic kernel and in-kernel POSIX compatibility, isolating device drivers, networking, storage, consensus, and the operator UI into Ring-3 services while running guest Linux MicroVMs directly on Intel VT-x/EPT.
 
-> **Scope & Honesty Note:** Catenary OS is an experimental hobby/research OS validated in **QEMU with KVM/nested-VMX**. Physical-host acceptance, physical power-loss durability, full OVMF/Windows 11 installations, real OCI image unpacking, hardware VT-d IOMMU confinement, and L0 nested KVM remain future work. See [PROJECT.md](PROJECT.md) and [CONSTITUTION.md](CONSTITUTION.md) for full boundaries.
+> **Scope & Honesty Note:** Catenary OS is an experimental hobby/research OS with historical **QEMU with KVM/nested-VMX** results. Physical-host acceptance, physical power-loss durability, full OVMF/Windows 11 guest installations, complete VM snapshots, real OCI image unpacking, hardware VT-d IOMMU confinement, and L0 nested KVM remain future work. `vm-snapshot` and `vm-restore` reject requests until complete capture and recovery are implemented. See [PROJECT.md](PROJECT.md) and [CONSTITUTION.md](CONSTITUTION.md) for full boundaries.
 
 ---
 
@@ -41,7 +41,7 @@ All 8 services are statically linked freestanding ELFs verified at boot against 
 | Daemon | Endpoint | Responsibilities |
 |--------|:--------:|------------------|
 | **`netd`** | 1 | `virtio-net` & Intel `e1000` drivers, IPv6/NDP, IPv4/ARP, TCP stack, dual-stack default-deny vSwitch, directional ChaCha20-Poly1305 guest overlay & IPv6 `FragmentGuard` |
-| **`storaged`** | 4 | NVMe PCIe driver (`CAP.DSTRD` doorbells, `CID` checks, `sfence`), per-VM LBA extents, FUA+flush, real sector-copy snapshots/restore, AEAD Span-Weave staging/repair/audit |
+| **`storaged`** | 4 | NVMe PCIe driver (`CAP.DSTRD` doorbells, `CID` checks, `sfence`), per-VM LBA extents, FUA+flush, experimental sector-copy operations and Span-Weave staging/repair/audit |
 | **`dashd`** | 5 | Telemetry aggregation and command dispatch |
 | **`containerd`** | 6 | Checksummed write-ahead partition metadata journal & NVMe recovery workflow (full OCI image unpack is future work) |
 | **`clusterd`** | 7 | Mutual enrollment, HMAC-SHA256 authenticated Raft §5.4.1 consensus & RSM log replication, fencing epochs, Span-Weave coordination, HTTP/1.1 + ChaCha20-Poly1305 `/api/encrypted` management API (port 8080) |
@@ -51,10 +51,10 @@ All 8 services are statically linked freestanding ELFs verified at boot against 
 
 ---
 
-## Verified Capabilities (Milestones 0–4)
+## Historical QEMU and Build Results
 
-- **Hardened Core & CI:** 212/212 host unit tests (`zig build test-kernel`), `x86_64` + `aarch64` build parity, `-Dproduction=true` fail-closed guards, and GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
-- **Single-Node QEMU/KVM:** SMP boot (`ACPI-MADT` + `IOAPIC`), concurrent Linux MicroVMs with live console switching (`phase9`), dual-stack default-deny vSwitch + anti-spoofing + per-VM NVMe extents + teardown (`phase10`), real NVMe disk snapshot/restore (`phase12`), IPv4 HTTP + encrypted `/api/encrypted` API (`phase28`), Intel `e1000` NIC (`phase31-e1000`), and zero-ISO OVMF UEFI NVMe boot (`phase31-nvme`).
+- **Hardened Core & CI:** Host unit tests (`zig build test-kernel`), `x86_64` + `aarch64` builds, `-Dproduction=true` guards, and GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)). The test runner reports the current count.
+- **Single-Node QEMU/KVM:** Reported smoke runs include SMP boot (`ACPI-MADT` + `IOAPIC`), concurrent Linux MicroVMs with live console switching (`phase9`), local vSwitch and per-VM extents (`phase10`), IPv4 HTTP (`phase28`), Intel `e1000` (`phase31-e1000`), and OVMF host boot from NVMe (`phase31-nvme`). The old `phase12` readback did not demonstrate snapshot restoration; that profile now checks fail-closed rejection instead.
 - **Multi-Node Clusters:** Live 2-node cluster (`./test_qemu_cluster.sh`) and live 3-node failover cluster (`./test_qemu_cluster_3node.sh`) exercising mutual enrollment, HMAC-authenticated Raft elections & RSM commits, directional ChaCha20-Poly1305 overlay AEAD, leader-kill failover + stale-leader fencing + AEAD Span-Weave repair, and 1-of-3 minority self-fencing.
 
 ---
@@ -74,7 +74,7 @@ All 8 services are statically linked freestanding ELFs verified at boot against 
 # Build x86_64 kernel and all 8 Ring-3 service ELFs
 zig build --summary all
 
-# Run all 212 kernel, VMM, ACPI/IOAPIC, and protocol unit tests
+# Run kernel, VMM, ACPI/IOAPIC, and protocol unit tests
 zig build test-kernel --summary all
 
 # Verify AArch64 cross-architecture build parity
@@ -99,7 +99,7 @@ SMOKE_PROFILE=vmx-linux-services ./test_qemu.sh
 # Dual-MicroVM SMP, vSwitch firewall/anti-spoofing, per-VM NVMe extents & teardown
 SMOKE_PROFILE=phase10 ./test_qemu.sh
 
-# Real NVMe per-VM disk snapshot & restore
+# Check that incomplete VM snapshot and restore requests fail closed
 SMOKE_PROFILE=phase12 ./test_qemu.sh
 
 # Host-accessible IPv4 HTTP & ChaCha20-Poly1305 /api/encrypted API (virtio-net / e1000)
@@ -118,15 +118,12 @@ SMOKE_PROFILE=phase31-e1000 ./test_qemu.sh
 ## Documentation
 
 - [CONSTITUTION.md](CONSTITUTION.md) — Architectural principles and independence policy
-- [PROJECT.md](PROJECT.md) — Milestone status, verified scope, and interface contracts
+- [PROJECT.md](PROJECT.md) — The single project plan: milestones, subsystem designs, and acceptance criteria
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines
 - [docs/architecture.md](docs/architecture.md) — Exokernel and Ring-3 service boundaries
 - [docs/SETUP.md](docs/SETUP.md) — Environment and guest asset setup
-- [docs/DIPC_OWNERSHIP.md](docs/DIPC_OWNERSHIP.md) — DIPC page ownership and planned grant contracts
-- [docs/VIRTUALIZATION_PLAN.md](docs/VIRTUALIZATION_PLAN.md) — Target direct MicroVM, UEFI Full-VM, and optional nested KVM design
-- [docs/VIRTUAL_NETWORK_PLAN.md](docs/VIRTUAL_NETWORK_PLAN.md) — Virtual switching, microsegmentation, and overlay design
-- [docs/STORAGE_PLAN.md](docs/STORAGE_PLAN.md) — Standalone CoW volumes and Span-Weave distributed storage design
-- [docs/CLUSTER_ORCHESTRATION.md](docs/CLUSTER_ORCHESTRATION.md) — Enrollment, consensus, fencing, and management API design
+- [docs/DIPC_OWNERSHIP.md](docs/DIPC_OWNERSHIP.md) — Current DIPC page ownership and lifetime
+- [TEST_INFRA.md](TEST_INFRA.md) — Historical test infrastructure and available test commands
 
 ---
 

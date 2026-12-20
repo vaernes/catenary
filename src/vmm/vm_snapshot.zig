@@ -67,6 +67,11 @@ fn slotIndex(vmid: u32) ?usize {
     return @as(usize, vmid - 1);
 }
 
+fn requireCompleteSnapshotSupport() error{SnapshotUnavailable}!void {
+    // The existing prototype does not coordinate or capture the complete VM.
+    return error.SnapshotUnavailable;
+}
+
 pub fn createSnapshot(
     vmid: u32,
     generation: u32,
@@ -74,6 +79,7 @@ pub fn createSnapshot(
     regs: GuestRegsSnapshot,
     tsc: u64,
 ) !SnapshotManifest {
+    try requireCompleteSnapshotSupport();
     const v_idx = slotIndex(vmid) orelse return error.InvalidVmId;
     if (generation == 0 or generation > MAX_VM_SNAPSHOTS) return error.InvalidGeneration;
     const snap_idx = @as(usize, generation - 1);
@@ -122,6 +128,7 @@ pub fn createSnapshot(
 }
 
 pub fn restoreSnapshot(vmid: u32, generation: u32) !SnapshotManifest {
+    try requireCompleteSnapshotSupport();
     const v_idx = slotIndex(vmid) orelse return error.InvalidVmId;
     if (generation == 0 or generation > MAX_VM_SNAPSHOTS) return error.InvalidGeneration;
     const snap_idx = @as(usize, generation - 1);
@@ -159,39 +166,24 @@ pub fn getSnapshot(vmid: u32, generation: u32) ?SnapshotManifest {
     return manifest;
 }
 
-test "vm_snapshot: coordinated capture and rollback of compute, disk, nvram, and vtpm" {
+test "vm_snapshot: incomplete capture and restore fail without modifying VM state" {
     const vmid: u32 = 1;
     efi_vars.resetInstance(vmid);
     vtpm.resetInstance(vmid);
 
     _ = efi_vars.initDefaultSecureBootStore(vmid, "APP-IMG", "REV-IMG");
     const tpm_st = vtpm.getState(vmid).?;
-    tpm_st.started = true;
-    tpm_st.pcrs[0] = @splat(0xAA);
     tpm_st.nv_monotonic_counter = 42;
-
-    const initial_regs = GuestRegsSnapshot{
-        .rip = 0x1000,
-        .rsp = 0x8000,
-        .rax = 0x1234,
-    };
-
-    const snap1 = try createSnapshot(vmid, 1, "test-snap-1", initial_regs, 100_000);
-    try std.testing.expectEqual(@as(u32, 1), snap1.generation);
-    try std.testing.expectEqual(@as(u64, 42), snap1.tpm_monotonic);
-
-    // Mutate state
-    tpm_st.pcrs[0] = @splat(0xFF);
+    try std.testing.expect(vtpm.checkpointState(vmid, 1));
     tpm_st.nv_monotonic_counter = 99;
-    efi_vars.mmioWrite(vmid, efi_vars.REG_BOOT_COUNT, 999);
-    efi_vars.mmioWrite(vmid, efi_vars.REG_CMD, efi_vars.CMD_COMMIT_NV);
 
-    // Rollback to snapshot 1
-    const restored = try restoreSnapshot(vmid, 1);
-    try std.testing.expectEqual(@as(u32, 1), restored.generation);
-
-    const check_tpm = vtpm.getState(vmid).?;
-    const expected_pcr: [32]u8 = @splat(0xAA);
-    try std.testing.expectEqual(expected_pcr, check_tpm.pcrs[0]);
-    try std.testing.expectEqual(@as(u64, 42), check_tpm.nv_monotonic_counter);
+    try std.testing.expectError(error.SnapshotUnavailable, createSnapshot(vmid, 1, "test", .{}, 100_000));
+    try std.testing.expect(getSnapshot(vmid, 1) == null);
+    try std.testing.expect(vtpm.restoreStateFromCheckpoint(vmid, 1));
+    try std.testing.expectEqual(@as(u64, 42), tpm_st.nv_monotonic_counter);
+    tpm_st.nv_monotonic_counter = 99;
+    manifests[0][0] = .{ .magic = SNAPSHOT_MAGIC, .valid = true };
+    defer manifests[0][0] = .{};
+    try std.testing.expectError(error.SnapshotUnavailable, restoreSnapshot(vmid, 1));
+    try std.testing.expectEqual(@as(u64, 99), tpm_st.nv_monotonic_counter);
 }

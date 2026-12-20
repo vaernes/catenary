@@ -38,7 +38,7 @@ An isolated Linux support MicroVM may run support services and, if Catenary late
 
 Provide local virtual block volumes for standalone use. The initial proposed distributed protection group has three data-capable nodes in distinct failure domains, a durable 2-of-3 metadata quorum, and two full durable copies on different nodes before acknowledging each write. Quorum alone is not data durability: require real persistence, ordered flushes, writer fencing, crash recovery, integrity checking, and safe membership changes. A minority or a group without two eligible copies must reject unsafe writes. Replicas are not backups.
 
-The experimental [Span-Weave proposal](docs/STORAGE_PLAN.md) combines rotating data/audit roles with tension-directed repair. Its novelty, correctness, and fault tolerance are not established until independently reviewed and tested; it does not claim protection against two simultaneous node losses or malicious members.
+The experimental [Span-Weave proposal](PROJECT.md#plan-storage) combines rotating data/audit roles with tension-directed repair. Its novelty, correctness, and fault tolerance are not established until independently reviewed and tested; it does not claim protection against two simultaneous node losses or malicious members.
 
 The native operator UI should provide one cluster view from any healthy node through a shared authenticated, authorized, versioned management API. Cluster state, stale observations, failures, policy convergence, and quorum loss must be visible. A browser UI can later use the same API. Rescue and bootstrap must not depend on the cluster volume being recovered.
 
@@ -50,7 +50,7 @@ The existing Catenary baseline, Zig and its standard library, Limine, and develo
 
 ## 4. Technology and validation
 
-- **Language and initial host:** freestanding Zig on x86_64, initially using Intel VT-x/EPT. Other host architectures and virtualization backends require their own plans and validation.
+- **Language and initial host:** freestanding Zig on x86_64, initially using Intel VT-x/EPT. Other host architectures and virtualization backends require specific planning in [PROJECT.md](PROJECT.md) and their own validation.
 - **Boot and development:** Limine and QEMU are existing host boot/development tools. QEMU using an external host's KVM is a test arrangement, not proof that Catenary exposes nested KVM to its own guests.
 - **Evidence:** Keep model and simulated-trace tests, live QEMU integration, and physical-host/guest acceptance distinct. A feature, durability claim, or security property is not established by a model, a single log marker, or the presence of code.
-- **Planning:** Earlier phases are historical records; future dependencies, acceptance criteria, and status are maintained in [PROJECT.md](PROJECT.md) and [TEST_INFRA.md](TEST_INFRA.md).
+- **Planning:** Earlier phases are historical records; all project plans, future dependencies, acceptance criteria, and status are maintained in [PROJECT.md](PROJECT.md). [TEST_INFRA.md](TEST_INFRA.md) preserves historical test context.

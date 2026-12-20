@@ -2,7 +2,7 @@ const std = @import("std");
 
 /// Span-Weave Distributed Virtual Storage Engine (Phase 18)
 ///
-/// Independently authored per docs/STORAGE_PLAN.md:
+/// Independently authored per PROJECT.md (storage plan):
 /// - Three data-capable nodes in distinct failure domains (primary / replica / sentinel)
 /// - Deterministic rotating role assignment via SHA-256 of canonical extent ID
 /// - Monotonic non-wrapping group-wide extent generations (immutable CoW versions)
@@ -277,7 +277,7 @@ pub fn computeAuditHash(
     return out;
 }
 
-/// Deterministic role rotation per docs/STORAGE_PLAN.md §3:
+/// Deterministic role rotation per PROJECT.md (Span-Weave model):
 /// Sort roster by stable node_id; compute SHA-256 of versioned canonical extent ID;
 /// interpret as unsigned big-endian integer h; p = (h + placement_epoch) mod 3.
 pub fn assignRoles(roster: [3]u32, extent_id: u64, placement_epoch: u64) RoleAssignment {
@@ -836,7 +836,7 @@ pub const SpanWeaveCluster = struct {
         return null;
     }
 
-    /// Tension of node `node_id` per docs/STORAGE_PLAN.md §7:
+    /// Tension of node `node_id` per PROJECT.md (tension-directed repair):
     /// Sum of stored bytes of committed, still-referenced extent generations having
     /// exactly one verified available full copy, and that copy is on `node_id`.
     /// Count each shared snapshot/clone object once, not once per reference.

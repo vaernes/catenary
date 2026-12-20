@@ -184,20 +184,22 @@ test "varde_shell: all 14 commands execute, format output, and emit exact COM1 m
     varde_shell.dispatch("vm-reboot 2");
     try testing.expectEqualStrings("varde_shell: executed 'vm-reboot'\n", getMilestone());
     try testing.expect(microvm_registry.lookup(2).?.reboot_requested);
+    microvm_registry.findMutable(2).?.reboot_requested = false;
 
-    // 16. Phase 12 Coordinated VM Snapshot & Restore commands
+    // 16. Incomplete VM snapshot and restore fail closed.
     varde_shell.dispatch("vm-snapshot 2 snap-gold");
     try testing.expectEqualStrings("varde_shell: executed 'vm-snapshot'\n", getMilestone());
-    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Coordinated snapshot created for VM 2") != null);
+    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Error: VM snapshot failed: SnapshotUnavailable.") != null);
 
     varde_shell.dispatch("vm-restore 2 1");
     try testing.expectEqualStrings("varde_shell: executed 'vm-restore'\n", getMilestone());
-    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "VM 2 restored to generation 1.") != null);
+    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Error: VM restore failed: SnapshotUnavailable.") != null);
+    try testing.expect(!microvm_registry.lookup(2).?.reboot_requested);
 
     // 17. Phase 13 Nested VMX L0 capability validation
     varde_shell.dispatch("vm-nested-test 2");
     try testing.expectEqualStrings("varde_shell: executed 'vm-nested-test'\n", getMilestone());
-    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Nested VMX L0 capability validated for VM 2") != null);
+    try testing.expect(std.mem.indexOf(u8, getHistoryLog(), "Nested VMX state-machine model validated for VM 2") != null);
 
     // 18. Phase 14 Capability-scoped buffer grant validation
     varde_shell.dispatch("vm-grant-test 2");

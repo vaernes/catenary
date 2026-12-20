@@ -7,7 +7,7 @@ const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
 /// Phase 19: Authenticated Multi-Node Guest Overlay, Stateful Flow Engine,
 /// Fragment/Extension-Header Guard & Partition-Aware Policy Convergence.
 ///
-/// Implements the proposed design in `docs/VIRTUAL_NETWORK_PLAN.md`:
+/// Implements the proposed design in `PROJECT.md` (virtual guest networking):
 /// - AEAD-protected guest Ethernet overlay (`ChaCha20Poly1305` + `HKDF-SHA256`)
 /// - 64-bit sliding anti-replay window (updated only after AEAD verification)
 /// - Path MTU enforcement supporting >= 1280-byte IPv6 guest payloads

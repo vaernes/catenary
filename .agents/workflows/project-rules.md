@@ -27,6 +27,7 @@ This workspace builds a freestanding x86_64 operating system and Type-1 hypervis
 - Interface-First Development: Define or refine the Zig types, constants, memory layouts, and invariants alongside implementation plumbing for clear system contracts.
 - Evidence-Driven Debugging: Diagnose hardware failures using serial logs, QEMU output, register state, and architectural invariants.
 - Pragmatic & Iterative Changes: Move in clear, iterative steps when implementing kernel, hypervisor, or user-space features, testing changes against build and smoke outputs.
+- Single planning file: Maintain project plans, milestones, subsystem designs, and future acceptance criteria in [PROJECT.md](../../PROJECT.md). Update its relevant sections instead of creating separate planning files. Architecture, setup, ownership references, and historical test records may remain separate, but must link to the plan rather than duplicate future plans.
 - Respect the user's requested scope. A documentation-only request must not change source, tests, build configuration, guest assets, or runtime behavior.
 
 ## Architecture Constraints
@@ -56,7 +57,7 @@ This workspace builds a freestanding x86_64 operating system and Type-1 hypervis
 
 ## Current Project Context
 
-- Consult [PROJECT.md](../../PROJECT.md) for phase status and dependencies, [architecture](../../docs/architecture.md) for the current/target split, and the linked subsystem plans for future contracts.
+- Consult [PROJECT.md](../../PROJECT.md) for phase status, dependencies, and subsystem plans; use [architecture](../../docs/architecture.md) for the current/target split.
 - The code contains experimental Linux direct-boot, VMX/EPT, virtio bridges, local NVMe, DIPC, and native UI paths. General UEFI-based Windows/Linux VM support, secure guest switching, quorum storage, and a common authenticated cluster UI are not established end to end.
 - The storage path now fails requests when NVMe is unavailable and issues NVMe Flush when the controller reports a volatile write cache. Virtio FUA uses a write-then-flush fallback; QEMU does not establish physical power-loss durability or native NVMe FUA, so never infer those properties from smoke markers or immediate readback.
 - QEMU with host KVM can test Catenary's existing VMX guest path; it does not demonstrate KVM inside a Catenary-hosted support VM. Nested VMX for that separate path is future work.
@@ -68,11 +69,11 @@ This workspace builds a freestanding x86_64 operating system and Type-1 hypervis
 - Use existing scripts and repo conventions before inventing new tooling.
 - If a failure occurs, capture the exact symptom, the last serial lines, and the stage of bring-up before proposing a fix.
 - Report model tests, live QEMU integration, and physical-host/guest testing separately. A model, expected marker, source symbol, or historical result is not proof of actual VM isolation, persistence, or a passing current run.
-- For storage, policy, identity, and cluster changes, validate crash/partition and failure behavior as well as successful paths; see [TEST_INFRA.md](../../TEST_INFRA.md) and the subsystem plans for proposed gates.
+- For storage, policy, identity, and cluster changes, validate crash/partition and failure behavior as well as successful paths; see [PROJECT.md](../../PROJECT.md) for proposed gates and [TEST_INFRA.md](../../TEST_INFRA.md) for historical test context.
 
 ## Repository Layout
 
-- `dev/` contains internal development files: task tracking (`task.md`), the active fix tracker (`fixes.md`), and low-level research notes (`research_notes.md`). Put new development-internal files there, not in the repo root.
+- `dev/` contains internal development scripts and tools. Keep planning and task tracking in [PROJECT.md](../../PROJECT.md).
 - `docs/` contains public-facing documentation (`SETUP.md`, `BRANDING.md`, `DIPC_OWNERSHIP.md`).
 - `src/` contains all kernel and hypervisor source code.
 

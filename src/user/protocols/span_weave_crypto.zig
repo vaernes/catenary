@@ -6,7 +6,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// Phase 20: Span-Weave At-Rest Authenticated Encryption, Key Rotation & Verified Backup/Restore.
 ///
-/// Implements the proposed design in `docs/STORAGE_PLAN.md` §9:
+/// Implements the proposed design in `PROJECT.md` (storage, snapshots and keys):
 /// - Scoped versioned volume keyring with explicit zeroization on revocation
 /// - Deterministic unique nonces bound to immutable `(group_id, volume_id, extent_id, generation)`
 /// - Seal once per immutable extent before replication (`ChaCha20Poly1305` + SHA-256 digest)

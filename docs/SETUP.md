@@ -34,13 +34,13 @@ SMOKE_PROFILE=vnic-bind ./test_qemu.sh
 # Exercise Phase 10 two-VM per-VM disk extents, FUA+flush, dual-stack vSwitch flows, anti-spoofing, and VM stop/delete reclamation
 SMOKE_PROFILE=phase10 ./test_qemu.sh
 
-# Exercise Phase 11 Direct Type-1 Generic UEFI Full-VM platform, Secure Boot dbx rejection, ACPI/PCI/GOP/TPM2 validation, and warm reboot
+# Exercise the Phase 11 self-test guest and warm reboot (not general UEFI guest acceptance)
 SMOKE_PROFILE=phase11 ./test_qemu.sh
 
-# Exercise Phase 12 Coordinated VM Snapshots & Crash-Consistent Recovery across compute, memory, disk, NVRAM, and vTPM
+# Verify incomplete VM snapshot and restore requests are rejected
 SMOKE_PROFILE=phase12 ./test_qemu.sh
 
-# Exercise Phase 13 Nested Virtualization L0 support, instruction state machine (VMXON/VMPTRLD/VMLAUNCH/VMRESUME/VMCLEAR/VMXOFF)
+# Exercise the Phase 13 nested VMX instruction state-machine model (not nested KVM)
 SMOKE_PROFILE=phase13 ./test_qemu.sh
 
 # Verify storage fails closed when no NVMe device is present
@@ -67,7 +67,7 @@ SMOKE_PROFILE=journal-commit-recovery ./test_qemu.sh
 To see the current build options exposed by the repo:
 
 ```sh
-zig build -Dhelp
+zig build -h
 ```
 
 The options currently used by the documented workflows are:
@@ -101,7 +101,7 @@ SMOKE_PROFILE=vmx-linux-services \
 
 Useful smoke-test environment knobs:
 
-- `SMOKE_PROFILE=default|vmx-linux|vmx-linux-services|ui-phase8|vnic-bind|phase9|phase10|no-nvme|corrupt-metadata|corrupt-journal|journal-recovery|journal-commit-recovery`
+- `SMOKE_PROFILE` selects a profile from the case statement in [test_qemu.sh](../test_qemu.sh), including `default`, `vmx-linux`, `vmx-linux-services`, `vnic-bind`, and `phase9` through `phase19`.
 - `TIMEOUT_SECS=...` to raise or lower the smoke timeout
 - `REQUIRE_KVM=0` to allow best-effort TCG execution when `/dev/kvm` is unavailable
 - `NVME_DISK_IMAGE=/path/to/disk.img` to choose a persistent smoke-test NVMe image; reuse it to exercise startup metadata scanning across runs. Without this setting, the runner uses a fresh temporary image.
@@ -131,6 +131,7 @@ That rootfs currently provides `/sbin/init`, `/bin/sh`, `/usr/bin/env`, and `/et
 - In the native Varde shell, `vnic-bind <vm-id> <ipv4-or-> <ipv6-or->` replaces a running VM's allowed host-side address bindings. For example, `vnic-bind 2 10.77.0.2 fd00::2` sets one address of each family; `vnic-bind 2 - -` clears them. The command does not configure the guest OS, and each successful replacement clears firewall allow rules and leaves the port default-deny. Operator firewall rules can then be added with `vnic-allow <vm-id> <in|out> <tcp|udp|icmp> <peer-ip-or-*> [port]` and revoked with `vnic-clear <vm-id>`. Bindings and rules are volatile in-memory state.
 - `SMOKE_PROFILE=vnic-bind` tests invalid and valid binding requests, rule addition/duplicate rejection/clearing, and vNIC detach through the UI, `configd`, and `netd`.
 - `SMOKE_PROFILE=phase10` boots two concurrent Linux MicroVMs on SMP=2 and exercises per-VM disk extent isolation, out-of-bounds sector rejection, guest FUA write + explicit flush + readback (`blk-test`), dual-stack vNIC bindings, default-deny and anti-spoofing drops (`spoofed_mac`, `unauthorized_source_address`), allowed ARP + IPv4 UDP + IPv6 ICMPv6 guest-to-guest traffic across the Ring-3 virtual switch, rule revocation (`vnic-clear`), and `vm-stop` / `vm-delete` resource reclamation.
+- `SMOKE_PROFILE=phase12` checks that incomplete `vm-snapshot` and `vm-restore` requests report unavailable and that the guest can still read its existing disk data after an explicit reboot. It does not test snapshot capture or recovery.
 - `test_qemu_cluster.sh` uses two CPUs per node by default; `SMP` can override that setting.
 - `SMOKE_PROFILE=vmx-linux` validates the direct Linux guest boot path.
 - `SMOKE_PROFILE=vmx-linux-services` validates the services-owned launch path through `clusterd` and `kernel_control`.

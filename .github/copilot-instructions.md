@@ -1,6 +1,6 @@
 # Catenary OS Copilot Instructions
 
-Follow the shared [project rules](../.agents/workflows/project-rules.md) and the architectural [constitution](../CONSTITUTION.md). The current phase and future milestones are tracked in [PROJECT.md](../PROJECT.md).
+Follow the shared [project rules](../.agents/workflows/project-rules.md) and the architectural [constitution](../CONSTITUTION.md). Keep all project plans, milestones, subsystem designs, and future acceptance criteria in [PROJECT.md](../PROJECT.md); do not create separate planning files.
 
 - Independently author future Catenary platform components; do not copy, adapt, or substitute existing hypervisor, network, storage, or orchestration implementations. The project rules define the explicit exceptions, including guest software and approved firmware.
 - Preserve the Ring-0 exokernel boundary. Put device backends, virtual networking, policy, storage, orchestration, and UI in isolated Ring-3 services; document current boundary violations as such.

@@ -272,9 +272,9 @@ fn cmdHelp() void {
     write("  vm-create-full <profile>      — validate & start Full-VM (uefi-test, uefi-smp2, ubuntu-26.04, win11-26h2)\r\n");
     write("  vm-start <id>                 — start MicroVM by ID\r\n");
     write("  vm-reboot <id>                — warm reboot VM (preserving NVMe & EFI NVRAM)\r\n");
-    write("  vm-snapshot <id> [label]      — capture crash-consistent VM snapshot\r\n");
-    write("  vm-restore <id> <generation>  — restore VM to committed snapshot generation\r\n");
-    write("  vm-nested-test <id>           — test L0 nested VMX execution for L1 VM\r\n");
+    write("  vm-snapshot <id> [label]      — unavailable: complete VM capture not implemented\r\n");
+    write("  vm-restore <id> <generation>  — unavailable: complete VM restore not implemented\r\n");
+    write("  vm-nested-test <id>           — test nested VMX state-machine model\r\n");
     write("  vm-grant-test <id>            — test capability-scoped buffer grants\r\n");
     write("  vm-send <id> <cmd>            — send command line to VM serial console\r\n");
     write("  vm-kill <id> / vm-stop <id>   — stop MicroVM by ID\r\n");
@@ -567,8 +567,11 @@ fn cmdVmSnapshot(args: []const u8) void {
         .cr3 = 0x0002_0000,
     };
 
-    const snap = vm_snapshot.createSnapshot(id, gen, label, regs, tsc) catch {
-        write("\r\nError: failed to create coordinated VM snapshot.\r\n");
+    const snap = vm_snapshot.createSnapshot(id, gen, label, regs, tsc) catch |err| {
+        write("\r\nError: VM snapshot failed: ");
+        write(@errorName(err));
+        write(".\r\n");
+        if (err == error.SnapshotUnavailable) emitCom1Line("varde_shell: vm-snapshot unavailable\n");
         emitCom1Line("varde_shell: vm-snapshot failed\n");
         return;
     };
@@ -599,8 +602,11 @@ fn cmdVmRestore(args: []const u8) void {
     };
 
     const vm_snapshot = @import("../vmm/vm_snapshot.zig");
-    const snap = vm_snapshot.restoreSnapshot(id, gen) catch {
-        write("\r\nError: snapshot not found or restore failed.\r\n");
+    const snap = vm_snapshot.restoreSnapshot(id, gen) catch |err| {
+        write("\r\nError: VM restore failed: ");
+        write(@errorName(err));
+        write(".\r\n");
+        if (err == error.SnapshotUnavailable) emitCom1Line("varde_shell: vm-restore unavailable\n");
         emitCom1Line("varde_shell: vm-restore failed\n");
         return;
     };
@@ -649,7 +655,7 @@ fn cmdVmNestedTest(args: []const u8) void {
         return;
     };
 
-    write("\r\nNested VMX L0 capability validated for VM ");
+    write("\r\nNested VMX state-machine model validated for VM ");
     writeDec(id);
     write(" (VMXON/VMPTRLD/VMLAUNCH/VMRESUME/VMCLEAR/VMXOFF).\r\n");
     emitCom1Line("varde_shell: nested VMX L0 state machine validated\n");

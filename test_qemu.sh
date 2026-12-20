@@ -96,7 +96,7 @@ case "${SMOKE_PROFILE}" in
         fi
         DEFAULT_TIMEOUT_SECS=180
         DEFAULT_ZIG_BUILD_ARGS="-Dserial_syscall_keepalive=false -Dvmm_active=true -Dvmm_launch_linux=true"
-        DEFAULT_CORE_PATTERNS="booting...;smp: AP core;selftest: PASS paging.canonical;Timer initialized.;inputd: registered at endpoint 8;windowd: registered at endpoint 9;varde_shell: vm-create-full admitted profile=uefi-test;VMX: staged UEFI Full-VM for VM 2 warm_reboot=0;uefi_vm: ready;uefi_vm: disk FUA write+flush OK tag=CATENARY-UEFI-PERSIST;varde_shell: vm-snapshot created;varde_shell: vm-restore completed;uefi_vm: disk readback after reboot OK tag=CATENARY-UEFI-PERSIST"
+        DEFAULT_CORE_PATTERNS="booting...;smp: AP core;selftest: PASS paging.canonical;Timer initialized.;inputd: registered at endpoint 8;windowd: registered at endpoint 9;varde_shell: vm-create-full admitted profile=uefi-test;VMX: staged UEFI Full-VM for VM 2 warm_reboot=0;uefi_vm: ready;uefi_vm: disk FUA write+flush OK tag=CATENARY-UEFI-PERSIST;varde_shell: vm-snapshot unavailable;varde_shell: vm-restore unavailable;uefi_vm: disk readback after reboot OK tag=CATENARY-UEFI-PERSIST"
         DEFAULT_VMX_EPT_PATTERNS="VMX: initialized EPT root for VM 1;VMX: initialized EPT root for VM 2"
         DEFAULT_VMX_LINUX_PATTERNS="VMX: launching VM 1 on core 0;VMX: launching VM 2 on core 1"
         ;;
@@ -790,16 +790,18 @@ wait_for("storaged: per-VM disk attached", 2, 30)
 send_command("vm-send 2 disk-write")
 wait_for("uefi_vm: disk FUA write+flush OK tag=CATENARY-UEFI-PERSIST", 1, 30)
 
-# 4. Create coordinated snapshot 1 for VM 2
+# 4. Incomplete coordinated snapshots must be rejected.
 send_command("vm-snapshot 2 snap-phase12")
-wait_for("varde_shell: vm-snapshot created", 1, 30)
+wait_for("varde_shell: vm-snapshot unavailable", 1, 30)
 
-# 5. Restore VM 2 to generation 1
+# 5. Restore must also be rejected.
 send_command("vm-restore 2 1")
-wait_for("varde_shell: vm-restore completed", 1, 30)
-wait_for("uefi_vm: ready", 2, 30)
+wait_for("varde_shell: vm-restore unavailable", 1, 30)
 
-# 6. Verify NVMe disk extent and registers after restore
+# 6. Explicitly reboot, then verify the guest can still read its existing disk data.
+send_command("vm-reboot 2")
+wait_for("varde_shell: vm-reboot requested", 1, 30)
+wait_for("uefi_vm: ready", 2, 30)
 send_command("vm-send 2 disk-verify")
 wait_for("uefi_vm: disk readback after reboot OK tag=CATENARY-UEFI-PERSIST", 1, 30)
 
@@ -1339,7 +1341,7 @@ for ((i=0; i<${TIMEOUT_SECS}; i++)); do
         fi
         if [ "${SMOKE_PROFILE}" = "phase12" ] && [ "${ui_keys_injected}" -eq 0 ]; then
             if pattern_seen "windowd: registered at endpoint 9" && pattern_seen "inputd: registered at endpoint 8" && pattern_seen "kernel_control: staged MicroVM launched via DIPC"; then
-                echo "[+] Injecting Phase 12 Coordinated VM Snapshot & Restore keystrokes via QEMU monitor..."
+                echo "[+] Injecting Phase 12 unavailable snapshot/restore and guest reboot checks via QEMU monitor..."
                 inject_ui_phase12_keys
                 ui_keys_injected=1
             fi
@@ -1457,6 +1459,11 @@ echo "[+] Serial log (tail):"
 tail -n 200 qemu_serial.log || true
 
 if [ "${ok}" -eq 1 ]; then
+    if [ "${SMOKE_PROFILE}" = "phase12" ] &&
+        grep -Eq 'varde_shell: vm-snapshot created|varde_shell: vm-restore completed' qemu_serial.log; then
+        echo "[!] SMOKE FAIL: incomplete VM snapshot or restore reported success"
+        exit 1
+    fi
     if [ "${SMOKE_PROFILE}" = "phase24" ]; then
         echo "[+] Phase 24 Boot 1 checkpoint flushed; power-cycling QEMU to verify NVMe journal recovery on Boot 2..."
         if [ -f qemu.pid ]; then
@@ -1504,7 +1511,7 @@ if [ "${ok}" -eq 1 ]; then
             echo "[!] SMOKE FAIL: ${SMOKE_PROFILE} permissive/default security warning observed"
             exit 1
         fi
-        echo "[+] ${SMOKE_PROFILE} UEFI full kernel + 8/8 service Secure Boot verified cleanly."
+        echo "[+] ${SMOKE_PROFILE} software kernel-hash and 8/8 service-manifest checks passed; this does not prove firmware Secure Boot."
     fi
     if [ "${CORRUPT_METADATA}" -eq 1 ] &&
         grep -Eq "containerd: (smoke block WRITE SUCCESS!|partition header write requested)" qemu_serial.log; then

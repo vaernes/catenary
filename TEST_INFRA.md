@@ -1,11 +1,11 @@
 # Catenary OS Phase 9 — Historical Reference-Model Test Infrastructure
 
 ## 1. Overview & Dual Track Test Philosophy
-This document preserves the historical test descriptions for **Phase 9: Multi-VCPU, SMP MicroVMs & Live Serial Console**. The suite was called E2E, but its Tier 1–4 Python cases exercise reference models and simulated inputs, not an opaque-box or end-to-end execution of Catenary OS. The dated 50/50 result in [TEST_READY.md](TEST_READY.md) is a historical report about those modeled contracts only; it is not evidence of real boots, guest behavior, hardware isolation, production readiness, or complete requirements coverage.
+This document preserves historical test descriptions for **Phase 9: Multi-VCPU, SMP MicroVMs & Live Serial Console**. The suite was called E2E, but its Tier 1–4 Python cases exercised reference models and simulated inputs, not an opaque-box or end-to-end execution of Catenary OS. The historical 50/50 report and the Python suite are not present in this checkout, so that result cannot be independently checked here; it is not evidence of live guests or hardware isolation.
 
-[tests/test_harness.py](tests/test_harness.py) supplies independent Python EPT, scheduler, UART, UI, and milestone-matcher models; its EPT model uses a mapping dictionary, not the kernel's page-table walker. In [the Tier 4 scenarios](tests/tier4_scenarios/test_real_world_scenarios.py), the boot trace and guest responses are literal simulated strings. The cases do not launch QEMU or exercise actual guests. Their assertions can also be weaker than the historical objectives below.
+The historical `tests/test_harness.py` supplied independent Python EPT, scheduler, UART, UI, and milestone-matcher models; its EPT model used a mapping dictionary, not the kernel's page-table walker. The Tier 4 scenarios used literal simulated boot traces and guest responses. They did not launch QEMU or exercise actual guests, and their assertions could be weaker than the objectives below.
 
-**Smoke-profile evidence (inspected 2026-11-05):** the tracked baseline of [test_qemu.sh](test_qemu.sh) lists `default`, `vmx-linux`, `vmx-linux-services`, and `ui-phase8`; it has no `phase9` case. The current working tree already contains an uncommitted `phase9` case and monitor-key helper, while [PROJECT.md](PROJECT.md) still marks M4 as planned. Source presence is not a successful live run. In that working-tree case, guest init/rootfs markers are not individually attributed to both VMs, and finding strings does not establish ordering or concurrent execution. No new run is reported here.
+**Current smoke-profile scope:** [test_qemu.sh](test_qemu.sh) contains a `phase9` profile with separately attributed guest markers and monitor-key injection. [PROJECT.md](PROJECT.md) records historical QEMU results; the profile's presence alone is not a new successful run.
 
 In accordance with the Dual Track development lifecycle:
 - **Requirement context**: The historical descriptions cite `ORIGINAL_REQUEST.md` and [PROJECT.md](PROJECT.md); their R1–R4 labels are retained as intended contracts, not proof of implementation or completeness. The Python cases inspect their own models and constants, so they are not opaque-box tests of the system.
@@ -24,13 +24,13 @@ The historical Phase 9 plan names four primary functional pillars. The interface
 | **F1** | **R1. Independent EPT Roots & VMCS per Instance** | PML4 radix-tree translation `translateEptGpaToHpa(root, gpa)`, dedicated VMCS physical pages, independent GPA->HPA mappings, zero-page/cmdline isolation | M1 (`src/arch/x86_64/vmx.zig`, `microvm_registry.zig`) |
 | **F2** | **R2. Concurrent Multi-MicroVM Execution Across SMP Cores** | Per-core VMX initialization (`per_cpu_vmxon`), per-core host exit stack, per-core `VMCS_HOST_TR_BASE` via `gdt.tssBaseForCpu(cpu)`, `Thread.pinned_cpu` core affinity, scheduler AP dispatch | M1 (`smp.zig`, `gdt.zig`, `scheduler.zig`, `microvm_bridge.zig`) |
 | **F3** | **R3. Live Guest Serial Console Switching in windowd** | Syscalls `SYS_GET_VM_CONSOLE_LOG = 28` and `SYS_VM_CONSOLE_INJECT = 29`, virtual 16550 UART (4KB circular TX, 256B RX FIFO, LSR/IIR/IER IRQ4), `Pane.guest_console = 3`, `DMA_CONSOLE_SLOT = 3`, hotkeys `[F6]`, `[F7]`, `[F8]`, `[C]`/`[Enter]` | M2 & M3 (`syscall_abi.zig`, `lib.zig`, `service_bootstrap.zig`, `windowd.zig`) |
-| **F4** | **R4. Automated Phase 9 Smoke Test Profile** | Intended `SMOKE_PROFILE=phase9`, SMP>=2 enforcement, `inject_ui_phase9_keys` via QEMU monitor socket, milestone pattern validation, clean exit 0; the working-tree code has not been validated by these model cases | M4, planned in [PROJECT.md](PROJECT.md) |
+| **F4** | **R4. Automated Phase 9 Smoke Test Profile** | `SMOKE_PROFILE=phase9`, SMP>=2 enforcement, `inject_ui_phase9_keys` via QEMU monitor socket, milestone pattern validation, clean exit 0; the historical model cases do not validate this script | M4, historically reported in [PROJECT.md](PROJECT.md) |
 
 ---
 
 ## 3. 4-Tier Test Design Methodology
 
-The historical runner inventory comprises 50 Python cases in four tiers. The legacy runner and file names retain `e2e` terminology, but the listed cases are model/reference checks, including simulated scenarios:
+The historical runner inventory comprised 50 Python cases in four tiers. The following tree is a historical inventory, **not files available in this checkout**. The cases were model/reference checks, including simulated scenarios:
 
 ```
 tests/
@@ -178,77 +178,17 @@ These are expected resilient behaviors, not verified system results or a claim t
 
 ---
 
-## 7. Test Execution Guide
+## 7. Available Test Execution
 
-These legacy commands are preserved for the reference-model runner. They were not run for this documentation update, and a model-runner result must not be reported as live QEMU or hardware validation.
-
-### Prerequisites
-- Python 3.10+ (standard library only; no external pip dependencies needed).
-- Linux environment.
-
-### Running All Tests
-```bash
-# Via Python CLI runner
-python3 tests/run_e2e_tests.py
-
-# Via shell script wrapper
-./tests/run_e2e_tests.sh
-```
-
-### Running Specific Tiers
-```bash
-# Tier 1: Feature Coverage only
-python3 tests/run_e2e_tests.py --tier 1
-
-# Tier 2: Boundary & Corner Cases only
-python3 tests/run_e2e_tests.py --tier 2
-
-# Tier 3: Cross-Feature Combinations only
-python3 tests/run_e2e_tests.py --tier 3
-
-# Tier 4: Simulated Operational Scenarios only
-python3 tests/run_e2e_tests.py --tier 4
-```
-
-### Running Via Standard Unittest Discovery
-This broader discovery command may find other Python tests as well as the four model tiers, with different prerequisites and scope; it is not equivalent to the historical 50-case runner.
+The historical Python runner and `tests/` tree above are not included in this checkout. Run the existing Zig tests and QEMU profiles documented in [SETUP.md](docs/SETUP.md); report host unit tests, live QEMU results, and physical-host evidence separately.
 
 ```bash
-python3 -m unittest discover -s tests -p "test_*.py"
+zig build test-kernel --summary all
+SMOKE_PROFILE=phase9 ./test_qemu.sh
 ```
+
+The current `phase12` profile checks rejection of incomplete VM snapshot and restore operations, not successful capture or recovery.
 
 ---
 
-## 8. FUTURE Acceptance Matrix — Planning Only
-
-Every row below is a **future acceptance target**, not a claim that an implementation or test exists, has been run, or passes. The matrix makes no production-readiness or requirements-completeness sign-off. The related documents are plans or architecture context, not verification evidence: [project plan](PROJECT.md), [virtualization plan](docs/VIRTUALIZATION_PLAN.md), [virtual network plan](docs/VIRTUAL_NETWORK_PLAN.md), [storage plan](docs/STORAGE_PLAN.md), [cluster orchestration plan](docs/CLUSTER_ORCHESTRATION.md), [DIPC ownership/security](docs/DIPC_OWNERSHIP.md), and [architectural constitution](CONSTITUTION.md).
-
-### Evidence classes and prerequisites
-
-- **M — model/reference:** synthetic state, mock data, and simulated faults can check a proposed invariant, but cannot satisfy a live-system or hardware acceptance row.
-- **Q — live QEMU integration:** operate actual Catenary and guests under QEMU, with recorded guest/host observations and independent packet or I/O evidence. For VM acceptance, require verified hardware KVM acceleration and nested virtualization; TCG fallback is diagnostic only. Availability of `/dev/kvm` or a serial milestone alone does not establish acceleration or guest behavior.
-- **H — physical hardware:** repeat applicable criteria on physical hosts, NICs and storage; actual power interruption and independently durable failure domains are required for durability claims. Killing QEMU or using a disk image is useful fault injection but is not a physical power-cut test. All matrix rows require both Q and H unless explicitly stated; M is supplementary only.
-- **Guest media and licensing:** use a verified Ubuntu Server 26.04 LTS image and an approved, user-supplied Windows 11 Pro 26H2 installation image and license with rights for the intended VM. Record edition/build and image digest without recording product keys. If approved media, licensing, or the target release is unavailable, the Windows criteria are blocked, not implicitly passed or bypassed.
-- **Reliable storage:** provide three independently powered physical voting nodes with real, independently faulted durable devices, plus a fourth learner or replacement host for the reconfiguration trial. At acknowledgment, the two extent copies must reside on distinct nodes and independently durable storage/failure domains, not two paths to one cache, disk, controller, or power supply. QEMU may inject virtual node/storage failures, but cannot establish physical failure-domain independence. Establish the device/cache flush and barrier semantics and independently retain the write/acknowledgment ledger. The current [storage service](src/user/storaged.zig) fails without NVMe, issues NVMe Flush when a volatile cache is reported, and implements virtio FUA with a write-then-flush fallback. QEMU smoke results do not prove physical power-loss durability, native NVMe FUA, or replicated durability.
-- **Evidence record:** retain the exact build/dirty-tree identity, machine/firmware and storage configuration, guest image and version, QEMU version and accelerator, fault timeline, request IDs, policy versions, logs, packet captures, and before/after hashes. Record unavailable prerequisites and missing evidence as blocked, not as success.
-
-| Future ID | Area | Required evidence | Proposed observable acceptance criteria |
-|-----------|------|-------------------|-----------------------------------------|
-| `FUT-GUEST-U` | Ubuntu Server 26.04 LTS | Q + H | Install from verified media to persistent guest storage; record the exact release, finish installation, detach install media, cold reboot, and log in. Write and flush identifiable files, then compare hashes after clean restart and a guest/host power-interruption trial; exercise configured serial input/output and the graphical installer/console independently. |
-| `FUT-GUEST-W` | Windows 11 Pro 26H2 | Q + H; approved user media and license | Install the exact approved edition/build using supported firmware, Secure Boot and vTPM 2.0; detach installation media, reboot, log in through the graphical console, and confirm license/activation only as permitted by the supplied license. Write and flush identifiable data, then compare hashes after clean restart and a guest/host power-interruption trial; exercise a supported, configured serial/diagnostic path as well as graphical input/output. Never bundle media, expose keys, or bypass licensing. |
-| `FUT-FIRMWARE-TPM` | Guest firmware and vTPM | Q + H | For both full-VM guests, record UEFI/Secure Boot state and boot-variable persistence across restart and cold power cycle. For Windows and other TPM-enabled profiles, also verify vTPM 2.0 identity/state, distinct VM keys, no cross-VM access, and fail-closed handling of damaged/missing TPM state; restore protected firmware/TPM state with the backup in `FUT-BACKUP`. Test invalid boot images when Secure Boot is enabled; Ubuntu's base profile does not require a vTPM. |
-| `FUT-NET-SWITCH` | vSwitch/vNIC isolation | Q + H | With two tenants on the same node and on different nodes, capture both ends: default-deny blocks unpermitted ingress and egress, while explicitly permitted IPv4 and IPv6 traffic is delivered locally and cross-node. Attempt spoofed source MAC/IP, ARP, IPv6 neighbor discovery and rogue router advertisements; none may impersonate another authorized vNIC or tenant. Keep guest IPv4 support at the appropriate user-space boundary. |
-| `FUT-NET-EDGE` | Fragments, extension headers and MTU | Q + H | On both same-node and cross-node paths, send permitted and denied IPv4 fragments and IPv6 fragments/extension-header chains, including out-of-order and overlapping/malformed cases. Well-formed permitted traffic must work, while ambiguous or invalid traffic must not bypass policy. Probe effective overlay MTU and path-MTU handling in both directions, including appropriate ICMP errors rather than silent black holes. |
-| `FUT-NET-REVOKE` | Policy updates during partition | Q + H | Establish permitted flows, partition a node, commit an update/revocation on the authorized majority, and probe existing and new flows on both sides. A node unable to establish policy freshness must fail closed according to a predeclared bounded lease/cutover; stale policy must not regain authority on reconnect. Record epoch, timing, packet captures, convergence and explicitly reauthorized traffic. |
-| `FUT-OVERLAY` | Authenticated, replay-safe overlay | Q + H | Exercise node identity and key authorization; reject forged identities, altered frames, duplicates, replay after restart or key rotation/revocation, and cross-session/tenant replay. Accept legitimate reordering only within the defined replay window and at most once; capture the decisions without exposing secrets. |
-| `FUT-STORAGE-ACK` | Three-node quorum and durable copies | Q + H; independent durable media for H | For three metadata voters, instrument each successful write acknowledgment: metadata must be durably committed by a majority (at least 2 of 3) and two independent extent copies must already be durably flushed on separate failure domains. No acknowledgment may rely on a synthetic success, volatile cache, or one physical copy. |
-| `FUT-POWER-CUT` | Prepare/flush/commit/response crashes | Q + H; real power cuts for H | Cut power or inject a crash before and after each boundary: prepare, each copy's flush, majority commit, and client response. Compare recovery with an independent ordered request/ack ledger and content hashes: each acknowledged transaction remains reflected unless superseded by a later committed write; an unacknowledged one may be absent or committed, but must recover atomically under the declared write contract and be safe to retry. |
-| `FUT-QUORUM-FENCE` | No-quorum safety, retries, stale writers | Q + H | Partition 2+1 and separately lose two voters. The minority/no-quorum side must not acknowledge mutations; the majority may acknowledge only while both durable-copy and quorum requirements hold. Retry lost responses with the same request ID without duplicate effects. After a newer fence, reject stale publication and successful new acknowledgements, preserve committed data, and reject lower epochs on data nodes that have observed the fence. An isolated node may temporarily accept only harmless immutable orphan preparation before learning it; reconcile that preparation without publishing it. |
-| `FUT-RECONFIG` | Learner and membership changes | Q + H | Add a non-voting learner, catch it up, promote it only after the required state is durable, and replace a voter using a safe old/new quorum transition. Inject partition, crash and retry during catch-up and reconfiguration; no conflicting committed histories or unsafe acknowledgments may result. |
-| `FUT-REPAIR` | Copy loss, checksum, scrub and tension | Q + H | Lose a copy, corrupt another in a separate trial, and run reads/scrub: detect checksum mismatch, quarantine corrupt data, report degradation, and rebuild from a verified healthy copy to an independent failure domain; if none is healthy, fail safely rather than invent data. Under constrained resources, demonstrate the documented tension priority and tie breaks; with a stable eligible repair queue, verify its fairness rule makes progress for the oldest eligible extent. Report blocked repair rather than claiming a time bound when capacity or progress is unavailable. Never relax the two-copy acknowledgment rule. |
-| `FUT-BACKUP` | Backup and restore | Q + H | Create an independently stored, protected, consistent backup of guest data, metadata and necessary firmware/vTPM state; restore to a separate environment and boot both guest types, comparing application data hashes and identity/security state. Document and measure user-approved recovery-point and recovery-time objectives; replica copies alone are not backups. |
-| `FUT-OPERATIONS` | Operator RBAC, audit, degraded view | Q + H | Exercise authorized and denied roles for VM, network and storage operations; verify audit records include actor, action, target, result and time without secrets, survive restart, and cannot be erased by an unauthorized operator. During node loss, lag and quorum loss, the cluster view must distinguish healthy, degraded and unknown/stale data, show lost quorum/replica health, and not display stale success as current. |
-| `FUT-SUPPORT-VM` | Support VM failure | Q + H | Stop/crash a support VM while guest work and I/O are active. Other tenants remain isolated, dependent operations fail safely or show degraded state, and no unsafe write is acknowledged; restart/reconcile the support VM and verify recovery without silently duplicating requests. |
-| `FUT-VIRT` | Direct and optional nested isolation and acceleration | Q + H | For the direct QEMU test, identify outer L0 Linux/KVM -> L1 Catenary -> L2 direct guest and record accelerator, QMP KVM state, attributable nested-entry/exit telemetry, guest behavior, and isolation. Separately test the optional support path on physical hardware as L0 Catenary -> L1 Linux/KVM support VM -> L2 nested guest: prove the L1 VMM opens `/dev/kvm` and executes the L2 with hardware acceleration, and probe memory/device/port isolation and quotas. If this path is tested inside outer QEMU, identify all four levels: outer L0 -> L1 Catenary -> L2 support VM -> L3 nested guest. A host QMP KVM flag or direct-guest run alone does not prove KVM inside the support VM. Missing hardware or nested support blocks that optional gate; TCG fallback is diagnostic only. |
-
-Acceptance requires reviewed evidence for each applicable row, including the physical and licensed-media prerequisites; a historical model result or an incomplete QEMU smoke trace cannot substitute for a missing row.
+Future acceptance criteria are maintained in [PROJECT.md](PROJECT.md#plan-acceptance).
