@@ -511,6 +511,8 @@ fn buildApprovedImageComptime() [12288]u8 {
 
     cb.mmioWrite32(UEFI_SMP_MAILBOX_GPA, 0);
     cb.mmioWrite32(0xFEE0_0310, 0x0100_0000); // ICR2 dest physical APIC ID = 1
+    cb.mmioWrite32(0xFEE0_0300, 0x0000_4500); // ICR INIT assert (Intel SDM INIT-SIPI protocol)
+    cb.mmioWrite32(0xFEE0_0310, 0x0100_0000); // ICR2 dest physical APIC ID = 1
     cb.mmioWrite32(0xFEE0_0300, 0x0000_4620); // ICR SIPI vector 0x20 (GPA 0x20000)
 
     cb.emit(&.{ 0x48, 0xC7, 0xC1, 0x00, 0x2D, 0x31, 0x01 }); // mov rcx, 20000000

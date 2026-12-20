@@ -222,6 +222,7 @@ pub fn init() void {
     setGate(0x20, timer.timerInterrupt, 0x8E);
     setGate(0x21, keyboard.keyboardInterrupt, 0x8E);
     setGate(smp.TLB_SHOOTDOWN_VECTOR, smp.tlbShootdownInterrupt, 0x8E);
+    setGate(smp.VMX_MAINT_VECTOR, smp.vmxMaintInterrupt, 0x8E);
     setGate(0xEF, timer.lapicTimerInterrupt, 0x8E);
     for (0..irq_broker.IRQ_SLOT_COUNT) |i| {
         setGate(irq_broker.IRQ_VECTOR_BASE + @as(u8, @intCast(i)), irq_broker.irq_stubs[i], 0x8E);

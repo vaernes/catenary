@@ -172,29 +172,39 @@ pub const VmGopState = struct {
     }
 };
 
+pub const VIRTIO_PCI_COMMON_OFF: u32 = 0x0800;
+pub const VIRTIO_PCI_COMMON_LEN: u32 = 0x0038;
+pub const VIRTIO_PCI_NOTIFY_OFF: u32 = 0x0900;
+pub const VIRTIO_PCI_NOTIFY_LEN: u32 = 0x0004;
+pub const VIRTIO_PCI_ISR_OFF: u32 = 0x0A00;
+pub const VIRTIO_PCI_ISR_LEN: u32 = 0x0004;
+pub const VIRTIO_PCI_DEVICE_OFF: u32 = 0x0B00;
+pub const VIRTIO_PCI_DEVICE_LEN: u32 = 0x0040;
+
 fn virtioCapDword(reg: u8) u32 {
     return switch (reg) {
         0x34 => 0x0000_0040, // Capabilities Pointer -> 0x40
-        // Cap 1: Common Config (type=1, bar=0, offset=0x0000, len=0x58)
+        // Cap 1: Common Config (type=1, bar=0, offset=0x0800, len=0x38)
         0x40 => 0x0110_5009,
         0x44 => 0x0000_0000,
-        0x48 => 0x0000_0000,
-        0x4C => 0x0000_0058,
-        // Cap 2: Notify (type=2, bar=0, offset=0x0050, len=0x04)
-        0x50 => 0x0214_6009,
+        0x48 => VIRTIO_PCI_COMMON_OFF,
+        0x4C => VIRTIO_PCI_COMMON_LEN,
+        // Cap 2: Notify (type=2, bar=0, offset=0x0900, len=0x04, notify_off_multiplier=0)
+        0x50 => 0x0214_6409,
         0x54 => 0x0000_0000,
-        0x58 => 0x0000_0050,
-        0x5C => 0x0000_0004,
-        // Cap 3: ISR Status (type=3, bar=0, offset=0x0060, len=0x04)
-        0x60 => 0x0310_7009,
-        0x64 => 0x0000_0000,
-        0x68 => 0x0000_0060,
-        0x6C => 0x0000_0004,
-        // Cap 4: Device Config (type=4, bar=0, offset=0x0100, len=0x10)
-        0x70 => 0x0410_0009,
-        0x74 => 0x0000_0000,
-        0x78 => 0x0000_0100,
-        0x7C => 0x0000_0010,
+        0x58 => VIRTIO_PCI_NOTIFY_OFF,
+        0x5C => VIRTIO_PCI_NOTIFY_LEN,
+        0x60 => 0x0000_0000, // notify_off_multiplier = 0
+        // Cap 3: ISR Status (type=3, bar=0, offset=0x0A00, len=0x04)
+        0x64 => 0x0310_7409,
+        0x68 => 0x0000_0000,
+        0x6C => VIRTIO_PCI_ISR_OFF,
+        0x70 => VIRTIO_PCI_ISR_LEN,
+        // Cap 4: Device Config (type=4, bar=0, offset=0x0B00, len=0x40)
+        0x74 => 0x0410_0009,
+        0x78 => 0x0000_0000,
+        0x7C => VIRTIO_PCI_DEVICE_OFF,
+        0x80 => VIRTIO_PCI_DEVICE_LEN,
         else => 0,
     };
 }
@@ -292,6 +302,11 @@ pub const PciBusState = struct {
         self.* = .{};
     }
 
+    pub fn bar0Base(self: *const PciBusState, device: u5) u64 {
+        if (device >= PCI_MAX_BUS0_DEVS) return 0;
+        return @as(u64, self.bar0[device] & ~@as(u32, 0xF));
+    }
+
     pub fn readDword(self: *const PciBusState, addr: u32) u32 {
         return readConfigDword(&self.dev_commands, &self.bar0, &self.bar0_probing, addr);
     }
@@ -373,6 +388,22 @@ pub fn pciReadDword(dev_commands: *const [4]u16, addr: u32) u32 {
 
 pub const PCIE_ECAM_BASE: u64 = 0xB000_0000;
 pub const PCIE_ECAM_SIZE: u64 = 0x0010_0000;
+pub const GUEST_PCI_MMIO_HOLE_START: u64 = PCIE_ECAM_BASE; // 2.75 GiB
+pub const GUEST_PCI_MMIO_HOLE_END: u64 = 0x1_0000_0000; // 4 GiB
+
+/// Returns true iff `gpa` belongs to configured guest RAM while respecting the
+/// below-4 GiB PCI MMIO hole `[0xB000_0000, 0x1_0000_0000)`. Guests larger than
+/// 2.75 GiB have their excess RAM mapped above 4 GiB.
+pub fn isValidGuestRamGpa(guest_ram_bytes: u64, gpa: u64) bool {
+    if (guest_ram_bytes <= GUEST_PCI_MMIO_HOLE_START) {
+        return gpa < guest_ram_bytes;
+    }
+    if (gpa < GUEST_PCI_MMIO_HOLE_START) return true;
+    if (gpa < GUEST_PCI_MMIO_HOLE_END) return false;
+    const high_ram = guest_ram_bytes - GUEST_PCI_MMIO_HOLE_START;
+    const high_end = std.math.add(u64, GUEST_PCI_MMIO_HOLE_END, high_ram) catch return false;
+    return gpa < high_end;
+}
 
 pub fn ecamReadDword(dev_commands: *const [4]u16, offset: u64) u32 {
     const addr = PciBusState.ecamAddr(offset) orelse return 0xFFFF_FFFF;
@@ -525,7 +556,7 @@ pub fn buildGuestAcpiTables(page: *[4096]u8, vcpus: u32) void {
     const mcfg_len: usize = 60;
     const mcfg = page[ACPI_MCFG_OFFSET .. ACPI_MCFG_OFFSET + mcfg_len];
     writeAcpiHeader(mcfg, "MCFG", @intCast(mcfg_len), 1, "CATEMCFG");
-    std.mem.writeInt(u64, mcfg[44..52], 0xE000_0000, .little); // PCIe ECAM base
+    std.mem.writeInt(u64, mcfg[44..52], PCIE_ECAM_BASE, .little); // PCIe ECAM base (matches trapped ECAM)
     std.mem.writeInt(u16, mcfg[52..54], 0, .little); // PCI Segment Group 0
     mcfg[54] = 0; // Start bus 0
     mcfg[55] = 0; // End bus 0
@@ -675,4 +706,34 @@ test "pc_platform: PciBusState BAR0 sizing probe and sub-dword ECAM reads/writes
     try std.testing.expectEqual(@as(u16, 0x0403), bus.dev_commands[2]);
     // Status word in upper 16 bits stays intact.
     try std.testing.expectEqual(@as(u32, 0x0010_0403), bus.ecamRead(dev2 + 0x04, 4));
+    try std.testing.expectEqual(@as(u64, 0xFE00_2000), bus.bar0Base(2));
+}
+
+test "pc_platform: MCFG matches trapped ECAM, PCI hole excludes [0xB000_0000, 4GiB), caps non-overlapping" {
+    var page: [4096]u8 = undefined;
+    buildGuestAcpiTables(&page, 2);
+    const mcfg_ecam = std.mem.readInt(u64, page[ACPI_MCFG_OFFSET + 44 ..][0..8], .little);
+    try std.testing.expectEqual(PCIE_ECAM_BASE, mcfg_ecam);
+
+    // 256 MiB guest stays strictly below 2.75 GiB hole.
+    try std.testing.expect(isValidGuestRamGpa(256 * 1024 * 1024, 0x0FFF_FFFF));
+    try std.testing.expect(!isValidGuestRamGpa(256 * 1024 * 1024, 0x1000_0000));
+    try std.testing.expect(!isValidGuestRamGpa(256 * 1024 * 1024, GUEST_PCI_MMIO_HOLE_START));
+
+    // 4 GiB guest maps [0, 2.75 GiB) and [4 GiB, 5.25 GiB), never inside the PCI hole.
+    const four_gib: u64 = 4 * 1024 * 1024 * 1024;
+    try std.testing.expect(isValidGuestRamGpa(four_gib, GUEST_PCI_MMIO_HOLE_START - 1));
+    try std.testing.expect(!isValidGuestRamGpa(four_gib, GUEST_PCI_MMIO_HOLE_START));
+    try std.testing.expect(!isValidGuestRamGpa(four_gib, 0xFE00_0000));
+    try std.testing.expect(!isValidGuestRamGpa(four_gib, GUEST_PCI_MMIO_HOLE_END - 1));
+    try std.testing.expect(isValidGuestRamGpa(four_gib, GUEST_PCI_MMIO_HOLE_END));
+    try std.testing.expect(isValidGuestRamGpa(four_gib, GUEST_PCI_MMIO_HOLE_END + 0x4FFF_FFFF));
+    try std.testing.expect(!isValidGuestRamGpa(four_gib, GUEST_PCI_MMIO_HOLE_END + 0x5000_0000));
+
+    // Virtio-PCI v1.0 BAR0 regions do not overlap Virtio-MMIO v2 (0x0000..0x01FF) or each other.
+    try std.testing.expect(VIRTIO_PCI_COMMON_OFF >= 0x0200);
+    try std.testing.expect(VIRTIO_PCI_COMMON_OFF + VIRTIO_PCI_COMMON_LEN <= VIRTIO_PCI_NOTIFY_OFF);
+    try std.testing.expect(VIRTIO_PCI_NOTIFY_OFF + VIRTIO_PCI_NOTIFY_LEN <= VIRTIO_PCI_ISR_OFF);
+    try std.testing.expect(VIRTIO_PCI_ISR_OFF + VIRTIO_PCI_ISR_LEN <= VIRTIO_PCI_DEVICE_OFF);
+    try std.testing.expect(VIRTIO_PCI_DEVICE_OFF + VIRTIO_PCI_DEVICE_LEN <= 0x1000);
 }

@@ -116,9 +116,26 @@ pub fn writeMmio(vm_id: u32, offset: u32, val: u32) void {
     st.writeMmio(offset, val);
 }
 
-pub fn raiseIrq(vm_id: u32, gsi: u8) ?u8 {
+pub const Delivery = struct {
+    vector: u8,
+    dest_vcpu: u32,
+};
+
+pub fn routeIrq(vm_id: u32, gsi: u8) ?Delivery {
     const st = stateForVm(vm_id) orelse return null;
-    return st.raiseIrq(gsi);
+    if (gsi >= NUM_REDIR_ENTRIES) return null;
+    const entry = st.redir[gsi];
+    const masked = (entry & (1 << 16)) != 0;
+    if (masked) return null;
+    const vec: u8 = @truncate(entry & 0xFF);
+    if (vec < 16) return null;
+    const raw_dest: u32 = @truncate((entry >> 56) & 0xFF);
+    const dest_vcpu: u32 = if (raw_dest < microvm_registry.MAX_VCPUS) raw_dest else 0;
+    return .{ .vector = vec, .dest_vcpu = dest_vcpu };
+}
+
+pub fn raiseIrq(vm_id: u32, gsi: u8) ?u8 {
+    return if (routeIrq(vm_id, gsi)) |d| d.vector else null;
 }
 
 test "vioapic: ID, VER, and 64-bit redirection table read/write via IOREGSEL/IOWIN" {
@@ -155,4 +172,13 @@ test "vioapic: raiseIrq respects mask bit and programmed vector" {
     // Re-mask GSI 5.
     writeMmio(1, REG_IOWIN, (1 << 16) | 0x0045);
     try t.expectEqual(@as(?u8, null), raiseIrq(1, 5));
+
+    // Verify routeIrq returns both programmed vector and destination APIC ID / vCPU.
+    writeMmio(1, REG_IOREGSEL, IOAPIC_REDTBL_BASE + 11 * 2);
+    writeMmio(1, REG_IOWIN, 0x0000_005B);
+    writeMmio(1, REG_IOREGSEL, IOAPIC_REDTBL_BASE + 11 * 2 + 1);
+    writeMmio(1, REG_IOWIN, 0x0100_0000);
+    const d = routeIrq(1, 11) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(u8, 0x5B), d.vector);
+    try t.expectEqual(@as(u32, 1), d.dest_vcpu);
 }

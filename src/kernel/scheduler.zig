@@ -135,6 +135,7 @@ fn acquireScheduleLock() void {
 
     while (@atomicRmw(bool, &schedule_spinlock, .Xchg, true, .seq_cst)) {
         smp.servicePendingTlbShootdown();
+        smp.servicePendingVmxMaint();
         arch.cpu.pause();
     }
 }
@@ -802,6 +803,7 @@ fn logApTaskExecution(cpu_id: usize, task_idx: usize) void {
 pub fn apScheduleLoop(cpu_id: usize) noreturn {
     while (!@atomicLoad(bool, &scheduler_active, .seq_cst)) {
         smp.servicePendingTlbShootdown();
+        smp.servicePendingVmxMaint();
         arch.cpu.pause();
     }
 
@@ -817,6 +819,7 @@ pub fn apScheduleLoop(cpu_id: usize) noreturn {
 
     while (true) {
         smp.servicePendingTlbShootdown();
+        smp.servicePendingVmxMaint();
         schedule();
         arch.cpu.pause();
     }

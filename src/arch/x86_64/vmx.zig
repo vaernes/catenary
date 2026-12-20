@@ -116,6 +116,8 @@ const VMEXIT_REASON_VMRESUME: u64 = 24;
 const VMEXIT_REASON_VMWRITE: u64 = 25;
 const VMEXIT_REASON_VMXOFF: u64 = 26;
 const VMEXIT_REASON_VMXON: u64 = 27;
+const VMEXIT_REASON_INVEPT: u64 = 50;
+const VMEXIT_REASON_INVVPID: u64 = 53;
 
 const VMCS_GUEST_ES_SELECTOR: u64 = 0x0800;
 const VMCS_GUEST_CS_SELECTOR: u64 = 0x0802;
@@ -664,7 +666,7 @@ fn guestRamBytes(inst: *const microvm_registry.Instance) u64 {
 }
 
 fn isGuestMmioWindow(gpa: u64) bool {
-    return (gpa >= 0xFD00_0000 and gpa < 0xFF00_0000) or
+    return (gpa >= pc_platform.GUEST_PCI_MMIO_HOLE_START and gpa < pc_platform.GUEST_PCI_MMIO_HOLE_END) or
         (gpa >= uefi_firmware.UEFI_ROM_GPA and gpa < uefi_firmware.UEFI_ROM_GPA + uefi_firmware.UEFI_ROM_SIZE);
 }
 
@@ -1016,7 +1018,7 @@ fn invept(invept_type: u64, eptp: u64) bool {
     return vmxInstructionSucceeded(failed);
 }
 
-fn invalidateEptRoot(root_phys: u64) bool {
+fn invalidateEptRootLocal(root_phys: u64) bool {
     if (@import("builtin").is_test) return true;
     const core_id = smp.getCurrentCpuId();
     if (core_id < smp.MAX_CPUS and per_cpu_vmxon[core_id] == null) return true;
@@ -1028,6 +1030,24 @@ fn invalidateEptRoot(root_phys: u64) bool {
     if (supports_single and invept(1, eptp)) return true;
     if (supports_all and invept(2, 0)) return true;
     return !supports_single and !supports_all;
+}
+
+fn handleRemoteVmxMaint(op: smp.VmxMaintOp, arg: u64) void {
+    const core_id = smp.getCurrentCpuId();
+    if (core_id < smp.MAX_CPUS and per_cpu_vmxon[core_id] == null) return;
+    switch (op) {
+        .vmclear => _ = vmclear(arg),
+        .invept => _ = invalidateEptRootLocal(arg),
+        .none => {},
+    }
+}
+
+fn invalidateEptRoot(root_phys: u64) bool {
+    const ok = invalidateEptRootLocal(root_phys);
+    if (!@import("builtin").is_test) {
+        smp.broadcastVmxMaint(.invept, root_phys, null);
+    }
+    return ok;
 }
 
 fn vmxoff() bool {
@@ -1157,6 +1177,8 @@ fn vmexitReasonName(reason: u64) []const u8 {
         VMEXIT_REASON_VMWRITE => "vmwrite",
         VMEXIT_REASON_VMXOFF => "vmxoff",
         VMEXIT_REASON_VMXON => "vmxon",
+        VMEXIT_REASON_INVEPT => "invept",
+        VMEXIT_REASON_INVVPID => "invvpid",
         else => "unknown",
     };
 }
@@ -1417,7 +1439,7 @@ pub fn findGuestPageHpaPublic(gpa: u64) ?u64 {
 fn ensureGuestPageForInstance(inst: *microvm_registry.Instance, gpa: u64) VmxError!u64 {
     if (!isSupportedEptGpa(gpa)) return error.GuestTooLarge;
     const aligned = gpa & 0x000F_FFFF_FFFF_F000;
-    if (aligned >= guestRamBytes(inst) and !isGuestMmioWindow(aligned)) return error.GuestTooLarge;
+    if (!pc_platform.isValidGuestRamGpa(guestRamBytes(inst), aligned) and !isGuestMmioWindow(aligned)) return error.GuestTooLarge;
     if (inst.ept_pml4_phys) |root| {
         if (translateEptGpaToHpa(root, aligned)) |hpa| {
             return hpa & 0x000F_FFFF_FFFF_F000;
@@ -2086,12 +2108,13 @@ fn loadHostState() VmxError!void {
 
 fn loadGuestState(launch: *const GuestLaunchState) VmxError!void {
     serialWrite("VMX: guest G0\n");
+    const CR4_OSXSAVE: u64 = @as(u64, 1) << 18;
     const guest_cr0 = sanitizeCrValue(cpu.readCr0(), IA32_VMX_CR0_FIXED0, IA32_VMX_CR0_FIXED1);
     const linux_boot_cr4_requested: u64 = @as(u64, 1) << 5; // CR4.PAE required for IA-32e paging
-    const guest_cr4_requested = if (guest_linux_entry_active) linux_boot_cr4_requested else cpu.readCr4();
-    const guest_cr4 = sanitizeCrValue(guest_cr4_requested, IA32_VMX_CR4_FIXED0, IA32_VMX_CR4_FIXED1);
+    const guest_cr4_requested = (if (guest_linux_entry_active) linux_boot_cr4_requested else cpu.readCr4()) & ~CR4_OSXSAVE;
+    const guest_cr4 = sanitizeCrValue(guest_cr4_requested, IA32_VMX_CR4_FIXED0, IA32_VMX_CR4_FIXED1) & ~CR4_OSXSAVE;
     const guest_cr4_shadow = guest_cr4;
-    const guest_cr4_mask = if (guest_linux_entry_active) guest_cr4 & ~linux_boot_cr4_requested else 0;
+    const guest_cr4_mask = (if (guest_linux_entry_active) guest_cr4 & ~linux_boot_cr4_requested else 0) | CR4_OSXSAVE;
     const host_efer = cpu.rdmsr(IA32_EFER);
     const guest_efer = host_efer | (1 << 8) | (1 << 10);
 
@@ -2168,31 +2191,43 @@ fn advanceGuestRip() void {
     _ = vmwrite(VMCS_GUEST_RIP, rip + len);
 }
 
-fn handleCpuid(regs: *GuestRegs) void {
-    const leaf = @as(u32, @truncate(regs.rax));
-    const subleaf = @as(u32, @truncate(regs.rcx));
-    var out = cpu.cpuid(leaf, subleaf);
+pub const CpuidRegs = struct {
+    eax: u32,
+    ebx: u32,
+    ecx: u32,
+    edx: u32,
+};
 
-    // Hide KVM and hypervisor presence from the guest so it doesn't try
-    // to use paravirtualized clocks or MSRs that we don't emulate.
+pub fn filterCpuidValues(
+    leaf: u32,
+    subleaf: u32,
+    vcpu_idx: u32,
+    vcpu_count: u32,
+    nested_vmx_enabled: bool,
+    raw: CpuidRegs,
+) CpuidRegs {
+    var out = raw;
+    // Hide KVM and hypervisor presence, XSAVE/AVX (until XSAVE/XRSTOR isolation
+    // is implemented), and VMX (unless explicitly enabled for a support VM).
     if (leaf == 1) {
         out.ecx &= ~@as(u32, 1 << 31); // Clear HYPERVISOR bit
         out.ecx &= ~@as(u32, 1 << 21); // Hide x2APIC; only xAPIC-style behavior is emulated.
         out.ecx &= ~@as(u32, 1 << 24); // Hide TSC-deadline timer; LAPIC deadline MSRs are not emulated.
-        const vcpu_idx = getCurrentVcpuIdx();
-        const vcpu_count: u32 = blk: {
-            if (getCurrentInstanceId()) |vmid| {
-                if (microvm_registry.lookup(vmid)) |inst| break :blk inst.vcpus;
-            }
-            break :blk 1;
-        };
+        out.ecx &= ~@as(u32, (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29)); // FMA, XSAVE, OSXSAVE, AVX, F16C
+        if (!nested_vmx_enabled) {
+            out.ecx &= ~@as(u32, 1 << 5); // Hide VMX
+        }
         out.ebx = (out.ebx & 0x0000_FFFF) | ((vcpu_idx & 0xFF) << 24) | ((vcpu_count & 0xFF) << 16);
         if (vcpu_count > 1) {
             out.edx |= (@as(u32, 1) << 28); // HTT
         } else {
             out.edx &= ~(@as(u32, 1) << 28);
         }
-    } else if (leaf == 0xA) {
+    } else if (leaf == 7 and subleaf == 0) {
+        out.ebx &= ~@as(u32, (1 << 5) | (1 << 16) | (1 << 17) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 30) | (1 << 31));
+        out.ecx &= ~@as(u32, (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14));
+        out.edx &= ~@as(u32, (1 << 2) | (1 << 3) | (1 << 8) | (1 << 22) | (1 << 24) | (1 << 25));
+    } else if (leaf == 0xA or leaf == 0x0D) {
         out.eax = 0;
         out.ebx = 0;
         out.ecx = 0;
@@ -2203,6 +2238,29 @@ fn handleCpuid(regs: *GuestRegs) void {
         out.ecx = 0;
         out.edx = 0;
     }
+    return out;
+}
+
+fn handleCpuid(regs: *GuestRegs) void {
+    const leaf = @as(u32, @truncate(regs.rax));
+    const subleaf = @as(u32, @truncate(regs.rcx));
+    const raw_cpuid = cpu.cpuid(leaf, subleaf);
+    const raw: CpuidRegs = .{
+        .eax = raw_cpuid.eax,
+        .ebx = raw_cpuid.ebx,
+        .ecx = raw_cpuid.ecx,
+        .edx = raw_cpuid.edx,
+    };
+    const vcpu_idx = getCurrentVcpuIdx();
+    var vcpu_count: u32 = 1;
+    var nested_vmx_enabled = false;
+    if (getCurrentInstanceId()) |vmid| {
+        if (microvm_registry.lookup(vmid)) |inst| {
+            vcpu_count = inst.vcpus;
+            nested_vmx_enabled = inst.nested_vmx_enabled;
+        }
+    }
+    const out = filterCpuidValues(leaf, subleaf, vcpu_idx, vcpu_count, nested_vmx_enabled, raw);
 
     regs.rax = out.eax;
     regs.rbx = out.ebx;
@@ -2214,6 +2272,18 @@ fn handleCpuid(regs: *GuestRegs) void {
 fn isCanonicalAddress(addr: u64) bool {
     const top = addr >> 47;
     return top == 0 or top == 0x1FFFF;
+}
+
+fn injectGuestUd() void {
+    // Valid (bit 31) | Hardware Exception (type 3 << 8) | Vector 6 (#UD, no error code)
+    const info: u64 = (1 << 31) | (3 << 8) | 6;
+    _ = vmwrite(VMCS_VM_ENTRY_INTR_INFO, info);
+}
+
+fn isNestedVmxAllowedForCurrentGuest() bool {
+    const vmid = getCurrentInstanceId() orelse return false;
+    const inst = microvm_registry.lookup(vmid) orelse return false;
+    return inst.nested_vmx_enabled;
 }
 
 fn injectGuestGp0() void {
@@ -2648,16 +2718,31 @@ fn handleEptViolation(regs: *GuestRegs) bool {
     const val: u32 = write_st.val;
     const write_width: u8 = write_st.width;
 
-    if (gpa >= VIRTIO_DEV_MMIO_BASE and gpa < VIRTIO_DEV_MMIO_BASE + VIRTIO_DEV_MMIO_SIZE) {
-        const vmid = getCurrentInstanceId() orelse return false;
-        const offset = gpa - VIRTIO_DEV_MMIO_BASE;
+    const active_vmid_bar = getCurrentInstanceId();
+    const bar_inst = if (active_vmid_bar) |id| microvm_registry.findMutable(id) else null;
+    const net_bar0 = if (bar_inst) |inst| blk: {
+        const b = inst.devices.pci.bus.bar0Base(2);
+        break :blk if (b != 0) b else VIRTIO_DEV_MMIO_BASE;
+    } else VIRTIO_DEV_MMIO_BASE;
+    const blk_bar0 = if (bar_inst) |inst| blk: {
+        const b = inst.devices.pci.bus.bar0Base(3);
+        break :blk if (b != 0) b else VIRTIO_BLK_MMIO_BASE;
+    } else VIRTIO_BLK_MMIO_BASE;
+    const gop_bar0 = if (bar_inst) |inst| blk: {
+        const b = inst.devices.pci.bus.bar0Base(1);
+        break :blk if (b != 0) b else pc_platform.GOP_MMIO_BASE;
+    } else pc_platform.GOP_MMIO_BASE;
+
+    if (gpa >= net_bar0 and gpa < net_bar0 + VIRTIO_DEV_MMIO_SIZE) {
+        const vmid = active_vmid_bar orelse return false;
+        const offset = gpa - net_bar0;
         if (is_write) {
-            virtio_net.handleWrite(vmid, offset, val);
+            virtio_net.handleBar0Write(vmid, offset, val);
         } else {
-            completeMmioRead(regs, read_op, virtio_net.handleRead(vmid, offset));
+            completeMmioRead(regs, read_op, virtio_net.handleBar0Read(vmid, offset));
         }
         advanceGuestRip();
-        if (build_options.services_active and ((is_write and offset == 0x050) or (!is_write and offset == 0x060))) {
+        if (build_options.services_active and ((is_write and (offset == 0x050 or offset == pc_platform.VIRTIO_PCI_NOTIFY_OFF)) or (!is_write and (offset == 0x060 or offset == pc_platform.VIRTIO_PCI_ISR_OFF)))) {
             var should_yield = is_write;
             if (!is_write) {
                 virtio_net_isr_polls +%= 1;
@@ -2684,44 +2769,57 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         advanceGuestRip();
         return true;
     }
-    if (gpa >= VIRTIO_BLK_MMIO_BASE and gpa < VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE) {
-        const vmid = getCurrentInstanceId() orelse return false;
-        const offset = gpa - VIRTIO_BLK_MMIO_BASE;
+    if (gpa >= blk_bar0 and gpa < blk_bar0 + VIRTIO_BLK_MMIO_SIZE) {
+        const vmid = active_vmid_bar orelse return false;
+        const offset = gpa - blk_bar0;
         if (is_write) {
-            virtio_blk.handleWrite(vmid, offset, val);
+            virtio_blk.handleBar0Write(vmid, offset, val);
         } else {
-            completeMmioRead(regs, read_op, virtio_blk.handleRead(vmid, offset));
+            completeMmioRead(regs, read_op, virtio_blk.handleBar0Read(vmid, offset));
         }
         advanceGuestRip();
-        if (build_options.services_active and ((is_write and offset == 0x050) or (!is_write and offset == 0x060))) {
+        if (build_options.services_active and ((is_write and (offset == 0x050 or offset == pc_platform.VIRTIO_PCI_NOTIFY_OFF)) or (!is_write and (offset == 0x060 or offset == pc_platform.VIRTIO_PCI_ISR_OFF)))) {
             yieldToHostScheduler(vmid, getCurrentVcpuIdx());
         }
         return true;
     }
     if (gpa >= LAPIC_MMIO_BASE and gpa < LAPIC_MMIO_BASE + LAPIC_MMIO_SIZE) {
         const offset = gpa - LAPIC_MMIO_BASE;
+        const vmid = getCurrentInstanceId() orelse return false;
+        const cur_vcpu = getCurrentVcpuIdx();
         if (is_write) {
-            lapicWrite(offset, val);
-            if (getCurrentInstanceId()) |vmid| {
-                const cur_vcpu = getCurrentVcpuIdx();
-                const action = vlapic.writeMmio(vmid, cur_vcpu, @truncate(offset), val);
-                switch (action) {
-                    .none => {},
-                    .start_ap => |ap| {
-                        serialWrite("VMX: vlapic AP SIPI vector=0x");
-                        printHex(ap.vector);
-                        serialWrite("\n");
-                    },
-                    .inject_fixed => |fx| {
-                        const self_bit: u32 = @as(u32, 1) << @intCast(cur_vcpu & 31);
-                        if ((fx.target_mask & ~self_bit) != 0) {
-                            queuePendingExtIrq(vmid, fx.vector);
+            const action = vlapic.writeMmio(vmid, cur_vcpu, @truncate(offset), val);
+            switch (action) {
+                .none => {},
+                .start_ap => |ap| {
+                    if (!@import("builtin").is_test) {
+                        const entry_gpa = @as(u64, ap.vector) << 12;
+                        if (microvm_registry.findMutable(vmid)) |inst| {
+                            if (ap.target_vcpu >= 1 and ap.target_vcpu < inst.vcpus and ap.target_vcpu < microvm_registry.MAX_VCPUS and !inst.ap_vcpu_started[ap.target_vcpu]) {
+                                inst.ap_vcpu_started[ap.target_vcpu] = true;
+                                inst.ap_vcpu_rip[ap.target_vcpu] = entry_gpa;
+                                const online_cpus = @max(smp.getCpuCount(), 1);
+                                const ap_core: u8 = @intCast((smp.getCurrentCpuId() + ap.target_vcpu) % online_cpus);
+                                serialWrite("VMX: LAPIC SIPI waking AP vCPU\n");
+                                const scheduler = @import("../../kernel/scheduler.zig");
+                                _ = scheduler.spawnWithVmx(null, true, vmid, ap.target_vcpu, ap_core) catch {
+                                    inst.ap_vcpu_started[ap.target_vcpu] = false;
+                                };
+                            }
                         }
-                    },
-                }
+                    }
+                },
+                .inject_fixed => |fx| {
+                    // vlapic.writeMmio already set IRR on every active target vCPU.
+                    _ = fx;
+                },
+                .inject_nmi => |mask| {
+                    // vlapic.writeMmio already set nmi_pending on every active target vCPU.
+                    _ = mask;
+                },
             }
         } else {
-            completeMmioRead(regs, read_op, lapicRead(offset));
+            completeMmioRead(regs, read_op, vlapic.readMmio(vmid, cur_vcpu, @truncate(offset)));
         }
         advanceGuestRip();
         return true;
@@ -2737,10 +2835,10 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         advanceGuestRip();
         return true;
     }
-    if (gpa >= pc_platform.GOP_MMIO_BASE and gpa < pc_platform.GOP_MMIO_BASE + pc_platform.GOP_MMIO_SIZE) {
-        const vmid = getCurrentInstanceId() orelse return false;
-        const inst = microvm_registry.findMutable(vmid) orelse return false;
-        const offset = gpa - pc_platform.GOP_MMIO_BASE;
+    if (gpa >= gop_bar0 and gpa < gop_bar0 + pc_platform.GOP_MMIO_SIZE) {
+        _ = active_vmid_bar orelse return false;
+        const inst = bar_inst orelse return false;
+        const offset = gpa - gop_bar0;
         if (is_write) {
             inst.devices.gop.mmioWrite(offset, val);
         } else {
@@ -2834,7 +2932,8 @@ fn handleEptViolation(regs: *GuestRegs) bool {
     const vmid = getCurrentInstanceId() orelse return false;
     const inst = microvm_registry.findMutable(vmid) orelse return false;
     const guest_ram_bytes = guestRamBytes(inst);
-    if (gpa >= guest_ram_bytes and !isGuestMmioWindow(gpa)) {
+    const is_valid_ram = pc_platform.isValidGuestRamGpa(guest_ram_bytes, gpa);
+    if (!is_valid_ram and !isGuestMmioWindow(gpa)) {
         smp.serialAcquire();
         serialWrite("VMX: guest GPA exceeds configured RAM vm=");
         printDec(vmid);
@@ -2847,14 +2946,18 @@ fn handleEptViolation(regs: *GuestRegs) bool {
         return false;
     }
     const page_size: u64 = pmm.PAGE_SIZE;
-    const pages_to_map = if (gpa >= guest_ram_bytes)
+    const pages_to_map = if (!is_valid_ram)
         1
     else blk: {
-        const remaining_pages = (guest_ram_bytes - window_base + page_size - 1) / page_size;
+        const max_end = if (gpa < pc_platform.GUEST_PCI_MMIO_HOLE_START)
+            @min(guest_ram_bytes, pc_platform.GUEST_PCI_MMIO_HOLE_START)
+        else
+            pc_platform.GUEST_PCI_MMIO_HOLE_END + (guest_ram_bytes - pc_platform.GUEST_PCI_MMIO_HOLE_START);
+        const remaining_pages = (max_end - window_base + page_size - 1) / page_size;
         break :blk @min(window_pages, @as(usize, @intCast(remaining_pages)));
     };
 
-    const map_base = if (gpa >= guest_ram_bytes)
+    const map_base = if (!is_valid_ram)
         (gpa & ~@as(u64, 0xFFF))
     else
         window_base;
@@ -2878,19 +2981,30 @@ fn handleEptMisconfig(regs: *GuestRegs) bool {
     const read_op: ?mmio_decode.ReadOp = if (!is_write) fetchMmioReadOp() else null;
     const val: u32 = if (is_write) decodeTrappedMmioWrite(regs).val else 0;
 
-    if (gpa >= VIRTIO_DEV_MMIO_BASE and gpa < VIRTIO_DEV_MMIO_BASE + VIRTIO_DEV_MMIO_SIZE) {
-        const vmid = getCurrentInstanceId() orelse return false;
-        const offset = gpa - VIRTIO_DEV_MMIO_BASE;
+    const active_vmid_mc = getCurrentInstanceId();
+    const mc_inst = if (active_vmid_mc) |id| microvm_registry.findMutable(id) else null;
+    const net_bar0_mc = if (mc_inst) |inst| blk: {
+        const b = inst.devices.pci.bus.bar0Base(2);
+        break :blk if (b != 0) b else VIRTIO_DEV_MMIO_BASE;
+    } else VIRTIO_DEV_MMIO_BASE;
+    const blk_bar0_mc = if (mc_inst) |inst| blk: {
+        const b = inst.devices.pci.bus.bar0Base(3);
+        break :blk if (b != 0) b else VIRTIO_BLK_MMIO_BASE;
+    } else VIRTIO_BLK_MMIO_BASE;
+
+    if (gpa >= net_bar0_mc and gpa < net_bar0_mc + VIRTIO_DEV_MMIO_SIZE) {
+        const vmid = active_vmid_mc orelse return false;
+        const offset = gpa - net_bar0_mc;
         if (is_write) {
-            virtio_net.handleWrite(vmid, offset, val);
+            virtio_net.handleBar0Write(vmid, offset, val);
         } else {
-            completeMmioRead(regs, read_op, virtio_net.handleRead(vmid, offset));
+            completeMmioRead(regs, read_op, virtio_net.handleBar0Read(vmid, offset));
         }
         advanceGuestRip();
         return true;
     }
     if (gpa >= virtio_rng.MMIO_BASE_GPA and gpa < virtio_rng.MMIO_BASE_GPA + virtio_rng.MMIO_SIZE) {
-        const vmid = getCurrentInstanceId() orelse return false;
+        const vmid = active_vmid_mc orelse return false;
         const offset = gpa - virtio_rng.MMIO_BASE_GPA;
         if (is_write) {
             if (virtio_rng.mmioWrite(vmid, offset, val)) {
@@ -2904,13 +3018,13 @@ fn handleEptMisconfig(regs: *GuestRegs) bool {
         advanceGuestRip();
         return true;
     }
-    if (gpa >= VIRTIO_BLK_MMIO_BASE and gpa < VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE) {
-        const vmid = getCurrentInstanceId() orelse return false;
-        const offset = gpa - VIRTIO_BLK_MMIO_BASE;
+    if (gpa >= blk_bar0_mc and gpa < blk_bar0_mc + VIRTIO_BLK_MMIO_SIZE) {
+        const vmid = active_vmid_mc orelse return false;
+        const offset = gpa - blk_bar0_mc;
         if (is_write) {
-            virtio_blk.handleWrite(vmid, offset, val);
+            virtio_blk.handleBar0Write(vmid, offset, val);
         } else {
-            completeMmioRead(regs, read_op, virtio_blk.handleRead(vmid, offset));
+            completeMmioRead(regs, read_op, virtio_blk.handleBar0Read(vmid, offset));
         }
         advanceGuestRip();
         return true;
@@ -3224,13 +3338,23 @@ fn handlePort61(maybe_inst: ?*microvm_registry.Instance, is_in: bool, regs: *Gue
 
 fn tryInjectTimerIrq() void {
     const interruptibility = vmread(VMCS_GUEST_INTERRUPTIBILITY) orelse return;
-    if (lapic_nmi_pending) {
+    const core_id = smp.getCurrentCpuId();
+    const cur_vcpu = getCurrentVcpuIdx();
+    const active_vmid = if (core_id < smp.MAX_CPUS) current_instance_per_cpu[core_id] else current_instance_id;
+    const maybe_inst = if (active_vmid) |id| microvm_registry.findMutable(id) else null;
+
+    const vlapic_nmi = if (active_vmid) |id| vlapic.hasPendingNmi(id, cur_vcpu) else false;
+    if (vlapic_nmi or (cur_vcpu == 0 and lapic_nmi_pending)) {
         if ((interruptibility & (@as(u64, 1) << 3)) == 0) {
             const entry_info: u64 = @as(u64, X86_NMI_VECTOR) |
                 (VM_ENTRY_INTR_TYPE_NMI << 8) |
                 (@as(u64, 1) << 31);
             _ = vmwrite(VMCS_VM_ENTRY_INTR_INFO, entry_info);
-            lapic_nmi_pending = false;
+            if (vlapic_nmi) {
+                if (active_vmid) |id| _ = vlapic.consumePendingNmi(id, cur_vcpu);
+            } else {
+                lapic_nmi_pending = false;
+            }
             return;
         }
         return;
@@ -3239,18 +3363,13 @@ fn tryInjectTimerIrq() void {
     const rflags = vmread(VMCS_GUEST_RFLAGS) orelse return;
     const guest_interruptible = (rflags & (1 << 9)) != 0 and (interruptibility & 0x3) == 0;
 
-    const core_id = smp.getCurrentCpuId();
-    const active_vmid = if (core_id < smp.MAX_CPUS) current_instance_per_cpu[core_id] else current_instance_id;
-    const maybe_inst = if (active_vmid) |id| microvm_registry.findMutable(id) else null;
-
-    // Drain any queued external device IRQs (Virtio-Blk, Virtio-Net, etc.) that arrived
-    // while IF=0, during an interrupt shadow, or on another host CPU.
+    // 1. Unified vLAPIC IRR vectors (Fixed IPIs, IOAPIC-routed IRQs, LVT timer).
     if (active_vmid) |id| {
-        if (hasPendingExtIrq(id)) {
+        if (vlapic.hasPendingVector(id, cur_vcpu)) {
             if (guest_interruptible) {
-                if (popPendingExtIrq(id)) |vec| {
+                if (vlapic.consumeNextVector(id, cur_vcpu)) |vec| {
                     _ = vmwrite(VMCS_VM_ENTRY_INTR_INFO, @as(u64, vec) | (VM_ENTRY_INTR_TYPE_EXTERNAL << 8) | (1 << 31));
-                    if (hasPendingExtIrq(id)) {
+                    if (vlapic.hasPendingVector(id, cur_vcpu) or hasPendingExtIrqForVcpu(id, cur_vcpu)) {
                         if (vmread(VMCS_CTRL_CPU_BASED)) |proc| {
                             _ = vmwrite(VMCS_CTRL_CPU_BASED, proc | PRIMARY_CTL_INTERRUPT_WINDOW);
                         }
@@ -3265,24 +3384,50 @@ fn tryInjectTimerIrq() void {
         }
     }
 
+    // 2. Drain any queued external device IRQs targeting this vCPU.
+    if (active_vmid) |id| {
+        if (hasPendingExtIrqForVcpu(id, cur_vcpu)) {
+            if (guest_interruptible) {
+                if (popPendingExtIrqForVcpu(id, cur_vcpu)) |vec| {
+                    _ = vmwrite(VMCS_VM_ENTRY_INTR_INFO, @as(u64, vec) | (VM_ENTRY_INTR_TYPE_EXTERNAL << 8) | (1 << 31));
+                    if (hasPendingExtIrqForVcpu(id, cur_vcpu)) {
+                        if (vmread(VMCS_CTRL_CPU_BASED)) |proc| {
+                            _ = vmwrite(VMCS_CTRL_CPU_BASED, proc | PRIMARY_CTL_INTERRUPT_WINDOW);
+                        }
+                    }
+                    return;
+                }
+            } else {
+                const proc = vmread(VMCS_CTRL_CPU_BASED) orelse return;
+                _ = vmwrite(VMCS_CTRL_CPU_BASED, proc | PRIMARY_CTL_INTERRUPT_WINDOW);
+                return;
+            }
+        }
+    }
+
+    if (cur_vcpu != 0) return;
+
     const irq4_pending: bool = if (active_vmid) |id|
         microvm_registry.consoleUartInterruptPending(id, guest_interruptible)
     else
         serial_irq4_pending;
 
     // Inject COM1 THRE / RDA interrupt (IRQ4) when the ttyS0 driver has interrupts enabled.
-    // This drives interrupt-mode TX so userspace write() calls reach the serial port.
     if (irq4_pending) {
         if (guest_interruptible) {
-            const pic_base: u8 = if (maybe_inst) |inst| inst.devices.pic.master_vector_base else pic_master_vector_base;
-            const vector: u64 = @as(u64, pic_base) + 4;
+            const vector: u64 = blk: {
+                if (active_vmid) |id| {
+                    if (vioapic.routeIrq(id, 4)) |d| break :blk d.vector;
+                }
+                const pic_base: u8 = if (maybe_inst) |inst| inst.devices.pic.master_vector_base else pic_master_vector_base;
+                break :blk @as(u64, pic_base) + 4;
+            };
             _ = vmwrite(VMCS_VM_ENTRY_INTR_INFO, vector | (VM_ENTRY_INTR_TYPE_EXTERNAL << 8) | (1 << 31));
             if (active_vmid == null) {
                 serial_irq4_pending = false;
             }
             return; // one interrupt per VMENTRY
         }
-        // Interrupt window will let us retry
         const proc = vmread(VMCS_CTRL_CPU_BASED) orelse return;
         _ = vmwrite(VMCS_CTRL_CPU_BASED, proc | PRIMARY_CTL_INTERRUPT_WINDOW);
         return;
@@ -3291,9 +3436,7 @@ fn tryInjectTimerIrq() void {
     const pit_timer_pending: bool = if (maybe_inst) |inst| inst.devices.pit.timer_irq_pending else timer_irq_pending;
     if (!pit_timer_pending) return;
 
-    // Guest must have IF=1 and no STI/MOV-SS blocking
     if (!guest_interruptible) {
-        // Enable interrupt-window exiting to retry when guest becomes interruptible
         const proc = vmread(VMCS_CTRL_CPU_BASED) orelse return;
         _ = vmwrite(VMCS_CTRL_CPU_BASED, proc | PRIMARY_CTL_INTERRUPT_WINDOW);
         if (timer_inject_count == 0) {
@@ -3306,9 +3449,13 @@ fn tryInjectTimerIrq() void {
         return;
     }
 
-    // Inject timer interrupt: IRQ 0 → vector = pic_master_vector_base
-    const pic_base: u8 = if (maybe_inst) |inst| inst.devices.pic.master_vector_base else pic_master_vector_base;
-    const vector: u64 = pic_base;
+    const vector: u64 = blk: {
+        if (active_vmid) |id| {
+            if (vioapic.routeIrq(id, 0)) |d| break :blk d.vector;
+        }
+        const pic_base: u8 = if (maybe_inst) |inst| inst.devices.pic.master_vector_base else pic_master_vector_base;
+        break :blk pic_base;
+    };
     const entry_info: u64 = vector | (VM_ENTRY_INTR_TYPE_EXTERNAL << 8) | (1 << 31);
     _ = vmwrite(VMCS_VM_ENTRY_INTR_INFO, entry_info);
     if (maybe_inst) |inst| {
@@ -3329,11 +3476,16 @@ fn tryInjectTimerIrq() void {
 fn handlePreemptionTimerExit() bool {
     timer_exit_count += 1;
     const core_id = smp.getCurrentCpuId();
+    const cur_vcpu = getCurrentVcpuIdx();
     const active_vmid = if (core_id < smp.MAX_CPUS) current_instance_per_cpu[core_id] else current_instance_id;
     const maybe_inst = if (active_vmid) |id| microvm_registry.findMutable(id) else null;
 
+    if (active_vmid) |id| {
+        _ = vlapic.tickTimer(id, cur_vcpu, 1000);
+    }
+
     const is_pit_configured = if (maybe_inst) |inst| inst.devices.pit.configured else pit_configured;
-    if (is_pit_configured) {
+    if (cur_vcpu == 0 and is_pit_configured) {
         if (maybe_inst) |inst| {
             inst.devices.pit.timer_irq_pending = true;
         } else {
@@ -3454,6 +3606,10 @@ fn handleCrAccess(regs: *GuestRegs) void {
             _ = vmwrite(VMCS_GUEST_CR0, sanitized);
             _ = vmwrite(VMCS_CTRL_CR0_READ_SHADOW, val);
         } else if (cr_num == 4) {
+            if ((val & (@as(u64, 1) << 18)) != 0) {
+                injectGuestGp0();
+                return;
+            }
             const sanitized = sanitizeCrValue(val, IA32_VMX_CR4_FIXED0, IA32_VMX_CR4_FIXED1);
             _ = vmwrite(VMCS_GUEST_CR4, sanitized);
             _ = vmwrite(VMCS_CTRL_CR4_READ_SHADOW, val);
@@ -3540,6 +3696,9 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
             } else if (vec == smp.TLB_SHOOTDOWN_VECTOR) {
                 smp.catenary_tlbShootdownBridge();
                 return true;
+            } else if (vec == smp.VMX_MAINT_VECTOR) {
+                smp.catenary_vmxMaintBridge();
+                return true;
             } else if (vec == smp.LAPIC_TIMER_VECTOR) {
                 smp.lapicEoi();
             } else if (vec >= 0x40 and vec < 0x50) {
@@ -3559,22 +3718,9 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
             return true;
         },
         VMEXIT_REASON_XSETBV => {
-            const ecx = @as(u32, @truncate(regs.rcx));
-            const eax = @as(u32, @truncate(regs.rax));
-            const edx = @as(u32, @truncate(regs.rdx));
-            const val = (@as(u64, edx) << 32) | eax;
-            // Validate XCR0 write before executing in Ring 0 to prevent host #GP crash.
-            const guest_cpl = (vmread(VMCS_GUEST_CS_SELECTOR) orelse 0) & 3;
-            const supported = cpu.cpuid(0x0D, 0);
-            const host_xcr0_mask = (@as(u64, supported.edx) << 32) | supported.eax;
-            const valid_xcr0 = guest_cpl == 0 and ecx == 0 and (val & 1) != 0 and
-                ((val & 4) == 0 or (val & 2) != 0) and (val & ~host_xcr0_mask) == 0;
-            if (!valid_xcr0) {
-                injectGuestGp0();
-                return true;
-            }
-            cpu.xsetbv(ecx, val);
-            advanceGuestRip();
+            // XSAVE/AVX is hidden from guests until host/guest XCR0 & XSAVE/XRSTOR
+            // context switching is implemented; reject XSETBV with #UD.
+            injectGuestUd();
             return true;
         },
         VMEXIT_REASON_EPT_VIOLATION => {
@@ -3595,21 +3741,50 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
         },
         VMEXIT_REASON_HLT => {
             advanceGuestRip();
-            // Linux often HLTs when idling. We should trigger a timer interrupt
-            // to ensure it doesn't sleep forever if we haven't injected one recently.
             const core_id = smp.getCurrentCpuId();
             const cur_vcpu = getCurrentVcpuIdx();
             const active_vmid = if (core_id < smp.MAX_CPUS) current_instance_per_cpu[core_id] else current_instance_id;
             const maybe_inst = if (active_vmid) |id| microvm_registry.findMutable(id) else null;
             if (cur_vcpu >= 1 and cur_vcpu < microvm_registry.MAX_VCPUS) {
-                if (maybe_inst) |inst| {
-                    inst.ap_vcpu_halted[cur_vcpu] = true;
-                    if (inst.ap_vmcs_phys[cur_vcpu]) |ap_vmcs| {
-                        _ = vmclear(ap_vmcs);
-                        inst.ap_vmcs_active_cpu[cur_vcpu] = null;
+                const vmid = active_vmid orelse return false;
+                const guest_rflags = vmread(VMCS_GUEST_RFLAGS) orelse 0;
+                const guest_if = (guest_rflags & (1 << 9)) != 0;
+                if (!guest_if) {
+                    if (maybe_inst) |inst| {
+                        if (!inst.ap_vcpu_halted[cur_vcpu]) {
+                            inst.ap_vcpu_halted[cur_vcpu] = true;
+                            serialWrite("VMX: AP vCPU halted cleanly\n");
+                        }
+                    }
+                    while (microvm_registry.isRunning(vmid)) {
+                        if (vlapic.hasPendingNmi(vmid, cur_vcpu)) {
+                            if (maybe_inst) |inst| inst.ap_vcpu_halted[cur_vcpu] = false;
+                            tryInjectTimerIrq();
+                            return true;
+                        }
+                        if (build_options.services_active) {
+                            yieldToHostScheduler(active_vmid, cur_vcpu);
+                        } else {
+                            cpu.pause();
+                        }
+                    }
+                    return false;
+                }
+                while (microvm_registry.isRunning(vmid)) {
+                    _ = vlapic.tickTimer(vmid, cur_vcpu, 1000);
+                    if (vlapic.hasPendingVector(vmid, cur_vcpu) or
+                        hasPendingExtIrqForVcpu(vmid, cur_vcpu) or
+                        vlapic.hasPendingNmi(vmid, cur_vcpu))
+                    {
+                        tryInjectTimerIrq();
+                        return true;
+                    }
+                    if (build_options.services_active) {
+                        yieldToHostScheduler(active_vmid, cur_vcpu);
+                    } else {
+                        cpu.pause();
                     }
                 }
-                serialWrite("VMX: AP vCPU halted cleanly\n");
                 return false;
             }
             if (maybe_inst) |inst| {
@@ -3640,90 +3815,82 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
         VMEXIT_REASON_INIT_SIGNAL => {
             return true;
         },
-        VMEXIT_REASON_VMCALL => {
-            // Emulate nested L1 hypercall or report unsupported to guest
-            advanceGuestRip();
-            return true;
-        },
-        VMEXIT_REASON_VMXON => {
+        VMEXIT_REASON_VMCALL,
+        VMEXIT_REASON_VMCLEAR,
+        VMEXIT_REASON_VMLAUNCH,
+        VMEXIT_REASON_VMPTRLD,
+        VMEXIT_REASON_VMPTRST,
+        VMEXIT_REASON_VMREAD,
+        VMEXIT_REASON_VMRESUME,
+        VMEXIT_REASON_VMWRITE,
+        VMEXIT_REASON_VMXOFF,
+        VMEXIT_REASON_VMXON,
+        VMEXIT_REASON_INVEPT,
+        VMEXIT_REASON_INVVPID,
+        => {
+            if (!isNestedVmxAllowedForCurrentGuest()) {
+                injectGuestUd();
+                return true;
+            }
+            if (reason != VMEXIT_REASON_VMCALL) {
+                const guest_cpl = (vmread(VMCS_GUEST_CS_SELECTOR) orelse 0) & 3;
+                if (guest_cpl != 0) {
+                    injectGuestGp0();
+                    return true;
+                }
+            }
             const nested_vmx = @import("../../vmm/nested_vmx.zig");
             if (getCurrentInstanceId()) |vmid| {
-                _ = nested_vmx.handleVmxon(vmid, regs.rax) catch {};
-                smp.serialAcquire();
-                serialWrite("VMX: nested VMXON executed for VM ");
-                printDec(vmid);
-                serialWrite("\n");
-                smp.serialRelease();
+                switch (reason) {
+                    VMEXIT_REASON_VMXON => {
+                        _ = nested_vmx.handleVmxon(vmid, regs.rax) catch {};
+                        smp.serialAcquire();
+                        serialWrite("VMX: nested VMXON executed for VM ");
+                        printDec(vmid);
+                        serialWrite("\n");
+                        smp.serialRelease();
+                    },
+                    VMEXIT_REASON_VMXOFF => {
+                        _ = nested_vmx.handleVmxoff(vmid) catch {};
+                        smp.serialAcquire();
+                        serialWrite("VMX: nested VMXOFF executed for VM ");
+                        printDec(vmid);
+                        serialWrite("\n");
+                        smp.serialRelease();
+                    },
+                    VMEXIT_REASON_VMPTRLD => {
+                        _ = nested_vmx.handleVmptrld(vmid, regs.rax) catch {};
+                        smp.serialAcquire();
+                        serialWrite("VMX: nested VMPTRLD executed for VM ");
+                        printDec(vmid);
+                        serialWrite("\n");
+                        smp.serialRelease();
+                    },
+                    VMEXIT_REASON_VMCLEAR => {
+                        _ = nested_vmx.handleVmclear(vmid, regs.rax) catch {};
+                    },
+                    VMEXIT_REASON_VMLAUNCH => {
+                        _ = nested_vmx.handleVmlaunch(vmid) catch {};
+                        smp.serialAcquire();
+                        serialWrite("VMX: nested VMLAUNCH executed for VM ");
+                        printDec(vmid);
+                        serialWrite("\n");
+                        smp.serialRelease();
+                    },
+                    VMEXIT_REASON_VMRESUME => {
+                        _ = nested_vmx.handleVmresume(vmid) catch {};
+                        smp.serialAcquire();
+                        serialWrite("VMX: nested VMRESUME executed for VM ");
+                        printDec(vmid);
+                        serialWrite("\n");
+                        smp.serialRelease();
+                    },
+                    VMEXIT_REASON_VMREAD => {
+                        regs.rax = 0;
+                    },
+                    else => {},
+                }
             }
-            advanceGuestRip();
-            return true;
-        },
-        VMEXIT_REASON_VMXOFF => {
-            const nested_vmx = @import("../../vmm/nested_vmx.zig");
-            if (getCurrentInstanceId()) |vmid| {
-                _ = nested_vmx.handleVmxoff(vmid) catch {};
-                smp.serialAcquire();
-                serialWrite("VMX: nested VMXOFF executed for VM ");
-                printDec(vmid);
-                serialWrite("\n");
-                smp.serialRelease();
-            }
-            advanceGuestRip();
-            return true;
-        },
-        VMEXIT_REASON_VMPTRLD => {
-            const nested_vmx = @import("../../vmm/nested_vmx.zig");
-            if (getCurrentInstanceId()) |vmid| {
-                _ = nested_vmx.handleVmptrld(vmid, regs.rax) catch {};
-                smp.serialAcquire();
-                serialWrite("VMX: nested VMPTRLD executed for VM ");
-                printDec(vmid);
-                serialWrite("\n");
-                smp.serialRelease();
-            }
-            advanceGuestRip();
-            return true;
-        },
-        VMEXIT_REASON_VMCLEAR => {
-            const nested_vmx = @import("../../vmm/nested_vmx.zig");
-            if (getCurrentInstanceId()) |vmid| {
-                _ = nested_vmx.handleVmclear(vmid, regs.rax) catch {};
-            }
-            advanceGuestRip();
-            return true;
-        },
-        VMEXIT_REASON_VMLAUNCH => {
-            const nested_vmx = @import("../../vmm/nested_vmx.zig");
-            if (getCurrentInstanceId()) |vmid| {
-                _ = nested_vmx.handleVmlaunch(vmid) catch {};
-                smp.serialAcquire();
-                serialWrite("VMX: nested VMLAUNCH executed for VM ");
-                printDec(vmid);
-                serialWrite("\n");
-                smp.serialRelease();
-            }
-            advanceGuestRip();
-            return true;
-        },
-        VMEXIT_REASON_VMRESUME => {
-            const nested_vmx = @import("../../vmm/nested_vmx.zig");
-            if (getCurrentInstanceId()) |vmid| {
-                _ = nested_vmx.handleVmresume(vmid) catch {};
-                smp.serialAcquire();
-                serialWrite("VMX: nested VMRESUME executed for VM ");
-                printDec(vmid);
-                serialWrite("\n");
-                smp.serialRelease();
-            }
-            advanceGuestRip();
-            return true;
-        },
-        VMEXIT_REASON_VMREAD => {
-            regs.rax = 0;
-            advanceGuestRip();
-            return true;
-        },
-        VMEXIT_REASON_VMWRITE => {
             advanceGuestRip();
             return true;
         },
@@ -3737,8 +3904,12 @@ fn dispatchVmexit(regs: *GuestRegs) bool {
     }
 }
 
+var ingress_drain_lock: bool = false;
+
 fn drainMicrovmIngress(active_vmid: ?u32) void {
     const vmid = active_vmid orelse return;
+    if (@atomicRmw(bool, &ingress_drain_lock, .Xchg, true, .seq_cst)) return;
+    defer @atomicStore(bool, &ingress_drain_lock, false, .seq_cst);
     while (microvm_bridge.dequeueForVm(vmid)) |entry| {
         virtio_net.injectPacket(entry.microvm_id, dipc.payloadSliceFromPage(vmx_hhdm_offset, entry.page_phys));
         dipc.freePageMessage(entry.page_phys);
@@ -3864,16 +4035,14 @@ fn yieldToHostScheduler(vmid: ?u32, cur_vcpu: u32) void {
 pub export fn catenary_vmx_vmexit_bridge(regs: *GuestRegs) u8 {
     const tsc_end = cpu.rdtsc();
     smp.servicePendingTlbShootdown();
+    smp.servicePendingVmxMaint();
     const core_id = smp.getCurrentCpuId();
     const active_vmid = if (core_id < smp.MAX_CPUS) current_instance_per_cpu[core_id] else current_instance_id;
     const start_tsc = if (core_id < smp.MAX_CPUS) per_cpu_vmx_start_tsc[core_id] else vmx_start_tsc;
     if (start_tsc != 0) {
         const delta = tsc_end -% start_tsc;
         if (active_vmid) |id| {
-            if (microvm_registry.findMutable(id)) |inst| {
-                inst.cpu_cycles += delta;
-                inst.exit_count += 1;
-            }
+            microvm_registry.recordExitStats(id, delta);
         }
     }
 
@@ -3925,7 +4094,7 @@ pub export fn catenary_vmx_vmexit_bridge(regs: *GuestRegs) u8 {
         }
     }
 
-    if (should_resume and cur_vcpu == 0) {
+    if (should_resume) {
         drainMicrovmIngress(active_vmid);
     }
 
@@ -3961,9 +4130,7 @@ pub export fn catenary_vmx_vmexit_bridge(regs: *GuestRegs) u8 {
                 }
             }
         }
-        if (cur_vcpu == 0) {
-            tryInjectTimerIrq();
-        }
+        tryInjectTimerIrq();
         const now = cpu.rdtsc();
         if (core_id < smp.MAX_CPUS) {
             per_cpu_vmx_start_tsc[core_id] = now;
@@ -4088,38 +4255,48 @@ fn vmexitStub() callconv(.naked) noreturn {
     );
 }
 
-var pending_ext_irqs: [microvm_registry.TARGET_INSTANCES][4]u64 = @splat(@splat(0));
+var pending_ext_irqs: [microvm_registry.TARGET_INSTANCES][microvm_registry.MAX_VCPUS][4]u64 = @splat(@splat(@splat(0)));
 
 fn vmIrqSlot(vmid: u32) ?usize {
     if (vmid == 0 or vmid > microvm_registry.TARGET_INSTANCES) return null;
     return @as(usize, vmid - 1);
 }
 
-pub fn queuePendingExtIrq(vmid: u32, vector: u8) void {
-    if (vector < 32) return;
+pub fn queuePendingExtIrqForVcpu(vmid: u32, vcpu_idx: u32, vector: u8) void {
+    if (vector < 32 or vcpu_idx >= microvm_registry.MAX_VCPUS) return;
     const slot = vmIrqSlot(vmid) orelse return;
     const word = @as(usize, vector >> 6);
     const bit = @as(u64, 1) << @as(u6, @intCast(vector & 63));
-    _ = @atomicRmw(u64, &pending_ext_irqs[slot][word], .Or, bit, .seq_cst);
+    _ = @atomicRmw(u64, &pending_ext_irqs[slot][vcpu_idx][word], .Or, bit, .seq_cst);
 }
 
-pub fn hasPendingExtIrq(vmid: u32) bool {
+pub fn queuePendingExtIrq(vmid: u32, vector: u8) void {
+    queuePendingExtIrqForVcpu(vmid, 0, vector);
+}
+
+pub fn hasPendingExtIrqForVcpu(vmid: u32, vcpu_idx: u32) bool {
+    if (vcpu_idx >= microvm_registry.MAX_VCPUS) return false;
     const slot = vmIrqSlot(vmid) orelse return false;
     for (0..4) |w| {
-        if (@atomicLoad(u64, &pending_ext_irqs[slot][w], .seq_cst) != 0) return true;
+        if (@atomicLoad(u64, &pending_ext_irqs[slot][vcpu_idx][w], .seq_cst) != 0) return true;
     }
     return false;
 }
 
-pub fn popPendingExtIrq(vmid: u32) ?u8 {
+pub fn hasPendingExtIrq(vmid: u32) bool {
+    return hasPendingExtIrqForVcpu(vmid, 0);
+}
+
+pub fn popPendingExtIrqForVcpu(vmid: u32, vcpu_idx: u32) ?u8 {
+    if (vcpu_idx >= microvm_registry.MAX_VCPUS) return null;
     const slot = vmIrqSlot(vmid) orelse return null;
     for (0..4) |w| {
         while (true) {
-            const mask = @atomicLoad(u64, &pending_ext_irqs[slot][w], .seq_cst);
+            const mask = @atomicLoad(u64, &pending_ext_irqs[slot][vcpu_idx][w], .seq_cst);
             if (mask == 0) break;
             const bit_idx: u6 = @intCast(@ctz(mask));
             const bit = @as(u64, 1) << bit_idx;
-            if (@cmpxchgWeak(u64, &pending_ext_irqs[slot][w], mask, mask & ~bit, .seq_cst, .seq_cst) == null) {
+            if (@cmpxchgWeak(u64, &pending_ext_irqs[slot][vcpu_idx][w], mask, mask & ~bit, .seq_cst, .seq_cst) == null) {
                 return @as(u8, @intCast(w * 64 + bit_idx));
             }
         }
@@ -4127,14 +4304,60 @@ pub fn popPendingExtIrq(vmid: u32) ?u8 {
     return null;
 }
 
+pub fn popPendingExtIrq(vmid: u32) ?u8 {
+    return popPendingExtIrqForVcpu(vmid, 0);
+}
+
 pub fn clearPendingExtIrqs(vmid: u32) void {
     const slot = vmIrqSlot(vmid) orelse return;
-    for (0..4) |w| {
-        @atomicStore(u64, &pending_ext_irqs[slot][w], 0, .seq_cst);
+    for (0..microvm_registry.MAX_VCPUS) |v| {
+        for (0..4) |w| {
+            @atomicStore(u64, &pending_ext_irqs[slot][v][w], 0, .seq_cst);
+        }
     }
 }
 
+pub fn injectGuestInterruptOnVcpu(vmid: u32, target_vcpu: u32, vector: u8) void {
+    if (vector < 32 or target_vcpu >= microvm_registry.MAX_VCPUS) return;
+    const active = getCurrentInstanceId();
+    const cur_vcpu = getCurrentVcpuIdx();
+    if (active == null or active.? != vmid or cur_vcpu != target_vcpu) {
+        queuePendingExtIrqForVcpu(vmid, target_vcpu, vector);
+        return;
+    }
+
+    const interruptibility = vmread(VMCS_GUEST_INTERRUPTIBILITY) orelse {
+        queuePendingExtIrqForVcpu(vmid, target_vcpu, vector);
+        return;
+    };
+    const rflags = vmread(VMCS_GUEST_RFLAGS) orelse {
+        queuePendingExtIrqForVcpu(vmid, target_vcpu, vector);
+        return;
+    };
+    const existing_intr = vmread(VMCS_VM_ENTRY_INTR_INFO) orelse 0;
+    const intr_slot_busy = (existing_intr & (@as(u64, 1) << 31)) != 0;
+    if ((rflags & (1 << 9)) == 0 or (interruptibility & 0x3) != 0 or intr_slot_busy) {
+        queuePendingExtIrqForVcpu(vmid, target_vcpu, vector);
+        if (vmread(VMCS_CTRL_CPU_BASED)) |proc| {
+            _ = vmwrite(VMCS_CTRL_CPU_BASED, proc | PRIMARY_CTL_INTERRUPT_WINDOW);
+        }
+        return;
+    }
+    const entry_info: u64 = @as(u64, vector) | (VM_ENTRY_INTR_TYPE_EXTERNAL << 8) | (1 << 31);
+    _ = vmwrite(VMCS_VM_ENTRY_INTR_INFO, entry_info);
+}
+
 pub fn injectGuestInterrupt(vmid: u32, irq_or_vector: u8) void {
+    if (irq_or_vector < 16) {
+        // Unified IRQ router: consult vIOAPIC first so APIC-mode guests receive
+        // interrupts even after masking the legacy 8259 PIC.
+        if (vioapic.routeIrq(vmid, irq_or_vector)) |d| {
+            if (d.vector >= 32) {
+                vlapic.setIrqForVcpu(vmid, d.dest_vcpu, d.vector);
+                return;
+            }
+        }
+    }
     const maybe_inst = microvm_registry.findMutable(vmid);
     const vector: u8 = if (irq_or_vector < 8) blk: {
         const imr = if (maybe_inst) |inst| inst.devices.pic.master_imr else pic_master_imr;
@@ -4148,33 +4371,7 @@ pub fn injectGuestInterrupt(vmid: u32, irq_or_vector: u8) void {
         const base = if (maybe_inst) |inst| inst.devices.pic.slave_vector_base else pic_slave_vector_base;
         break :blk base +% (irq_or_vector - 8);
     } else irq_or_vector;
-    if (vector < 32) return;
-
-    const active = getCurrentInstanceId();
-    if (active == null or active.? != vmid) {
-        queuePendingExtIrq(vmid, vector);
-        return;
-    }
-
-    const interruptibility = vmread(VMCS_GUEST_INTERRUPTIBILITY) orelse {
-        queuePendingExtIrq(vmid, vector);
-        return;
-    };
-    const rflags = vmread(VMCS_GUEST_RFLAGS) orelse {
-        queuePendingExtIrq(vmid, vector);
-        return;
-    };
-    const existing_intr = vmread(VMCS_VM_ENTRY_INTR_INFO) orelse 0;
-    const intr_slot_busy = (existing_intr & (@as(u64, 1) << 31)) != 0;
-    if ((rflags & (1 << 9)) == 0 or (interruptibility & 0x3) != 0 or intr_slot_busy) {
-        queuePendingExtIrq(vmid, vector);
-        if (vmread(VMCS_CTRL_CPU_BASED)) |proc| {
-            _ = vmwrite(VMCS_CTRL_CPU_BASED, proc | PRIMARY_CTL_INTERRUPT_WINDOW);
-        }
-        return;
-    }
-    const entry_info: u64 = @as(u64, vector) | (VM_ENTRY_INTR_TYPE_EXTERNAL << 8) | (1 << 31);
-    _ = vmwrite(VMCS_VM_ENTRY_INTR_INFO, entry_info);
+    injectGuestInterruptOnVcpu(vmid, 0, vector);
 }
 
 pub fn isVmxSupported() bool {
@@ -4281,6 +4478,8 @@ pub fn init(memmap: *limine.MemmapResponse, hhdm_offset: u64, table: *const endp
     virtio_net.hhdm_offset = hhdm_offset;
     virtio_net.system_endpoint_table = table;
     virtio_net.gpa_to_hpa_fn = translateGpaToHpa;
+    virtio_net.raise_irq_fn = injectGuestInterrupt;
+    smp.vmx_maint_handler = handleRemoteVmxMaint;
 
     if (!isVmxSupported()) return error.VmxUnsupported;
 
@@ -4635,6 +4834,8 @@ fn freeEptHierarchy(instance: *microvm_registry.Instance, root_phys: u64) void {
 }
 
 pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
+    const inst_flags = instance.acquireInstanceLock();
+    defer instance.releaseInstanceLock(inst_flags);
     if (instance.state == .running or instance.state == .stopping) return false;
     if (!@import("builtin").is_test) {
         const scheduler = @import("../../kernel/scheduler.zig");
@@ -4647,9 +4848,13 @@ pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
                 instance.vmcs_active_cpu = null;
             } else {
                 const current_cpu = smp.getCurrentCpuId();
-                if (active_cpu != @as(u8, @intCast(current_cpu))) return false;
-                if (!vmclear(vmcs)) return false;
-                instance.vmcs_active_cpu = null;
+                if (active_cpu != @as(u8, @intCast(current_cpu))) {
+                    smp.broadcastVmxMaint(.vmclear, vmcs, active_cpu);
+                    instance.vmcs_active_cpu = null;
+                } else {
+                    if (!vmclear(vmcs)) return false;
+                    instance.vmcs_active_cpu = null;
+                }
             }
         }
     }
@@ -4661,9 +4866,13 @@ pub fn reclaimInstanceResources(instance: *microvm_registry.Instance) bool {
                     instance.ap_vmcs_active_cpu[v_i] = null;
                 } else {
                     const current_cpu = smp.getCurrentCpuId();
-                    if (active_cpu != @as(u8, @intCast(current_cpu))) return false;
-                    if (!vmclear(ap_vmcs)) return false;
-                    instance.ap_vmcs_active_cpu[v_i] = null;
+                    if (active_cpu != @as(u8, @intCast(current_cpu))) {
+                        smp.broadcastVmxMaint(.vmclear, ap_vmcs, active_cpu);
+                        instance.ap_vmcs_active_cpu[v_i] = null;
+                    } else {
+                        if (!vmclear(ap_vmcs)) return false;
+                        instance.ap_vmcs_active_cpu[v_i] = null;
+                    }
                 }
             }
         }
@@ -4834,4 +5043,33 @@ test "vmx pending external IRQ bitmap queues per-VM vectors and ignores exceptio
     // VM 2 remains unaffected until cleared
     try std.testing.expectEqual(@as(?u8, 50), popPendingExtIrq(2));
     try std.testing.expect(!hasPendingExtIrq(2));
+}
+
+test "vmx filterCpuidValues masks XSAVE/AVX/VMX and zeroes leaf 0x0D" {
+    const full = CpuidRegs{
+        .eax = 0xFFFF_FFFF,
+        .ebx = 0xFFFF_FFFF,
+        .ecx = 0xFFFF_FFFF,
+        .edx = 0xFFFF_FFFF,
+    };
+
+    const l1 = filterCpuidValues(1, 0, 1, 2, false, full);
+    try std.testing.expectEqual(@as(u32, 0), l1.ecx & (1 << 5)); // VMX hidden
+    try std.testing.expectEqual(@as(u32, 0), l1.ecx & (1 << 12)); // FMA hidden
+    try std.testing.expectEqual(@as(u32, 0), l1.ecx & (1 << 26)); // XSAVE hidden
+    try std.testing.expectEqual(@as(u32, 0), l1.ecx & (1 << 27)); // OSXSAVE hidden
+    try std.testing.expectEqual(@as(u32, 0), l1.ecx & (1 << 28)); // AVX hidden
+    try std.testing.expectEqual(@as(u32, 0), l1.ecx & (1 << 29)); // F16C hidden
+    try std.testing.expectEqual(@as(u32, 1), (l1.ebx >> 24) & 0xFF);
+    try std.testing.expectEqual(@as(u32, 2), (l1.ebx >> 16) & 0xFF);
+
+    const l1_nested = filterCpuidValues(1, 0, 0, 1, true, full);
+    try std.testing.expect((l1_nested.ecx & (1 << 5)) != 0); // VMX exposed only when opted in
+
+    const l7 = filterCpuidValues(7, 0, 0, 1, false, full);
+    try std.testing.expectEqual(@as(u32, 0), l7.ebx & (1 << 5)); // AVX2 hidden
+    try std.testing.expectEqual(@as(u32, 0), l7.ebx & (1 << 16)); // AVX512F hidden
+
+    const l0d = filterCpuidValues(0x0D, 0, 0, 1, false, full);
+    try std.testing.expectEqual(@as(u32, 0), l0d.eax | l0d.ebx | l0d.ecx | l0d.edx);
 }

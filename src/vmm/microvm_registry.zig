@@ -239,8 +239,44 @@ pub const Instance = struct {
     /// Pause request flag for snapshot/checkpoint capture
     pause_requested: bool = false,
     is_paused: bool = false,
+    /// When false (default), nested VMX instructions inject #UD.
+    nested_vmx_enabled: bool = false,
+    /// Per-instance IRQ-safe spinlock serializing teardown vs concurrent VM-exits.
+    instance_lock: bool = false,
     /// Per-instance emulated device registers
     devices: VirtualDeviceState = .{},
+
+    pub fn acquireInstanceLock(self: *Instance) u64 {
+        var flags: u64 = 0;
+        if (!builtin.is_test and comptime builtin.cpu.arch == .x86_64) {
+            asm volatile (
+                \\pushfq
+                \\popq %[flags]
+                \\cli
+                : [flags] "=r" (flags),
+            );
+        }
+        while (@atomicRmw(bool, &self.instance_lock, .Xchg, true, .seq_cst)) {
+            if (!builtin.is_test) {
+                @import("../arch.zig").cpu.pause();
+            } else {
+                std.atomic.spinLoopHint();
+            }
+        }
+        return flags;
+    }
+
+    pub fn releaseInstanceLock(self: *Instance, flags: u64) void {
+        @atomicStore(bool, &self.instance_lock, false, .seq_cst);
+        if (!builtin.is_test and comptime builtin.cpu.arch == .x86_64) {
+            asm volatile (
+                \\pushq %[flags]
+                \\popfq
+                :
+                : [flags] "r" (flags),
+            );
+        }
+    }
 
     pub fn reset(self: *Instance) void {
         self.in_use = false;
@@ -250,6 +286,8 @@ pub const Instance = struct {
         self.reboot_requested = false;
         self.pause_requested = false;
         self.is_paused = false;
+        self.nested_vmx_enabled = false;
+        self.instance_lock = false;
         @memset(&self.name, 0);
         @memset(&self.container, 0);
         self.mem_pages = 0;
@@ -484,6 +522,20 @@ pub fn completeStop(instance_id: u32) bool {
     defer releaseLock(flags);
     const slot = findMutableInternal(instance_id) orelse return false;
     return completeStopState(&slot.state);
+}
+
+pub fn recordExitStats(instance_id: u32, delta_cycles: u64) void {
+    ensureInit();
+    const flags = acquireLock();
+    const slot = findMutableInternal(instance_id) orelse {
+        releaseLock(flags);
+        return;
+    };
+    const inst_flags = slot.acquireInstanceLock();
+    slot.cpu_cycles +%= delta_cycles;
+    slot.exit_count +%= 1;
+    slot.releaseInstanceLock(inst_flags);
+    releaseLock(flags);
 }
 
 pub fn fail(instance_id: u32) bool {

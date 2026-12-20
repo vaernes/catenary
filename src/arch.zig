@@ -57,6 +57,7 @@ pub const smp = switch (builtin.cpu.arch) {
         pub fn serialAcquire() void {}
         pub fn serialRelease() void {}
         pub fn servicePendingTlbShootdown() void {}
+        pub fn servicePendingVmxMaint() void {}
     },
 };
 

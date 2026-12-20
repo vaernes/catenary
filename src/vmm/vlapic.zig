@@ -27,6 +27,7 @@ pub const APIC_TIMER_CURR_REG: u32 = 0x390;
 pub const APIC_TIMER_DIV_REG: u32 = 0x3E0;
 
 pub const DELIVERY_FIXED: u32 = 0;
+pub const DELIVERY_NMI: u32 = 4;
 pub const DELIVERY_INIT: u32 = 5;
 pub const DELIVERY_STARTUP: u32 = 6;
 
@@ -48,6 +49,7 @@ pub const IpiAction = union(enum) {
         target_mask: u32,
         vector: u8,
     },
+    inject_nmi: u32,
 };
 
 pub const VlapicState = struct {
@@ -69,6 +71,7 @@ pub const VlapicState = struct {
     timer_div: u32 = 0,
     irr: [8]u32 = @splat(0),
     isr: [8]u32 = @splat(0),
+    nmi_pending: bool = false,
     active: bool = false,
     waiting_for_sipi: bool = false,
     sipi_vector: u8 = 0,
@@ -98,6 +101,22 @@ pub const VlapicState = struct {
             }
         }
         return null;
+    }
+
+    pub fn hasDeliverableIrr(self: *const VlapicState) bool {
+        const vec = self.highestIrr() orelse return false;
+        return vec >= 16 and (vec >> 4) > (self.tpr >> 4);
+    }
+
+    pub fn consumeHighestIrr(self: *VlapicState) ?u8 {
+        const vec = self.highestIrr() orelse return null;
+        if (vec < 16 or (vec >> 4) <= (self.tpr >> 4)) return null;
+        const word_idx: usize = @intCast(vec >> 5);
+        const bit_idx: u5 = @intCast(vec & 31);
+        const bit: u32 = @as(u32, 1) << bit_idx;
+        self.irr[word_idx] &= ~bit;
+        self.isr[word_idx] |= bit;
+        return vec;
     }
 
     pub fn ackHighestIsr(self: *VlapicState) void {
@@ -225,10 +244,20 @@ pub const VmApicGroup = struct {
             SHORTHAND_ALL_INCL => all_mask,
             SHORTHAND_ALL_EXCL => all_mask & ~self_bit,
             else => blk: {
-                const dest_apic_id: u32 = (icr_high >> 24) & 0xFF;
+                const dest: u32 = (icr_high >> 24) & 0xFF;
+                const logical = (icr_low & (1 << 11)) != 0;
                 var mask: u32 = 0;
                 for (0..MAX_VCPUS) |i| {
-                    if (((self.vcpus[i].id >> 24) & 0xFF) == dest_apic_id) {
+                    if (logical) {
+                        const local_ldr: u32 = (self.vcpus[i].ldr >> 24) & 0xFF;
+                        if (local_ldr != 0) {
+                            if ((dest & local_ldr) != 0) {
+                                mask |= @as(u32, 1) << @intCast(i);
+                            }
+                        } else if (i == 0 and dest == 0x01) {
+                            mask |= 1;
+                        }
+                    } else if (((self.vcpus[i].id >> 24) & 0xFF) == dest) {
                         mask |= @as(u32, 1) << @intCast(i);
                     }
                 }
@@ -270,6 +299,18 @@ pub const VmApicGroup = struct {
                     }
                 }
                 return .none;
+            },
+            DELIVERY_NMI => {
+                var delivered_mask: u32 = 0;
+                for (0..MAX_VCPUS) |i| {
+                    const bit = @as(u32, 1) << @intCast(i);
+                    if ((mask & bit) != 0 and self.vcpus[i].active) {
+                        self.vcpus[i].nmi_pending = true;
+                        delivered_mask |= bit;
+                    }
+                }
+                if (delivered_mask == 0) return .none;
+                return .{ .inject_nmi = delivered_mask };
             },
             DELIVERY_FIXED => {
                 var delivered_mask: u32 = 0;
@@ -321,6 +362,38 @@ pub fn writeMmio(vm_id: u32, vcpu_idx: u32, offset: u32, val: u32) IpiAction {
 pub fn tickTimer(vm_id: u32, vcpu_idx: u32, ticks: u32) ?u8 {
     const grp = groupForVm(vm_id) orelse return null;
     return grp.tickTimer(vcpu_idx, ticks);
+}
+
+pub fn setIrqForVcpu(vm_id: u32, vcpu_idx: u32, vector: u8) void {
+    if (vcpu_idx >= MAX_VCPUS) return;
+    const grp = groupForVm(vm_id) orelse return;
+    grp.vcpus[vcpu_idx].setIrr(vector);
+}
+
+pub fn hasPendingVector(vm_id: u32, vcpu_idx: u32) bool {
+    if (vcpu_idx >= MAX_VCPUS) return false;
+    const grp = groupForVm(vm_id) orelse return false;
+    return grp.vcpus[vcpu_idx].hasDeliverableIrr();
+}
+
+pub fn consumeNextVector(vm_id: u32, vcpu_idx: u32) ?u8 {
+    if (vcpu_idx >= MAX_VCPUS) return null;
+    const grp = groupForVm(vm_id) orelse return null;
+    return grp.vcpus[vcpu_idx].consumeHighestIrr();
+}
+
+pub fn hasPendingNmi(vm_id: u32, vcpu_idx: u32) bool {
+    if (vcpu_idx >= MAX_VCPUS) return false;
+    const grp = groupForVm(vm_id) orelse return false;
+    return grp.vcpus[vcpu_idx].nmi_pending;
+}
+
+pub fn consumePendingNmi(vm_id: u32, vcpu_idx: u32) bool {
+    if (vcpu_idx >= MAX_VCPUS) return false;
+    const grp = groupForVm(vm_id) orelse return false;
+    if (!grp.vcpus[vcpu_idx].nmi_pending) return false;
+    grp.vcpus[vcpu_idx].nmi_pending = false;
+    return true;
 }
 
 pub fn getState(vm_id: u32, vcpu_idx: u32) ?*const VlapicState {
@@ -414,4 +487,38 @@ test "vlapic: LVT timer countdown handles one-shot, periodic, and masked modes" 
     try t.expectEqual(@as(u32, 25), readMmio(1, 0, APIC_TIMER_CURR_REG));
     try t.expectEqual(@as(?u8, 0xED), tickTimer(1, 0, 25));
     try t.expectEqual(@as(u32, 25), readMmio(1, 0, APIC_TIMER_CURR_REG));
+}
+
+test "vlapic: NMI delivery (physical & logical), TPR filtering, consumeHighestIrr, and EOI" {
+    const t = std.testing;
+    resetVm(1);
+
+    // Self NMI in physical mode.
+    const self_nmi = writeMmio(1, 0, APIC_ICR_LOW_REG, (SHORTHAND_SELF << 18) | (DELIVERY_NMI << 8));
+    try t.expectEqual(IpiAction{ .inject_nmi = 0b0001 }, self_nmi);
+    try t.expect(hasPendingNmi(1, 0));
+    try t.expect(consumePendingNmi(1, 0));
+    try t.expect(!hasPendingNmi(1, 0));
+
+    // Logical destination NMI targeting LDR=0x01 fallback on vCPU 0.
+    _ = writeMmio(1, 0, APIC_ICR_HIGH_REG, 0x0100_0000);
+    const log_nmi = writeMmio(1, 0, APIC_ICR_LOW_REG, (1 << 11) | (DELIVERY_NMI << 8));
+    try t.expectEqual(IpiAction{ .inject_nmi = 0b0001 }, log_nmi);
+    try t.expect(consumePendingNmi(1, 0));
+
+    // Priority filtering via TPR: vector 0x35 masked when TPR=0x40, vector 0x51 delivered.
+    setIrqForVcpu(1, 0, 0x35);
+    setIrqForVcpu(1, 0, 0x51);
+    _ = writeMmio(1, 0, APIC_TPR_REG, 0x40);
+    try t.expect(hasPendingVector(1, 0));
+    try t.expectEqual(@as(?u8, 0x51), consumeNextVector(1, 0));
+    try t.expectEqual(@as(u32, 1 << (0x51 & 31)), readMmio(1, 0, APIC_ISR_BASE + 0x20));
+    try t.expect(!hasPendingVector(1, 0));
+    try t.expectEqual(@as(?u8, null), consumeNextVector(1, 0));
+
+    // EOI clears ISR bit; lowering TPR allows 0x35 to be delivered.
+    _ = writeMmio(1, 0, APIC_EOI_REG, 0);
+    try t.expectEqual(@as(u32, 0), readMmio(1, 0, APIC_ISR_BASE + 0x20));
+    _ = writeMmio(1, 0, APIC_TPR_REG, 0x00);
+    try t.expectEqual(@as(?u8, 0x35), consumeNextVector(1, 0));
 }

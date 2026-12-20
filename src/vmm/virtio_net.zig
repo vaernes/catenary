@@ -132,6 +132,9 @@ pub fn resetInstance(vmid: u32) void {
 
 /// Link back to VMX/Registry to translate GPA->HPA for descriptors.
 pub var gpa_to_hpa_fn: ?*const fn (vmid: u32, gpa: u64) ?u64 = null;
+/// Optional callback to inject a guest PCI interrupt (IRQ 11) when a used ring update notifies the driver.
+pub var raise_irq_fn: ?*const fn (vmid: u32, irq: u8) void = null;
+pub const VIRTIO_NET_PCI_IRQ: u8 = 11;
 pub var hhdm_offset: u64 = 0;
 pub var system_endpoint_table: ?*const endpoint_table.EndpointTable = null;
 
@@ -316,6 +319,97 @@ pub fn handleWrite(vmid: u32, offset: u64, value: u32) void {
     }
 }
 
+/// Virtio-PCI v1.0 (`virtio_pci_common_cfg`) read/write handlers mapped at BAR0+0x0800.
+pub fn handlePciCommonRead(vmid: u32, offset: u64) u32 {
+    const inst = getInstance(vmid) orelse return 0;
+    const off: u32 = @truncate(offset);
+    return switch (off) {
+        0x00 => inst.device_features_sel,
+        0x04 => if (inst.device_features_sel == 0) VIRTIO_F_EVENT_IDX else 0,
+        0x08 => inst.driver_features_sel,
+        0x0C => if (inst.driver_features_sel == 0) inst.driver_features else 0,
+        0x10 => 0xFFFF | (@as(u32, 2) << 16), // config_msix_vector=0xFFFF, num_queues=2
+        0x12 => 2,
+        0x14 => inst.status & 0xFF, // device_status (u8), config_generation=0
+        0x16 => inst.selected_queue,
+        0x18 => if (inst.selected_queue < 2) inst.queues[inst.selected_queue].num else 0,
+        0x1A => 0xFFFF,
+        0x1C => if (inst.selected_queue < 2 and inst.queues[inst.selected_queue].ready) 1 else 0,
+        0x1E => 0, // queue_notify_off = 0
+        0x20 => if (inst.selected_queue < 2) @truncate(inst.queues[inst.selected_queue].desc_addr) else 0,
+        0x24 => if (inst.selected_queue < 2) @truncate(inst.queues[inst.selected_queue].desc_addr >> 32) else 0,
+        0x28 => if (inst.selected_queue < 2) @truncate(inst.queues[inst.selected_queue].driver_addr) else 0,
+        0x2C => if (inst.selected_queue < 2) @truncate(inst.queues[inst.selected_queue].driver_addr >> 32) else 0,
+        0x30 => if (inst.selected_queue < 2) @truncate(inst.queues[inst.selected_queue].device_addr) else 0,
+        0x34 => if (inst.selected_queue < 2) @truncate(inst.queues[inst.selected_queue].device_addr >> 32) else 0,
+        else => 0,
+    };
+}
+
+pub fn handlePciCommonWrite(vmid: u32, offset: u64, value: u32) void {
+    const inst = getInstance(vmid) orelse return;
+    const off: u32 = @truncate(offset);
+    switch (off) {
+        0x00 => inst.device_features_sel = value,
+        0x08 => inst.driver_features_sel = value,
+        0x0C => {
+            if (inst.driver_features_sel == 0) {
+                inst.driver_features = value & VIRTIO_F_EVENT_IDX;
+            }
+        },
+        0x14 => handleWrite(vmid, @backingInt(VirtioReg.Status), value & 0xFF),
+        0x16 => inst.selected_queue = value & 0xFFFF,
+        0x18 => {
+            if (inst.selected_queue < 2) {
+                const qn = value & 0xFFFF;
+                inst.queues[inst.selected_queue].num = if (qn <= virtio_queue_size_max) qn else 0;
+            }
+        },
+        0x1C => {
+            if (inst.selected_queue < 2) {
+                inst.queues[inst.selected_queue].ready = (value & 0xFFFF) != 0;
+            }
+        },
+        0x20 => handleWrite(vmid, @backingInt(VirtioReg.QueueDescLow), value),
+        0x24 => handleWrite(vmid, @backingInt(VirtioReg.QueueDescHigh), value),
+        0x28 => handleWrite(vmid, @backingInt(VirtioReg.QueueDriverLow), value),
+        0x2C => handleWrite(vmid, @backingInt(VirtioReg.QueueDriverHigh), value),
+        0x30 => handleWrite(vmid, @backingInt(VirtioReg.QueueDeviceLow), value),
+        0x34 => handleWrite(vmid, @backingInt(VirtioReg.QueueDeviceHigh), value),
+        else => {},
+    }
+}
+
+pub fn handlePciIsrRead(vmid: u32) u32 {
+    const inst = getInstance(vmid) orelse return 0;
+    const st = inst.interrupt_status;
+    inst.interrupt_status = 0; // Virtio-PCI ISR status is read-to-clear
+    return st;
+}
+
+/// Unified BAR0 dispatcher: serves Virtio-MMIO v2 at `0x0000..0x01FF` and
+/// Virtio-PCI v1.0 caps at `0x0800..0x0BFF` without overlapping.
+pub fn handleBar0Read(vmid: u32, offset: u64) u32 {
+    const off = offset & 0xFFF;
+    if (off >= 0x0800 and off < 0x0838) return handlePciCommonRead(vmid, off - 0x0800);
+    if (off >= 0x0A00 and off < 0x0A04) return handlePciIsrRead(vmid);
+    if (off >= 0x0B00 and off < 0x0B40) return handleRead(vmid, 0x100 + (off - 0x0B00));
+    return handleRead(vmid, off);
+}
+
+pub fn handleBar0Write(vmid: u32, offset: u64, value: u32) void {
+    const off = offset & 0xFFF;
+    if (off >= 0x0800 and off < 0x0838) {
+        handlePciCommonWrite(vmid, off - 0x0800, value);
+        return;
+    }
+    if (off >= 0x0900 and off < 0x0904) {
+        handleWrite(vmid, @backingInt(VirtioReg.QueueNotify), value & 0xFFFF);
+        return;
+    }
+    handleWrite(vmid, off, value);
+}
+
 fn processQueueEx(inst: *DeviceInstance, qidx: u8) void {
     if (qidx != 1) return;
     if (!microvm_registry.isRunning(inst.vmid)) return;
@@ -455,6 +549,7 @@ fn markUsed(inst: *DeviceInstance, qidx: u8, head_idx: u16, len: u32) void {
 
     if (shouldNotifyDriver(inst, q, old_used_idx, new_used_idx)) {
         inst.interrupt_status |= 1;
+        if (raise_irq_fn) |cb| cb(inst.vmid, VIRTIO_NET_PCI_IRQ);
     }
 }
 
@@ -666,4 +761,32 @@ test "virtio-net cross-page RX/TX chains, DIPC reclaim, and interrupt suppressio
     try std.testing.expectEqual(@as(u16, 1), tx_q.last_avail_idx);
     try std.testing.expect(microvm_registry.completeStop(vmid));
     try std.testing.expect(microvm_registry.delete(vmid));
+}
+
+test "virtio-net Virtio-PCI v1.0 BAR0 common/isr/device config dispatch" {
+    init();
+    const vmid: u32 = 0xE2;
+    const inst = getInstance(vmid).?;
+
+    try std.testing.expectEqual(@as(u32, 2), handleBar0Read(vmid, 0x0812));
+    handleBar0Write(vmid, 0x0800, 0);
+    try std.testing.expect((handleBar0Read(vmid, 0x0804) & VIRTIO_F_EVENT_IDX) != 0);
+    handleBar0Write(vmid, 0x0808, 0);
+    handleBar0Write(vmid, 0x080C, VIRTIO_F_EVENT_IDX | 0x123);
+    try std.testing.expectEqual(VIRTIO_F_EVENT_IDX, inst.driver_features);
+
+    handleBar0Write(vmid, 0x0816, 1); // queue_select = TX
+    handleBar0Write(vmid, 0x0818, 16); // queue_size = 16
+    handleBar0Write(vmid, 0x0820, 0x1000);
+    handleBar0Write(vmid, 0x081C, 1); // queue_enable = 1
+    try std.testing.expect(inst.queues[1].ready);
+    try std.testing.expectEqual(@as(u32, 16), inst.queues[1].num);
+    try std.testing.expectEqual(@as(u64, 0x1000), inst.queues[1].desc_addr);
+
+    // ISR read clears interrupt_status.
+    inst.interrupt_status = 1;
+    try std.testing.expectEqual(@as(u32, 1), handleBar0Read(vmid, 0x0A00));
+    try std.testing.expectEqual(@as(u32, 0), handleBar0Read(vmid, 0x0A00));
+    // Device config region at 0x0B00 mirrors MAC at MMIO 0x0100.
+    try std.testing.expectEqual(handleRead(vmid, 0x100), handleBar0Read(vmid, 0x0B00));
 }

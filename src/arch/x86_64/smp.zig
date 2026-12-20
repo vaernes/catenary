@@ -153,11 +153,28 @@ const TIMER_CURR: usize = 0x390;
 const TIMER_DIV: usize = 0x3E0;
 pub const LAPIC_TIMER_VECTOR: u8 = 0xEF;
 pub const TLB_SHOOTDOWN_VECTOR: u8 = 0xEE;
+pub const VMX_MAINT_VECTOR: u8 = 0xED;
+
+pub const VmxMaintOp = enum(u8) {
+    none = 0,
+    vmclear = 1,
+    invept = 2,
+};
+
+pub var vmx_maint_handler: ?*const fn (op: VmxMaintOp, arg: u64) void = null;
 
 var tlb_shootdown_lock: bool = false;
 var tlb_shootdown_vaddr: u64 = 0;
 var tlb_shootdown_seq: u64 = 0;
 var tlb_cpu_acked_seq: [MAX_CPUS]u64 = @splat(0);
+
+const VMX_MAINT_TARGET_ALL: usize = std.math.maxInt(usize);
+var vmx_maint_lock: bool = false;
+var vmx_maint_op: VmxMaintOp = .none;
+var vmx_maint_arg: u64 = 0;
+var vmx_maint_target_cpu: usize = VMX_MAINT_TARGET_ALL;
+var vmx_maint_seq: u64 = 0;
+var vmx_maint_acked_seq: [MAX_CPUS]u64 = @splat(0);
 
 pub fn lapicEoi() void {
     if (g_lapic_va != 0) {
@@ -191,6 +208,124 @@ pub fn servicePendingTlbShootdown() void {
 pub export fn catenary_tlbShootdownBridge() void {
     servicePendingTlbShootdown();
     lapicEoi();
+}
+
+/// Service any pending cross-CPU VMX maintenance request (`VMCLEAR` / `INVEPT`).
+/// Safe to call from both `VMX_MAINT_VECTOR` ISR and IRQ-disabled spin-wait loops.
+pub fn servicePendingVmxMaint() void {
+    if (builtin.is_test or comptime builtin.cpu.arch != .x86_64) return;
+    const seq = @atomicLoad(u64, &vmx_maint_seq, .seq_cst);
+    if (seq == 0) return;
+    const my_cpu = getCurrentCpuId();
+    if (my_cpu >= MAX_CPUS) return;
+    if (@atomicLoad(u64, &vmx_maint_acked_seq[my_cpu], .seq_cst) >= seq) return;
+
+    const target = @atomicLoad(usize, &vmx_maint_target_cpu, .seq_cst);
+    if (target == VMX_MAINT_TARGET_ALL or target == my_cpu) {
+        const op = @atomicLoad(VmxMaintOp, &vmx_maint_op, .seq_cst);
+        const arg = @atomicLoad(u64, &vmx_maint_arg, .seq_cst);
+        if (vmx_maint_handler) |cb| {
+            if (op != .none) cb(op, arg);
+        }
+    }
+    @atomicStore(u64, &vmx_maint_acked_seq[my_cpu], seq, .seq_cst);
+}
+
+pub export fn catenary_vmxMaintBridge() void {
+    servicePendingVmxMaint();
+    lapicEoi();
+}
+
+pub fn vmxMaintInterrupt() callconv(.naked) void {
+    asm volatile (
+        \\pushq %rax
+        \\pushq %rcx
+        \\pushq %rdx
+        \\pushq %rsi
+        \\pushq %rdi
+        \\pushq %r8
+        \\pushq %r9
+        \\pushq %r10
+        \\pushq %r11
+        \\cld
+        \\pushq %rbp
+        \\movq %rsp, %rbp
+        \\andq $-16, %rsp
+        \\callq catenary_vmxMaintBridge
+        \\movq %rbp, %rsp
+        \\popq %rbp
+        \\popq %r11
+        \\popq %r10
+        \\popq %r9
+        \\popq %r8
+        \\popq %rdi
+        \\popq %rsi
+        \\popq %rdx
+        \\popq %rcx
+        \\popq %rax
+        \\iretq
+    );
+}
+
+/// Broadcast a synchronous cross-CPU VMX maintenance IPI (`VMCLEAR` or `INVEPT`).
+/// When `target_cpu` is null, all other online CPUs execute `op(arg)`.
+/// When `target_cpu` is non-null, only that online peer executes `op(arg)`.
+pub fn broadcastVmxMaint(op: VmxMaintOp, arg: u64, target_cpu: ?usize) void {
+    if (builtin.is_test or comptime builtin.cpu.arch != .x86_64) return;
+    if (g_lapic_va == 0 or op == .none) return;
+    const online = @atomicLoad(usize, &cpu_count, .seq_cst);
+    if (online <= 1) return;
+
+    const self_cpu = getCurrentCpuId();
+    var has_peer = false;
+    for (0..online) |c| {
+        if (c == self_cpu or !cpus[c].online) continue;
+        if (target_cpu == null or target_cpu.? == c) {
+            has_peer = true;
+            break;
+        }
+    }
+    if (!has_peer) return;
+
+    while (@atomicRmw(bool, &vmx_maint_lock, .Xchg, true, .seq_cst)) {
+        servicePendingTlbShootdown();
+        servicePendingVmxMaint();
+        asm volatile ("pause");
+    }
+    defer @atomicStore(bool, &vmx_maint_lock, false, .seq_cst);
+
+    servicePendingTlbShootdown();
+    servicePendingVmxMaint();
+
+    const target_seq = @atomicLoad(u64, &vmx_maint_seq, .seq_cst) + 1;
+    @atomicStore(VmxMaintOp, &vmx_maint_op, op, .seq_cst);
+    @atomicStore(u64, &vmx_maint_arg, arg, .seq_cst);
+    @atomicStore(usize, &vmx_maint_target_cpu, target_cpu orelse VMX_MAINT_TARGET_ALL, .seq_cst);
+    if (self_cpu < MAX_CPUS) {
+        @atomicStore(u64, &vmx_maint_acked_seq[self_cpu], target_seq, .seq_cst);
+    }
+    @atomicStore(u64, &vmx_maint_seq, target_seq, .seq_cst);
+
+    lapicWaitIdle();
+    if (target_cpu) |tc| {
+        if (tc < online) {
+            lapicWrite(ICR_HIGH, cpus[tc].lapic_id << 24);
+            lapicWrite(ICR_LOW, (1 << 14) | @as(u32, VMX_MAINT_VECTOR));
+        }
+    } else {
+        lapicWrite(ICR_HIGH, 0);
+        lapicWrite(ICR_LOW, (3 << 18) | (1 << 14) | @as(u32, VMX_MAINT_VECTOR));
+    }
+    lapicWaitIdle();
+
+    for (0..online) |c| {
+        if (c == self_cpu or !cpus[c].online) continue;
+        if (target_cpu != null and target_cpu.? != c) continue;
+        while (@atomicLoad(u64, &vmx_maint_acked_seq[c], .seq_cst) < target_seq) {
+            servicePendingTlbShootdown();
+            asm volatile ("pause");
+        }
+    }
 }
 
 pub fn tlbShootdownInterrupt() callconv(.naked) void {
@@ -248,12 +383,14 @@ pub fn broadcastTlbShootdown(vaddr: u64) void {
 
     while (@atomicRmw(bool, &tlb_shootdown_lock, .Xchg, true, .seq_cst)) {
         servicePendingTlbShootdown();
+        servicePendingVmxMaint();
         asm volatile ("pause");
     }
     defer @atomicStore(bool, &tlb_shootdown_lock, false, .seq_cst);
 
     // Clear any earlier shootdown that targeted this core before starting ours.
     servicePendingTlbShootdown();
+    servicePendingVmxMaint();
 
     const target_seq = @atomicLoad(u64, &tlb_shootdown_seq, .seq_cst) + 1;
     @atomicStore(u64, &tlb_shootdown_vaddr, vaddr, .seq_cst);
