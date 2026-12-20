@@ -944,7 +944,7 @@ fn cmdClusterQuorumTest() void {
         return;
     }
 
-    // 5. Candidate tie-breaking on equal terms favors higher node ID
+    // 5. Raft §5.2: a candidate never flips its vote mid-term; a higher term wins the vote.
     state.startElection(1); // term 3, candidate 1
     const peer_candidate_req = clusterd_proto.RequestVotePayload{
         .term = 3,
@@ -953,8 +953,19 @@ fn cmdClusterQuorumTest() void {
         .last_log_index = 0,
         .signature = @splat(0),
     };
-    if (!state.handleVoteRequest(&peer_candidate_req, 1) or state.role != .follower or state.voted_for.? != 2) {
-        write("\r\nError: candidate tie-break failed.\r\n");
+    if (state.handleVoteRequest(&peer_candidate_req, 1) or state.role != .candidate or state.voted_for.? != 1) {
+        write("\r\nError: candidate flipped its vote mid-term.\r\n");
+        return;
+    }
+    const higher_term_req = clusterd_proto.RequestVotePayload{
+        .term = 4,
+        .candidate_node_id = 2,
+        .last_log_term = 0,
+        .last_log_index = 0,
+        .signature = @splat(0),
+    };
+    if (!state.handleVoteRequest(&higher_term_req, 1) or state.role != .follower or state.voted_for.? != 2) {
+        write("\r\nError: higher-term vote request failed.\r\n");
         return;
     }
 

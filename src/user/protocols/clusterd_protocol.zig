@@ -499,16 +499,9 @@ pub const ConsensusState = struct {
             (req.last_log_term == my_last_log_term and req.last_log_index >= my_last_log_index);
         if (!log_up_to_date) return false;
 
-        // If equal term and both are candidates, tie-break in favor of higher candidate_node_id
-        if (self.role == .candidate and req.term == self.current_term and self.voted_for != null) {
-            if (req.candidate_node_id > self.voted_for.?) {
-                self.role = .follower;
-                self.voted_for = req.candidate_node_id;
-                self.votes_granted = 0;
-                self.timer_ticks = 0;
-                return true;
-            }
-        }
+        // Raft §5.2 Election Safety: at most one vote per term. A candidate has already
+        // voted for itself in `current_term`, so it must never change `voted_for` mid-term;
+        // split votes are resolved by randomized timeouts and a higher term, not by ID.
         if (self.voted_for == null or self.voted_for.? == req.candidate_node_id) {
             self.voted_for = req.candidate_node_id;
             self.timer_ticks = 0;
@@ -1598,12 +1591,11 @@ test "clusterd_protocol: consensus quorum, election, and term step-down" {
     try std_test.expectEqual(@as(?u32, 3), state.leader_node_id);
     try std_test.expectEqual(@as(u64, 2), state.fencing_epoch);
 
-    // 5. Candidate tie-break on equal terms favors higher candidate ID
+    // 5. Raft §5.2: a candidate never flips its vote mid-term, regardless of candidate ID
     state.startElection(1);
     try std_test.expectEqual(ConsensusRole.candidate, state.role);
     try std_test.expectEqual(@as(u64, 3), state.current_term);
 
-    // Request from candidate with higher ID (2 > 1) wins vote and steps down candidate 1
     const peer_candidate_req = RequestVotePayload{
         .term = 3,
         .candidate_node_id = 2,
@@ -1611,9 +1603,32 @@ test "clusterd_protocol: consensus quorum, election, and term step-down" {
         .last_log_index = 0,
         .signature = @splat(0),
     };
-    try std_test.expect(state.handleVoteRequest(&peer_candidate_req, 1));
+    try std_test.expect(!state.handleVoteRequest(&peer_candidate_req, 1));
+    try std_test.expectEqual(ConsensusRole.candidate, state.role);
+    try std_test.expectEqual(@as(?u32, 1), state.voted_for);
+
+    // A higher-term request makes the candidate step down and grant a fresh vote.
+    const higher_term_req = RequestVotePayload{
+        .term = 4,
+        .candidate_node_id = 2,
+        .last_log_term = 0,
+        .last_log_index = 0,
+        .signature = @splat(0),
+    };
+    try std_test.expect(state.handleVoteRequest(&higher_term_req, 1));
     try std_test.expectEqual(ConsensusRole.follower, state.role);
     try std_test.expectEqual(@as(?u32, 2), state.voted_for);
+
+    // Same-term duplicate request from the same candidate is idempotent; a rival is denied.
+    try std_test.expect(state.handleVoteRequest(&higher_term_req, 1));
+    const rival_req = RequestVotePayload{
+        .term = 4,
+        .candidate_node_id = 3,
+        .last_log_term = 0,
+        .last_log_index = 0,
+        .signature = @splat(0),
+    };
+    try std_test.expect(!state.handleVoteRequest(&rival_req, 1));
 }
 
 test "clusterd_protocol: replicated state machine, idempotency, and reconciliation" {
