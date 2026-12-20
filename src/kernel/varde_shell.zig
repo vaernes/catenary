@@ -711,14 +711,27 @@ fn cmdVmGrantTest(args: []const u8) void {
         return;
     }
 
-    // 8. Re-acquire and test releaseAllForVm
-    _ = buffer_grant.acquireGrant(id, 2, 0x2000, 0x4000_2000, 1024, .write) orelse {
+    // 8. Re-acquire, verify claimForCompletion at-most-once semantics, and test releaseAllForVm generation bump
+    const gen_before = buffer_grant.attachmentGenerationForVm(id);
+    const gid2 = buffer_grant.acquireGrant(id, 2, 0x2000, 0x4000_2000, 1024, .write) orelse {
         write("\r\nError: secondary grant acquisition failed.\r\n");
         return;
     };
+    if (buffer_grant.claimForCompletion(gid2, id, 0, 0, 1024, .write) == null) {
+        write("\r\nError: claimForCompletion failed on valid grant.\r\n");
+        return;
+    }
+    if (buffer_grant.claimForCompletion(gid2, id, 0, 0, 1024, .write) != null) {
+        write("\r\nError: duplicate claimForCompletion allowed.\r\n");
+        return;
+    }
     buffer_grant.releaseAllForVm(id);
     if (buffer_grant.getActiveCountForVm(id) != 0) {
         write("\r\nError: releaseAllForVm did not revoke all grants.\r\n");
+        return;
+    }
+    if (buffer_grant.attachmentGenerationForVm(id) == gen_before) {
+        write("\r\nError: releaseAllForVm did not bump attachment generation.\r\n");
         return;
     }
 

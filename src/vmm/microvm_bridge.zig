@@ -9,6 +9,7 @@ const router = @import("../ipc/router.zig");
 const endpoint_table = @import("../ipc/endpoint_table.zig");
 const pmm = @import("../kernel/pmm.zig");
 const buffer_grant = @import("buffer_grant.zig");
+const service_registry = @import("../services/service_registry.zig");
 
 pub const QueueError = error{ Busy, InvalidGpa, InvalidDescriptor };
 
@@ -27,6 +28,9 @@ const InflightBlkReq = struct {
     vmid: u32 = 0,
     head_idx: u16 = 0,
     grant_id: u32 = 0,
+    owner_service_id: u32 = 0,
+    owner_service_gen: u32 = 0,
+    data_gpa: u64 = 0,
     status_addr: u64 = 0,
     data_len: u32 = 0,
     is_read: bool = false,
@@ -90,6 +94,9 @@ fn recordInflightBlk(
     vmid: u32,
     head_idx: u16,
     grant_id: u32,
+    owner_service_id: u32,
+    owner_service_gen: u32,
+    data_gpa: u64,
     status_addr: u64,
     data_len: u32,
     is_read: bool,
@@ -110,6 +117,9 @@ fn recordInflightBlk(
         .vmid = vmid,
         .head_idx = head_idx,
         .grant_id = grant_id,
+        .owner_service_id = owner_service_id,
+        .owner_service_gen = owner_service_gen,
+        .data_gpa = data_gpa,
         .status_addr = status_addr,
         .data_len = data_len,
         .is_read = is_read,
@@ -139,6 +149,37 @@ pub fn clearInflightBlkForVm(vmid: u32) void {
     }
     releaseLock(flags);
     buffer_grant.releaseAllForVm(vmid);
+}
+
+/// Cancel and revoke all in-flight block requests owned by `service_id`,
+/// failing each affected guest descriptor chain with `VIRTIO_BLK_S_IOERR`.
+pub fn cancelInflightBlkForService(service_id: u32) usize {
+    if (service_id == 0) return 0;
+    var drained: [MAX_INFLIGHT_BLK]InflightBlkReq = @splat(.{});
+    var drained_count: usize = 0;
+
+    const flags = acquireLock();
+    for (&inflight_blk) |*slot| {
+        if (slot.active and slot.owner_service_id == service_id) {
+            drained[drained_count] = slot.*;
+            drained_count += 1;
+            slot.* = .{};
+        }
+    }
+    releaseLock(flags);
+
+    _ = buffer_grant.revokeAllForService(service_id);
+
+    const hhdm = bridge_hhdm_offset;
+    for (drained[0..drained_count]) |req| {
+        if (!microvm_registry.isRunning(req.vmid)) continue;
+        const inst = virtio_blk.getInstance(req.vmid) orelse continue;
+        const q = &inst.queues[0];
+        if (!validateQueueMemory(req.vmid, q, inst.hasEventIdx()) or !isDescriptorIndexValid(q, req.head_idx)) continue;
+        const wrote = writeGuestInt(u8, hhdm, req.vmid, req.status_addr, virtio_blk.VIRTIO_BLK_S_IOERR);
+        pushUsedAndNotify(hhdm, req.vmid, inst, q, req.head_idx, if (wrote) 1 else 0);
+    }
+    return drained_count;
 }
 
 // Bring-up boundary for future MicroVM-local ingress.
@@ -218,6 +259,7 @@ pub var inject_irq_fn: ?*const fn (vmid: u32, vector: u8) void = null;
 pub fn setBridgeContext(hhdm_offset: u64, table: *const endpoint_table.EndpointTable) void {
     bridge_hhdm_offset = hhdm_offset;
     bridge_endpoint_table = table;
+    buffer_grant.setHhdmOffset(hhdm_offset);
 }
 
 fn translateGuestPageHpa(vmid: u32, page_gpa: u64) ?u64 {
@@ -258,28 +300,6 @@ pub fn validateGuestSpan(vmid: u32, gpa: u64, len: usize) bool {
         cur_page = std.math.add(u64, cur_page, pmm.PAGE_SIZE) catch return false;
     }
     return true;
-}
-
-fn validateContiguousGuestSpanHpa(vmid: u32, gpa: u64, len: usize) ?u64 {
-    if (len == 0) {
-        const page_hpa = translateGuestPageHpa(vmid, gpa) orelse return null;
-        return page_hpa + (gpa & 0xFFF);
-    }
-    const end = std.math.add(u64, gpa, @as(u64, @intCast(len - 1))) catch return null;
-    const first_page = gpa & ~@as(u64, 0xFFF);
-    const end_page = end & ~@as(u64, 0xFFF);
-    const first_hpa = translateGuestPageHpa(vmid, first_page) orelse return null;
-
-    var cur_page = first_page;
-    var expected_hpa = first_hpa;
-    while (true) {
-        const hpa = translateGuestPageHpa(vmid, cur_page) orelse return null;
-        if (hpa != expected_hpa) return null;
-        if (cur_page == end_page) break;
-        cur_page = std.math.add(u64, cur_page, pmm.PAGE_SIZE) catch return null;
-        expected_hpa = std.math.add(u64, expected_hpa, pmm.PAGE_SIZE) catch return null;
-    }
-    return first_hpa + (gpa & 0xFFF);
 }
 
 fn readGuestBytes(hhdm: u64, vmid: u32, gpa: u64, out: []u8) bool {
@@ -403,7 +423,6 @@ const DescriptorChainInfo = struct {
     request: virtio_blk.RequestHeader,
     storaged_req_type: u32,
     data_gpa: u64 = 0,
-    data_hpa: u64,
     data_len: u32,
     status_addr: u64,
 };
@@ -441,7 +460,6 @@ fn decodeDescriptorChain(hhdm: u64, vmid: u32, q: *virtio_blk.QueueState, chain_
         .request = req,
         .storaged_req_type = storaged_req_type,
         .data_gpa = 0,
-        .data_hpa = 0,
         .data_len = 0,
         .status_addr = 0,
     };
@@ -451,16 +469,16 @@ fn decodeDescriptorChain(hhdm: u64, vmid: u32, q: *virtio_blk.QueueState, chain_
 
     if ((d2.flags & virtio_blk.VIRTQ_DESC_F_NEXT) != 0) {
         if (operation == virtio_blk.VIRTIO_BLK_T_FLUSH) return error.InvalidDescriptor;
-        if (d2.len == 0 or d2.len > std.math.maxInt(u16) or d2.len % 512 != 0) return error.InvalidDescriptor;
+        if (d2.len == 0 or d2.len > buffer_grant.MAX_STAGING_LEN or d2.len % 512 != 0) return error.InvalidDescriptor;
         if (operation == virtio_blk.VIRTIO_BLK_T_IN and (d2.flags & virtio_blk.VIRTQ_DESC_F_WRITE) == 0) {
             return error.InvalidDescriptor;
         }
         if (operation == virtio_blk.VIRTIO_BLK_T_OUT and (d2.flags & virtio_blk.VIRTQ_DESC_F_WRITE) != 0) {
             return error.InvalidDescriptor;
         }
+        if (!validateGuestSpan(vmid, d2.addr, d2.len)) return error.InvalidGpa;
         info.data_len = d2.len;
         info.data_gpa = d2.addr;
-        info.data_hpa = validateContiguousGuestSpanHpa(vmid, d2.addr, d2.len) orelse return error.InvalidGpa;
 
         const d3 = readDescriptor(hhdm, vmid, q, d2.next) orelse return error.InvalidDescriptor;
         if ((d3.flags & virtio_blk.VIRTQ_DESC_F_INDIRECT) != 0) return error.InvalidDescriptor;
@@ -482,6 +500,7 @@ fn makeStoragedRequest(
     info: DescriptorChainInfo,
     vmid: u32,
     chain_head: u16,
+    staging_hpa: u64,
 ) storaged_protocol.BlkRequest {
     return .{
         .req_type = info.storaged_req_type,
@@ -489,7 +508,7 @@ fn makeStoragedRequest(
         .vmid = vmid,
         .chain_head = chain_head,
         .data_len = @intCast(info.data_len),
-        .data_hpa = info.data_hpa,
+        .data_hpa = staging_hpa,
     };
 }
 
@@ -561,20 +580,45 @@ fn processDescriptorChain(vmid: u32, inst: *virtio_blk.DeviceInstance, q: *virti
     const hhdm = bridge_hhdm_offset;
     const info = try decodeDescriptorChain(hhdm, vmid, q, chain_head);
 
-    var grant_id: u32 = 0;
-    if (info.data_len > 0) {
-        const dir: buffer_grant.GrantDirection = if (info.storaged_req_type == @backingInt(storaged_protocol.ReqType.read))
-            .write
-        else
-            .read;
-        grant_id = buffer_grant.acquireGrant(vmid, chain_head, info.data_gpa, info.data_hpa, info.data_len, dir) orelse return error.GrantFailed;
+    const is_read = (info.request.type == virtio_blk.VIRTIO_BLK_T_IN);
+    var storaged_sid: u32 = 0;
+    var storaged_gen: u32 = 0;
+    if (service_registry.findLocalByKind(.storaged)) |binding| {
+        storaged_sid = binding.service_id;
+        storaged_gen = binding.generation;
     }
+
+    var grant_id: u32 = 0;
+    var staging_hpa: u64 = 0;
     errdefer if (grant_id != 0) {
-        _ = buffer_grant.releaseGrant(grant_id, vmid);
+        buffer_grant.finishReclaim(grant_id, .cancelled);
     };
 
-    const is_read = (info.request.type == virtio_blk.VIRTIO_BLK_T_IN);
-    if (!recordInflightBlk(vmid, chain_head, grant_id, info.status_addr, info.data_len, is_read)) {
+    if (info.data_len > 0) {
+        const dir: buffer_grant.GrantDirection = if (is_read) .write else .read;
+        const acquired = buffer_grant.acquireStagingGrant(hhdm, .{
+            .vmid = vmid,
+            .port_id = 0,
+            .chain_head = chain_head,
+            .owner_service_id = storaged_sid,
+            .owner_service_gen = storaged_gen,
+            .owner_endpoint = @backingInt(identity.ReservedEndpoint.storaged),
+            .gpa = info.data_gpa,
+            .len = info.data_len,
+            .direction = dir,
+        }) orelse return error.GrantFailed;
+        grant_id = acquired.grant_id;
+        staging_hpa = acquired.staging_hpa;
+
+        if (!is_read) {
+            const dst: [*]u8 = @ptrFromInt(hhdm + staging_hpa);
+            if (!readGuestBytes(hhdm, vmid, info.data_gpa, dst[0..info.data_len])) {
+                return error.InvalidGpa;
+            }
+        }
+    }
+
+    if (!recordInflightBlk(vmid, chain_head, grant_id, storaged_sid, storaged_gen, info.data_gpa, info.status_addr, info.data_len, is_read)) {
         return error.Busy;
     }
     errdefer _ = takeInflightBlk(vmid, chain_head);
@@ -590,7 +634,7 @@ fn processDescriptorChain(vmid: u32, inst: *virtio_blk.DeviceInstance, q: *virti
         .endpoint = @backingInt(identity.ReservedEndpoint.kernel_control),
     };
 
-    const request = makeStoragedRequest(info, vmid, chain_head);
+    const request = makeStoragedRequest(info, vmid, chain_head, staging_hpa);
 
     const msg_page = try dipc.allocPageMessage(hhdm, kernel_addr, storaged_addr, std.mem.asBytes(&request));
     errdefer dipc.freePageMessage(msg_page);
@@ -655,21 +699,38 @@ pub fn handleVirtioBlkResponse(vmid: u32, head_idx: u16, io_status: u8) void {
     const hhdm = bridge_hhdm_offset;
 
     const req = takeInflightBlk(vmid, head_idx) orelse return;
+    var final_status: u8 = io_status;
     if (req.grant_id != 0) {
         const expected_dir: buffer_grant.GrantDirection = if (req.is_read) .write else .read;
-        const grant_ok = buffer_grant.validateGrant(req.grant_id, vmid, req.data_len, expected_dir) != null;
-        _ = buffer_grant.releaseGrant(req.grant_id, vmid);
-        if (!grant_ok) return;
+        const claimed = buffer_grant.claimForCompletion(
+            req.grant_id,
+            vmid,
+            @backingInt(identity.ReservedEndpoint.storaged),
+            req.owner_service_gen,
+            req.data_len,
+            expected_dir,
+        ) orelse return;
+        defer buffer_grant.finishReclaim(
+            req.grant_id,
+            if (final_status == virtio_blk.VIRTIO_BLK_S_OK) .completed else .dropped,
+        );
+
+        if (req.is_read and final_status == virtio_blk.VIRTIO_BLK_S_OK and claimed.owns_staging_page) {
+            const src: [*]const u8 = @ptrFromInt(hhdm + claimed.staging_hpa);
+            if (!writeGuestBytes(hhdm, vmid, req.data_gpa, src[0..req.data_len])) {
+                final_status = virtio_blk.VIRTIO_BLK_S_IOERR;
+            }
+        }
     }
 
     const inst = virtio_blk.getInstance(vmid) orelse return;
     const q = &inst.queues[0];
     if (!validateQueueMemory(vmid, q, inst.hasEventIdx()) or !isDescriptorIndexValid(q, head_idx)) return;
 
-    const wrote_status = writeGuestInt(u8, hhdm, vmid, req.status_addr, io_status);
+    const wrote_status = writeGuestInt(u8, hhdm, vmid, req.status_addr, final_status);
     const used_len: u32 = if (!wrote_status)
         0
-    else if (io_status == virtio_blk.VIRTIO_BLK_S_OK and req.is_read)
+    else if (final_status == virtio_blk.VIRTIO_BLK_S_OK and req.is_read)
         req.data_len + 1
     else
         1;
@@ -802,7 +863,7 @@ test "virtio-blk cross-page rings, failure completion, and event-idx suppression
     // must report used_len = 1 (not 513!) and trigger IRQ!
     _ = writeGuestInt(u8, hhdm, vmid, 0x1400, 0xFF);
     const gid = buffer_grant.acquireGrant(vmid, 0, 0x1200, 4 * pmm.PAGE_SIZE + 0x200, 512, .write).?;
-    try std.testing.expect(recordInflightBlk(vmid, 0, gid, 0x1400, 512, true));
+    try std.testing.expect(recordInflightBlk(vmid, 0, gid, 0, 0, 0x1200, 0x1400, 512, true));
     handleVirtioBlkResponse(vmid, 0, virtio_blk.VIRTIO_BLK_S_IOERR);
     try std.testing.expectEqual(@as(u8, virtio_blk.VIRTIO_BLK_S_IOERR), readGuestInt(u8, hhdm, vmid, 0x1400).?);
     try std.testing.expectEqual(@as(u16, 2), readGuestInt(u16, hhdm, vmid, q.device_addr + 2).?);
@@ -864,7 +925,7 @@ test "virtio-blk cross-page rings, failure completion, and event-idx suppression
     };
     _ = writeGuestInt(u16, hhdm, vmid, 0x1FE0 + 14, 2); // restore valid 2-descriptor FLUSH chain
     _ = writeGuestInt(u8, hhdm, vmid, 0x1400, 0xFF);
-    try std.testing.expect(recordInflightBlk(vmid, 0, 0, 0x1400, 0, false));
+    try std.testing.expect(recordInflightBlk(vmid, 0, 0, 0, 0, 0, 0x1400, 0, false));
     const ok_page = try dipc.allocPageMessage(hhdm, storaged_src, dst_addr, &resp_buf);
     defer dipc.freePageMessage(ok_page);
     try control_handler.handleKernelControlPage(hhdm, &table, ok_page);
@@ -875,11 +936,10 @@ test "virtio-blk request metadata matches storaged wire layout" {
     const info = DescriptorChainInfo{
         .request = .{ .type = virtio_blk.VIRTIO_BLK_T_OUT, .sector = 0x1122_3344_5566_7788 },
         .storaged_req_type = @backingInt(storaged_protocol.ReqType.write),
-        .data_hpa = 0x8877_6655_4433_2211,
         .data_len = 4096,
         .status_addr = 0xAABB_CCDD_EEFF_0011,
     };
-    const request = makeStoragedRequest(info, 0x1234_5678, 0x9ABC);
+    const request = makeStoragedRequest(info, 0x1234_5678, 0x9ABC, 0x8877_6655_4433_2211);
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(@TypeOf(request)));
     try std.testing.expectEqual(virtio_blk.VIRTIO_BLK_T_OUT, request.req_type);
     try std.testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), request.sector);
@@ -1092,9 +1152,9 @@ test "virtio-blk completion uses submit-time snapshot and enforces buffer_grant 
     TestState.backing[0][0x300] = 0xAA;
 
     const gid = buffer_grant.acquireGrant(vmid, 0, 0x2000, pmm.PAGE_SIZE, 512, .write).?;
-    try std.testing.expect(recordInflightBlk(vmid, 0, gid, 0x1200, 512, true));
+    try std.testing.expect(recordInflightBlk(vmid, 0, gid, 0, 0, 0x2000, 0x1200, 512, true));
     // Duplicate submission of same in-flight head must be rejected
-    try std.testing.expect(!recordInflightBlk(vmid, 0, gid, 0x1300, 512, true));
+    try std.testing.expect(!recordInflightBlk(vmid, 0, gid, 0, 0, 0x2000, 0x1300, 512, true));
 
     // Malicious guest overwrites descriptor 2 in guest RAM to point status to 0x1300
     _ = writeGuestInt(u64, bridge_hhdm_offset, vmid, 0x1020 + 0, 0x1300);
@@ -1119,4 +1179,182 @@ test "virtio-blk completion uses submit-time snapshot and enforces buffer_grant 
     // Duplicate/unsolicited completion is ignored
     handleVirtioBlkResponse(vmid, 0, virtio_blk.VIRTIO_BLK_S_OK);
     try std.testing.expectEqual(@as(usize, 1), TestState.irq_count);
+}
+
+test "virtio-blk staging grants isolate writes from guest TOCTOU, copy out discontiguous reads, and cancel on service crash" {
+    const scheduler = @import("../kernel/scheduler.zig");
+    const TestState = struct {
+        var backing: [24][4096]u8 align(4096) = undefined;
+        var irq_count: usize = 0;
+
+        fn translateDiscontiguous(_: u32, gpa: u64) ?u64 {
+            const page = gpa & ~@as(u64, 0xFFF);
+            return switch (page) {
+                0x1000 => 4 * pmm.PAGE_SIZE,
+                0x2000 => 3 * pmm.PAGE_SIZE,
+                0x3000 => 2 * pmm.PAGE_SIZE,
+                else => null,
+            };
+        }
+
+        fn recordIrq(_: u32, _: u8) void {
+            irq_count += 1;
+        }
+    };
+
+    @memset(std.mem.asBytes(&TestState.backing), 0);
+    const hhdm = @intFromPtr(&TestState.backing);
+    var entry = limine.MemmapEntry{
+        .base = 0,
+        .length = @sizeOf(@TypeOf(TestState.backing)),
+        .kind = limine.MEMMAP_USABLE,
+    };
+    var entries = [_]*limine.MemmapEntry{&entry};
+    var memmap = limine.MemmapResponse{ .revision = 0, .entry_count = 1, .entries = @ptrCast(&entries) };
+    pmm.init(&memmap, hhdm);
+    // Reserve guest backing pages 2, 3, 4 (corresponding to GPAs 0x3000, 0x2000, 0x1000)
+    pmm.setBit(2);
+    pmm.setBit(3);
+    pmm.setBit(4);
+
+    scheduler.init(hhdm);
+    service_registry.init();
+    buffer_grant.resetForTest();
+    defer buffer_grant.resetForTest();
+    init();
+    microvm_registry.init();
+    virtio_blk.init();
+
+    const storaged_sid = service_registry.reserve(.storaged, .core).?;
+    var table: endpoint_table.EndpointTable = undefined;
+    table.init();
+    table.registerReservedStoragedThread(0);
+
+    TestState.irq_count = 0;
+    const saved_hhdm = bridge_hhdm_offset;
+    setBridgeContext(hhdm, &table);
+    gpa_to_hpa_fn = TestState.translateDiscontiguous;
+    inject_irq_fn = TestState.recordIrq;
+    defer {
+        bridge_hhdm_offset = saved_hhdm;
+        bridge_endpoint_table = null;
+        gpa_to_hpa_fn = null;
+        inject_irq_fn = null;
+    }
+
+    const name: [32]u8 = "blk-stage".* ++ @as([23]u8, @splat(0));
+    const container: [32]u8 = @splat(0);
+    const vmid = microvm_registry.create(name, container, 1024, 1, 0, 0, 0, 0).?;
+    try std.testing.expect(microvm_registry.start(vmid));
+
+    const blk_inst = virtio_blk.getInstance(vmid).?;
+    const q = &blk_inst.queues[0];
+    q.* = .{
+        .ready = true,
+        .num = 8,
+        .desc_addr = 0x1000,
+        .driver_addr = 0x1200,
+        .device_addr = 0x1400,
+    };
+
+    const free_baseline = pmm.getFreePages();
+
+    // --- 1. Guest WRITE (1024 bytes spanning discontiguous GPA 0x1E00..0x2200) ---
+    var orig_write: [1024]u8 = undefined;
+    for (&orig_write, 0..) |*b, idx| b.* = @truncate(0x30 +% idx);
+    try std.testing.expect(writeGuestBytes(hhdm, vmid, 0x1E00, &orig_write));
+
+    _ = writeGuestInt(u32, hhdm, vmid, 0x1100, virtio_blk.VIRTIO_BLK_T_OUT);
+    _ = writeGuestInt(u32, hhdm, vmid, 0x1104, 0);
+    _ = writeGuestInt(u64, hhdm, vmid, 0x1108, 4);
+    _ = writeGuestInt(u8, hhdm, vmid, 0x1140, 0xFF);
+
+    // Desc 0 (header), Desc 1 (data, readable), Desc 2 (status, writable)
+    _ = writeGuestInt(u64, hhdm, vmid, 0x1000, 0x1100);
+    _ = writeGuestInt(u32, hhdm, vmid, 0x1008, 16);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x100C, virtio_blk.VIRTQ_DESC_F_NEXT);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x100E, 1);
+
+    _ = writeGuestInt(u64, hhdm, vmid, 0x1010, 0x1E00);
+    _ = writeGuestInt(u32, hhdm, vmid, 0x1018, 1024);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x101C, virtio_blk.VIRTQ_DESC_F_NEXT);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x101E, 2);
+
+    _ = writeGuestInt(u64, hhdm, vmid, 0x1020, 0x1140);
+    _ = writeGuestInt(u32, hhdm, vmid, 0x1028, 1);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x102C, virtio_blk.VIRTQ_DESC_F_WRITE);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x102E, 0);
+
+    _ = writeGuestInt(u16, hhdm, vmid, 0x1202, 1);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x1204, 0);
+
+    routeVirtioBlkNotify(vmid, 0);
+
+    const write_msg_phys = scheduler.receive() orelse return error.TestUnexpectedResult;
+    const write_req: *align(1) const storaged_protocol.BlkRequest = @ptrFromInt(hhdm + write_msg_phys + dipc.HEADER_SIZE);
+    const write_stage_hpa = write_req.data_hpa;
+    dipc.freePageMessage(write_msg_phys);
+
+    try std.testing.expect(write_stage_hpa != 0);
+    try std.testing.expectEqual(@as(u64, 0), write_stage_hpa & 0xFFF);
+    try std.testing.expect(write_stage_hpa != 4 * pmm.PAGE_SIZE);
+    try std.testing.expect(write_stage_hpa != 3 * pmm.PAGE_SIZE);
+
+    // Hostile guest mutates its own buffer concurrently after submit: staging page must stay unchanged!
+    var mutated: [1024]u8 = @splat(0xEE);
+    try std.testing.expect(writeGuestBytes(hhdm, vmid, 0x1E00, &mutated));
+    const write_stage_ptr: [*]const u8 = @ptrFromInt(hhdm + write_stage_hpa);
+    try std.testing.expectEqualSlices(u8, &orig_write, write_stage_ptr[0..1024]);
+
+    handleVirtioBlkResponse(vmid, 0, virtio_blk.VIRTIO_BLK_S_OK);
+    try std.testing.expectEqual(virtio_blk.VIRTIO_BLK_S_OK, readGuestInt(u8, hhdm, vmid, 0x1140).?);
+    try std.testing.expectEqual(free_baseline, pmm.getFreePages());
+    for (write_stage_ptr[0..1024]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+
+    // --- 2. Guest READ (1024 bytes spanning discontiguous GPA 0x1E00..0x2200) ---
+    var zero_buf: [1024]u8 = @splat(0);
+    try std.testing.expect(writeGuestBytes(hhdm, vmid, 0x1E00, &zero_buf));
+    _ = writeGuestInt(u32, hhdm, vmid, 0x1100, virtio_blk.VIRTIO_BLK_T_IN);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x101C, virtio_blk.VIRTQ_DESC_F_WRITE | virtio_blk.VIRTQ_DESC_F_NEXT);
+    _ = writeGuestInt(u8, hhdm, vmid, 0x1140, 0xFF);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x1202, 2);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x1206, 0);
+
+    routeVirtioBlkNotify(vmid, 0);
+
+    const read_msg_phys = scheduler.receive() orelse return error.TestUnexpectedResult;
+    const read_req: *align(1) const storaged_protocol.BlkRequest = @ptrFromInt(hhdm + read_msg_phys + dipc.HEADER_SIZE);
+    const read_stage_hpa = read_req.data_hpa;
+    dipc.freePageMessage(read_msg_phys);
+
+    var read_pattern: [1024]u8 = undefined;
+    for (&read_pattern, 0..) |*b, idx| b.* = @truncate(0x90 ^ idx);
+    const read_stage_ptr: [*]u8 = @ptrFromInt(hhdm + read_stage_hpa);
+    @memcpy(read_stage_ptr[0..1024], &read_pattern);
+
+    handleVirtioBlkResponse(vmid, 0, virtio_blk.VIRTIO_BLK_S_OK);
+    try std.testing.expectEqual(virtio_blk.VIRTIO_BLK_S_OK, readGuestInt(u8, hhdm, vmid, 0x1140).?);
+    var guest_read_out: [1024]u8 = undefined;
+    try std.testing.expect(readGuestBytes(hhdm, vmid, 0x1E00, &guest_read_out));
+    try std.testing.expectEqualSlices(u8, &read_pattern, &guest_read_out);
+    try std.testing.expectEqual(@as(u32, 1025), readGuestInt(u32, hhdm, vmid, 0x1404 + 8 + 4).?);
+    try std.testing.expectEqual(free_baseline, pmm.getFreePages());
+
+    // --- 3. Service crash/restart revocation cancels in-flight request with IOERR ---
+    _ = writeGuestInt(u8, hhdm, vmid, 0x1140, 0xFF);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x1202, 3);
+    _ = writeGuestInt(u16, hhdm, vmid, 0x1208, 0);
+    routeVirtioBlkNotify(vmid, 0);
+    const cancel_msg_phys = scheduler.receive() orelse return error.TestUnexpectedResult;
+    dipc.freePageMessage(cancel_msg_phys);
+
+    try std.testing.expectEqual(@as(usize, 1), cancelInflightBlkForService(storaged_sid));
+    try std.testing.expectEqual(virtio_blk.VIRTIO_BLK_S_IOERR, readGuestInt(u8, hhdm, vmid, 0x1140).?);
+    try std.testing.expectEqual(@as(usize, 0), buffer_grant.getActiveCountForVm(vmid));
+    try std.testing.expectEqual(free_baseline, pmm.getFreePages());
+
+    const irqs_after_cancel = TestState.irq_count;
+    // Late stale completion after cancellation must be ignored.
+    handleVirtioBlkResponse(vmid, 0, virtio_blk.VIRTIO_BLK_S_OK);
+    try std.testing.expectEqual(irqs_after_cancel, TestState.irq_count);
 }

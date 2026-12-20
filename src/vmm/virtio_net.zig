@@ -570,13 +570,18 @@ pub fn injectPacket(vmid: u32, data: []const u8) void {
     const head_idx = readGuestInt(u16, inst.vmid, ring_gpa) orelse return;
     if (!isDescriptorIndexValid(q, head_idx)) return;
 
-    // Validate the RX descriptor chain before consuming or writing into guest memory.
+    // Validate and snapshot the RX descriptor chain before consuming or writing
+    // into guest memory (prevents guest vCPU descriptor mutation TOCTOU).
+    const max_rx_segments: usize = 64;
+    var rx_snapshot: [max_rx_segments]TxDescSnapshot = undefined;
+    var rx_count: usize = 0;
     var curr_idx = head_idx;
     var steps: u32 = 0;
     var total_capacity: usize = 0;
     var valid_chain = false;
 
     while (steps < q.num) : (steps += 1) {
+        if (rx_count >= max_rx_segments) break;
         const desc = readDescriptor(inst.vmid, q, curr_idx) orelse break;
         if ((desc.flags & VIRTQ_DESC_F_INDIRECT) != 0) break;
         if ((desc.flags & VIRTQ_DESC_F_WRITE) == 0) break; // RX descriptors must be device-writable
@@ -584,6 +589,9 @@ pub fn injectPacket(vmid: u32, data: []const u8) void {
         const dlen = @as(usize, desc.len);
         if (!validateGuestSpan(inst.vmid, desc.addr, dlen)) break;
         total_capacity = std.math.add(usize, total_capacity, dlen) catch break;
+
+        rx_snapshot[rx_count] = .{ .addr = desc.addr, .len = desc.len };
+        rx_count += 1;
 
         if ((desc.flags & VIRTQ_DESC_F_NEXT) == 0) {
             valid_chain = true;
@@ -603,15 +611,11 @@ pub fn injectPacket(vmid: u32, data: []const u8) void {
 
     const copy_total = @min(total_capacity, data.len);
     var copied: usize = 0;
-    curr_idx = head_idx;
-    steps = 0;
-    while (steps < q.num and copied < copy_total) : (steps += 1) {
-        const desc = readDescriptor(inst.vmid, q, curr_idx) orelse return;
-        const chunk = @min(@as(usize, desc.len), copy_total - copied);
-        if (chunk > 0 and !writeGuestBytes(inst.vmid, desc.addr, data[copied .. copied + chunk])) return;
+    for (rx_snapshot[0..rx_count]) |seg| {
+        if (copied >= copy_total) break;
+        const chunk = @min(@as(usize, seg.len), copy_total - copied);
+        if (chunk > 0 and !writeGuestBytes(inst.vmid, seg.addr, data[copied .. copied + chunk])) return;
         copied += chunk;
-        if ((desc.flags & VIRTQ_DESC_F_NEXT) == 0) break;
-        curr_idx = desc.next;
     }
 
     markUsed(inst, 0, head_idx, @intCast(copied));
@@ -789,4 +793,52 @@ test "virtio-net Virtio-PCI v1.0 BAR0 common/isr/device config dispatch" {
     try std.testing.expectEqual(@as(u32, 0), handleBar0Read(vmid, 0x0A00));
     // Device config region at 0x0B00 mirrors MAC at MMIO 0x0100.
     try std.testing.expectEqual(handleRead(vmid, 0x100), handleBar0Read(vmid, 0x0B00));
+}
+
+test "virtio-net RX rejects non-writable descriptor chain without advancing avail index" {
+    const TestState = struct {
+        var backing: [4][4096]u8 align(4096) = undefined;
+        fn translate(_: u32, gpa: u64) ?u64 {
+            return switch (gpa & ~@as(u64, 0xFFF)) {
+                0x1000 => 0,
+                0x2000 => pmm.PAGE_SIZE,
+                else => null,
+            };
+        }
+    };
+    @memset(std.mem.asBytes(&TestState.backing), 0);
+    microvm_registry.init();
+    const vm_name: [32]u8 = @splat(0);
+    const vm_container: [32]u8 = @splat(0);
+    const vmid = microvm_registry.create(vm_name, vm_container, 1, 1, 0, 0, 0, 0).?;
+    try std.testing.expect(microvm_registry.start(vmid));
+
+    init();
+    hhdm_offset = @intFromPtr(&TestState.backing);
+    gpa_to_hpa_fn = TestState.translate;
+    defer {
+        hhdm_offset = 0;
+        gpa_to_hpa_fn = null;
+    }
+
+    const inst = getInstance(vmid).?;
+    const rx_q = &inst.queues[0];
+    rx_q.* = .{ .ready = true, .num = 4, .desc_addr = 0x1000, .driver_addr = 0x1200, .device_addr = 0x1400 };
+    // Desc 0 writable -> Desc 1 NOT writable (must reject entire chain!)
+    _ = writeGuestInt(u64, vmid, 0x1000, 0x2000);
+    _ = writeGuestInt(u32, vmid, 0x1008, 8);
+    _ = writeGuestInt(u16, vmid, 0x100C, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT);
+    _ = writeGuestInt(u16, vmid, 0x100E, 1);
+
+    _ = writeGuestInt(u64, vmid, 0x1010, 0x2100);
+    _ = writeGuestInt(u32, vmid, 0x1018, 8);
+    _ = writeGuestInt(u16, vmid, 0x101C, 0);
+    _ = writeGuestInt(u16, vmid, 0x101E, 0);
+
+    _ = writeGuestInt(u16, vmid, 0x1202, 1);
+    _ = writeGuestInt(u16, vmid, 0x1204, 0);
+
+    injectPacket(vmid, "0123456789abcdef");
+    try std.testing.expectEqual(@as(u16, 0), rx_q.last_avail_idx);
+    try std.testing.expectEqual(@as(u16, 0), readGuestInt(u16, vmid, 0x1402).?);
 }

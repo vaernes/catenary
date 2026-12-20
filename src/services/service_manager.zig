@@ -9,6 +9,8 @@ const service_launch = @import("service_launch.zig");
 const service_bootstrap = @import("service_bootstrap.zig");
 const task_loader = @import("task_loader.zig");
 const trust = @import("../kernel/trust.zig");
+const buffer_grant = @import("../vmm/buffer_grant.zig");
+const microvm_bridge = @import("../vmm/microvm_bridge.zig");
 const arch = @import("../arch.zig");
 const smp = arch.smp;
 
@@ -288,6 +290,12 @@ pub fn superviseFaultedServices(hhdm_offset: u64, local_node: dipc.Ipv6Addr) usi
         // before freeing DMA buffers, destroying its PML4, or spawning a replacement.
         if (!scheduler.reapTerminatedServiceThreads(entry.sid)) continue;
         smp.broadcastTlbShootdown(0);
+
+        if (entry.kind == .storaged) {
+            _ = microvm_bridge.cancelInflightBlkForService(entry.sid);
+        } else {
+            _ = buffer_grant.revokeAllForService(entry.sid);
+        }
 
         var dma_pages: [16]u64 = @splat(0);
         const dma_count = service_registry.drainDmaPages(entry.sid, &dma_pages);

@@ -320,6 +320,25 @@ pub fn prepareRestart(service_id: u32) ?u64 {
     return rotateCapability(service_id);
 }
 
+pub const LocalServiceBinding = struct {
+    service_id: u32,
+    generation: u32,
+};
+
+pub fn findLocalByKind(kind: service_bootstrap.ServiceKind) ?LocalServiceBinding {
+    ensureInit();
+    for (0..MAX_SERVICES) |i| {
+        const slot = slots[i];
+        if (slot.in_use and !slot.is_remote and slot.kind == kind) {
+            return .{
+                .service_id = slot.service_id,
+                .generation = slot.generation,
+            };
+        }
+    }
+    return null;
+}
+
 pub fn lookup(service_id: u32) ?Slot {
     ensureInit();
     for (0..MAX_SERVICES) |i| {
