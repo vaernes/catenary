@@ -1,9 +1,11 @@
 # Catenary OS: Project Plan and Status
 
-> **Scope and evidence:** Historical QEMU/KVM results cover the exercised configurations only. Physical hardware and power-loss evidence remain required for claims that depend on them; see the [acceptance matrix](#plan-acceptance). External guest installation media are user-supplied. `src/vmm/uefi_firmware.zig` is a self-test guest image (not full OVMF firmware), `nested_vmx.zig` is a state-machine model, and `containerd.zig` is not a full OCI image unpacker. Complete VM snapshot and restore are unavailable.
+> **Scope and evidence:** Historical QEMU/KVM results cover the exercised configurations only. Physical hardware and power-loss evidence remain required for claims that depend on them; see the [acceptance matrix](#plan-acceptance). External guest installation media are user-supplied. `src/vmm/uefi_firmware.zig` is a self-test guest image (with `src/vmm/pflash.zig` / `src/vmm/fw_cfg.zig` providing an early OVMF ROM bring-up path rather than a complete persistent UEFI/Secure Boot platform), `src/vmm/nested_vmx.zig` is a state-machine model, `src/arch/x86_64/vtd.zig` builds DMAR/SLPT structures without enabling live DMA translation (`GCMD_TE`), `src/user/protocols/cow_volume.zig` is not yet wired into live guest `virtio-blk` sector writes, and `src/user/containerd.zig` (`oci_runtime.zig`) is a digest/protocol harness rather than a full OCI tar/gzip image unpacker. Complete VM snapshot and restore fail closed as unavailable.
 
 ## Plan contents
 
+- [Hardening and platform milestones (0–29)](#hardening-and-platform-milestones)
+- [OS engineering audit and remediation roadmap](#plan-engineering-audit)
 - [Milestones, dependencies, and historical evidence](#expanded-scope-and-future-milestones)
 - [Virtualization](#plan-virtualization)
 - [Virtual guest networking](#plan-network)
@@ -12,21 +14,106 @@
 - [Guest data-plane buffers and grants](#plan-grants)
 - [Future acceptance matrix](#plan-acceptance)
 
-The sections below consolidate the project's plans and future acceptance criteria.
+The sections below consolidate the project's plans, baseline audit findings, and future acceptance criteria.
 Proposals and historical results are not evidence of current production readiness.
 
-## Hardening & Bare-Metal Platform Milestones (0–4 — Verified)
-1. **Milestone 0 — Kernel, VMX & Crypto Isolation Hardening (`9be4da3`)**:
-   - Fail-closed syscall dispatch bound to `current_thread.sid`, per-service DMA & delivered-recv page ownership tracking (`SYS_MAP_RECV`/`SYS_FREE_PAGE`/`SYS_SEND_PAGE`/`SYS_FB_DRAW*`/`SYS_GET_VARDE_LOG`/`SYS_GET_VM_CONSOLE_LOG`), `SYS_SERIAL_WRITE` `accessOk` + kernel-stack copy, `SYS_MAP_MMIO` RAM-overlap rejection, and `fb.drawRect` bounds clamping.
-   - Ring-3 ELF W^X (`PF_W`/`PF_X` + `ENTRY_NX`), AP core NXE/SMEP/SMAP/UMIP parity, IRQ-safe PMM locks, default-deny VMX MSR bitmap (`0xFF`) with VMCS guest MSR emulation, validated `XSETBV` (`#GP(0)`), trapped `CR0.CD`/`CR0.NW`, `decodeMmioWrite` page-boundary bounds, Virtio-Net TX descriptor snapshotting, directional `tx_key`/`rx_key` overlay AEAD, disjoint HTTP c2s/s2c nonce domains, constant-time MAC comparisons, and GitHub Actions CI (`.github/workflows/ci.yml`).
-2. **Milestone 1 — Host x86_64 Platform & Context Switching (`9be4da3`)**:
-   - Host ACPI table parser (`src/arch/x86_64/acpi.zig`: RSDP/XSDT/MADT/HPET/MCFG/DMAR), real MADT APIC ID bring-up, lower-half RWX `0x8000` trampoline unmap, PIT-calibrated TSC + per-AP 100 Hz LAPIC preemption timers (`0xEF`), calibrated `SYS_CLOCK_NS = 30`, host IOAPIC driver (`ioapic.zig`), dynamic MSI/IOAPIC IRQ broker (`irq_broker.zig`, vectors `0x40..0x4F`), PCIe ECAM `MCFG` config access, 64-op syscall mask (`SYS_MMAP = 31`, `SYS_IRQ_BIND = 32`, `SYS_IRQ_WAIT = 33`), Ring-3 fault resource cleanup, and per-thread `FXSAVE`/`FXRSTOR` preservation across cooperative switches.
-3. **Milestone 2 — Raft Consensus Safety & NVMe Hardening (`0a68c2d`)**:
-   - Raft §5.4.1 log up-to-date voting, `AppendEntries` §5.3 conflicting-suffix truncation, HMAC-SHA256 authenticated consensus RPCs (`signRpc`/`verifyRpc` via `@offsetOf`), loopback-only `storaged` disk admin, and NVMe `CAP.DSTRD` dynamic doorbells + `CID` verification + `sfence`.
-4. **Milestone 3 — Real IPv6 `FragmentGuard`, NVMe Snapshots/Audit & VT-d `DMAR` (`e4c9f21`)**:
-   - Bounded IPv6 extension-header/Fragment (`44`) walker in `net_overlay.zig`, ICMPv6 1-byte OOB fix in `netd.zig`, real 4 KiB chunked NVMe sector copy in `BLK_SNAPSHOT_VM_DISK`/`BLK_RESTORE_VM_DISK`, real NVMe AEAD readback verification in `BLK_SW_AUDIT_EXTENT`, ACPI `DMAR`/DRHD parser, and 3-node failover cluster convergence (`./test_qemu_cluster_3node.sh` PASS).
-5. **Milestone 4 — `netd` TCP/SMP Hardening, `clusterd` Source Validation & Hygiene**:
-   - Spinlock protection for `netd` neighbor/peer tables, TCP RX draining (>2 KiB connections), IPv4 header checksum & fragment rejection, IPv6 `payload_len` enforcement, calibrated-clock TCP ISN seeding, `clusterd` DIPC header bounds & loopback/local `netd` source enforcement, and repo hygiene (`guest_init` untracked).
+<a id="hardening-and-platform-milestones"></a>
+## Hardening & Bare-Metal Platform Milestones (0–29 — Baseline & Limits)
+
+1. **Milestones 0–4 — Core Isolation, Host ACPI/SMP, Consensus & Overlay Baseline (`9be4da3`..`709ddeb`)**:
+   - **M0 (`9be4da3`)**: Fail-closed syscall dispatch bound to `current_thread.sid`, per-service DMA/recv page ownership tracking, `SYS_SERIAL_WRITE` `accessOk` + stack copy, `SYS_MAP_MMIO` RAM-overlap check, Ring-3 ELF W^X (`PF_W`/`PF_X` + `ENTRY_NX`), AP NXE/SMEP/SMAP/UMIP parity, IRQ-safe PMM locks, default-deny VMX MSR bitmap (`0xFF`), trapped `CR0.CD`/`CR0.NW`, Virtio-Net TX descriptor snapshotting, directional overlay/HTTP AEAD keys, constant-time MAC checks, and CI (`.github/workflows/ci.yml`).
+   - **M1 (`9be4da3`)**: Host ACPI parser (`acpi.zig`: RSDP/XSDT/MADT/HPET/MCFG/DMAR), MADT APIC bring-up, lower-half trampoline unmap, PIT-calibrated TSC + 100 Hz LAPIC preemption timers (`0xEF`), `SYS_CLOCK_NS = 30`, host IOAPIC + IRQ broker (`0x40..0x4F`), PCIe ECAM `MCFG`, 64-op syscall mask (`SYS_MMAP = 31`, `SYS_IRQ_BIND = 32`, `SYS_IRQ_WAIT = 33`), and cooperative `FXSAVE`/`FXRSTOR`.
+   - **M2–M4 (`0a68c2d`, `e4c9f21`, `709ddeb`)**: Raft §5.4.1 log comparison + §5.3 conflict truncation, HMAC-authenticated consensus RPCs, NVMe `CAP.DSTRD` + `CID` + `sfence`, bounded IPv6 `FragmentGuard` header walker, 4 KiB chunked NVMe disk copy/AEAD audit, ACPI `DMAR`/DRHD discovery, `netd` spinlocks + TCP RX draining + IPv4/IPv6 length/checksum checks, and `clusterd` local/source validation.
+2. **Milestones 5–7 & 10, 13, 15–16 — Scheduler Blocking, Fast Syscalls, CSPRNG, VT-d & Service Supervision (`e3501a9`..`8b59acd`, `ee8506a`)**:
+   - **SMP blocking, timers & TLB shootdowns (`e3501a9`, `5ad53b1`, `6c3b9a4`)**: Added IRQ-safe `router.receiveOrPark` (`SYS_RECV_BLOCK = 36`), `SYS_SLEEP_NS = 34` sleep queue, cross-core TLB shootdown IPI (`0xEE`), VMX 256-bit `pending_irqs` bitmap + EOI exit handling, single-slot `buffer_grant.GrantTable` for `virtio-blk`, and NVMe `buildNvmePrp` / `NvmeCidTracker` helpers. *Audit limit:* `broadcastTlbShootdown` uses a bounded timeout before `pmm.freePage`, `SYS_MAP_RECV`/`SYS_MAP_MMIO` omit shootdowns, and guest `virtio-blk` I/O in `storaged` remains single-page (`<= 4096` B).
+   - **Entropy, VT-d model, `SYSCALL`/`SYSRET` & supervisor (`e7f6f97`, `b14fd3f`, `77e1a4a`, `8b59acd`, `ee8506a`)**: Added RDSEED/RDRAND-seeded ChaCha20 CSPRNG (`entropy.zig`), `SYS_GETRANDOM = 35`, `virtio_rng.zig`, VT-d register/4-level SLPT manager (`vtd.zig`), `IA32_STAR`/`LSTAR`/`FMASK` fast `SYSCALL`/`SYSRET` (`GDT` `0x2B`), and `service_manager.superviseFaultedServices` exponential-backoff restart. *Audit limit:* `vtd.init` leaves `GCMD_TE` disabled with an empty root table (`SlDomain` is unit-tested only); multi-threaded service fault teardown leaks sibling threads/PML4/claims; `fastSyscallEntry` lacks NMI/`#DB` IST isolation and canonical `RCX` validation.
+3. **Milestones 8–9, 11–12, 17, 21, 24 — Virtual Switch Gateway Services, NAT44 & Ed25519/X25519 Overlay KEX (`4f267e4`..`ceabac1`)**:
+   - **Built-in segment bootstrap & NAT44 (`4f267e4`, `1e46d0c`, `0416b0a`, `ceabac1`)**: Added RFC 2131 DHCPv4 responder, IPv6 SLAAC Router Advertisement responder, segment-scoped DNS A/AAAA responder (IPv4 UDP/53), virtual gateway ARP and IPv6 NDP Neighbor Advertisement responders, and policy-gated stateful `Nat44Table` translation in `virtual_switch.zig` / `netd.zig`.
+   - **Node PKI & ephemeral overlay KEX (`ade3fbc`, `bd794e5`, `0816836`)**: Added Ed25519 `ClusterCa`/`NodeCertificate` and signed ephemeral X25519 overlay handshake (`OverlayKexPayload`, HKDF directional session keys) in `cluster_keys.zig`, `clusterd.zig`, and `netd.zig`. *Audit limit:* every node derives the `ClusterCa` private signing key from `build_options.cluster_secret`, `g_ephemeral_dh` is generated once per boot, `netd` retains a `g_overlay_psk` fallback on initial peer creation and `.overlay_rekey`, and the wire framing is custom `COVL` UDP/47890 rather than RFC 9147 DTLS 1.3.
+4. **Milestones 14, 23, 26–27, 29 — CoW Volume Pool, Raft Snapshots, OCI Runtime Protocol & HTTP/JSON UI (`41a87f6`..`11173dc`)**:
+   - **CoW & OCI models (`41a87f6`, `d33eda3`, `48c582b`, `c713a06`)**: Added extent-mapped `CowPool` with serialized NVMe metadata (`cow_volume.zig`) and `oci_runtime.zig` SHA-256 layer digest verifier, spec translator, `ContainerRegistry`, log ring, and framed guest-agent protocol. *Audit limit:* live guest `virtio-blk` reads/writes still bypass `CowPool` directly to linear LBAs, `persistCowMetadata` overwrites metadata in-place without ping-pong journaling, and `containerd.zig` runs a synthetic boot self-test without tar/gzip rootfs extraction or a live guest vsock/serial transport.
+   - **Raft compaction, `InstallSnapshot` & Web UI (`4f267e4`, `48c582b`, `55f03fe`, `11173dc`, `7b946c6`)**: Added 64-entry sliding-window Raft compaction, `InstallSnapshotRequest`/`Reply`, peer re-admission handling, `std.http`/`std.json`-backed HTTP management parsing, multi-page HTML cluster UI (`http_mgmt.zig`), and `windowd` web-UI hints. *Audit limit:* Raft log entries remain volatile across reboots, `InstallSnapshot` carries metadata hashes without RSM state transfer, and candidate voting has a mid-term `voted_for` flip bug.
+5. **Milestones 18–20, 22, 25, 28 — Tier-B UEFI Platform Foundation, Virtual APIC/IOAPIC & MMIO Decode (`2c72be7`..`ac05e0f`)**:
+   - Added `vlapic.zig` (INIT/SIPI, fixed IPI, LVT timer model), `vioapic.zig` (24-pin redirection table), CFI01 `pflash.zig` (`0xFFC0_0000` with optional Limine `ovmf_code` module loading), QEMU `fw_cfg.zig` (`0x510`/`0x511`/`0x514` DMA + guest RSDP/XSDT/MADT/MCFG tables), `ramfb.zig` (`800x600` XRGB8888), Virtio-PCI v1.0 capability lists + PCIe ECAM/BAR0 sizing (`pc_platform.zig`), and unified x86 instruction decoding (`mmio_decode.zig`). *Audit limit:* all device models still execute inside Ring 0; `vlapic`/`vioapic` are not unified with `injectGuestInterrupt`; `MCFG` (`0xE000_0000`) disagrees with trapped ECAM (`0xB000_0000`); Virtio-PCI v1.0 capabilities advertise `common_cfg` at BAR0+0 while BAR0 serves Virtio-MMIO v2 registers; `efi_vars.zig` and `vtpm.zig` remain non-persistent Ring-0 prototypes.
+
+---
+
+<a id="plan-engineering-audit"></a>
+## OS Engineering Audit & Prioritized Remediation Roadmap (2026-12-20)
+
+> **Audit scope:** Static systems and security audit of the 53,370-LoC freestanding codebase (`108` Zig/assembly files across Ring 0, VMM, and `8` Ring-3 services) against `CONSTITUTION.md`, x86_64/VMX hardware architecture specifications, Raft consensus safety invariants, and acceptance gates `A10`–`A14`.
+
+### 1. Architectural Assessment
+
+Catenary OS has strong foundational bones: a clean capability-bitmask syscall surface (`src/syscall_abi.zig`, `src/services/service_bootstrap.zig`), W^X Ring-3 ELF loading with SMEP/SMAP/UMIP parity, single-owner DIPC page-transfer semantics (`docs/DIPC_OWNERSHIP.md`), deterministic fixed-allocation protocol state machines (`virtual_switch.zig`, `span_weave.zig`), and `x86_64`/`aarch64` freestanding build parity (`216/216` host unit tests on 2026-12-20).
+
+However, rapid feature expansion across Milestones 5–29 introduced **three systemic gaps** between the current tree and a bare-metal-capable Type-1 exokernel:
+1. **Ring-0 / Bare-Metal SMP Safety Bugs:** Hardware APIC ID indexing mismatches, shared per-core VMX host stacks across time-sliced vCPUs, unmapped stack guard pages, 4 KiB kernel stacks, non-blocking TLB shootdown timeouts before page reclamation, unconstrained `SYS_MAP_MMIO`, and inactive VT-d DMA remapping will cause triple faults, memory corruption, or Ring-0 privilege escalation on real multi-core hardware or hostile workloads.
+2. **Exokernel Boundary Erosion (`CONSTITUTION.md` §2.1):** Rather than keeping Ring 0 restricted to frame allocation, scheduling, EPT/VMCS isolation, and DIPC, virtual platform and device emulation (`virtio_*`, `pc_platform`, `pflash`, `fw_cfg`, `ramfb`, `efi_vars`, `vtpm`, `vlapic`, `vioapic`, `mmio_decode`) accumulated directly inside `kernel.elf`, while guest-writable HPAs are handed directly to `storaged`.
+3. **Model-vs-Live Integration Split:** Several subsystems exist as well-tested protocol modules (`vtd.SlDomain`, `cow_volume.CowPool`, `oci_runtime`, `vlapic`/`vioapic`, `SpanWeaveCluster`) that are either bypassed by the live data path or wired only to synthetic smoke payloads.
+
+### 2. Verified Engineering & Security Findings
+
+#### P0 — Bare-Metal SMP, Memory Safety & Ring-0 Isolation Blockers
+
+| ID | Subsystem & Files | Verified Finding & Impact | Blocks |
+| --- | --- | --- | --- |
+| `R0.1` | **APIC ID vs Logical CPU Index**<br>`src/arch/x86_64/gdt.zig`<br>`src/arch/x86_64/smp.zig`<br>`src/arch/x86_64/user_mode.zig` | `smp.apEntry` loads `TR` and `MSR_KERNEL_GS_BASE` by logical index `ap_idx` (`1..cpu_count-1`), whereas `gdt.getCurrentCpuId` / `setKernelRsp0` index `per_cpu_tss` and `per_cpu_syscall_data` by raw `CPUID.1:EBX[31:24]` LAPIC ID (clamped to `0` when `>= 8`). On bare-metal CPUs with non-contiguous/SMT APIC IDs (`0, 2, 4, 8`), APs leave their active `TSS.rsp0 == 0` (triple fault on Ring-3 trap) or overwrite BSP's `rsp0` / `SYSCALL` kernel stack. | Bare-metal SMP, `A10` |
+| `R0.2` | **Shared VMX Host Exit Stack**<br>`src/arch/x86_64/vmx.zig`<br>`src/control/control_handler.zig` | `VMCS_HOST_RSP` points to `per_cpu_host_stack[core_id]` (one stack per physical CPU) rather than a dedicated per-vCPU host stack. When vCPU A exits onto `per_cpu_host_stack[c]`, yields in `yieldToHostScheduler`, and vCPU B pinned to the same core takes a VM-exit, hardware resets `RSP` to the top of `per_cpu_host_stack[c]`, overwriting vCPU A's suspended stack frame, `FXSAVE` area, and `GuestRegs`. | Multi-VM / multi-vCPU SMP, `A10` |
+| `R0.3` | **Unapplied Guard Pages & 4 KiB Kernel Stacks**<br>`src/kernel/pmm.zig`<br>`src/arch/x86_64/user_mode.zig`<br>`src/kernel/scheduler.zig`<br>`src/vmm/virtio_net.zig` | `pmm.allocGuardedRegion` returns `guard_low_phys`/`guard_high_phys`, **but `paging.mapGuardPage` is never called**, leaving guard frames RW-mapped in HHDM. Worse, `scheduler.zig` allocates single unguarded **4 KiB** pages for kernel/VMX threads while `virtio_net.dispatchTxChain` allocates `stage: [dipc.MAX_PAYLOAD]u8` (~4 KiB) on the kernel stack, risking silent adjacent-page corruption. | Ring-0 memory safety, `A10` |
+| `R0.4` | **Unsafe TLB Shootdown Timeout & Missing Shootdowns**<br>`src/arch/x86_64/smp.zig`<br>`src/arch/x86_64/user_mode.zig` | `broadcastTlbShootdown` abandons waiting after `50,000` `pause` iterations (easily exceeded if a peer core has IRQs masked during 38,400-baud UART logging or a VM-exit), yet `SYS_FREE_PAGE`, `SYS_ALLOC_DMA`, and `rollbackMmap` immediately `pmm.freePage()`, allowing stale writable TLB use-after-free. `SYS_MAP_RECV` and `SYS_MAP_MMIO` omit shootdowns entirely across multi-threaded (`SYS_SPAWN_THREAD`) services. | Ring-0 isolation, `A10` |
+| `R0.5` | **Unrestricted `SYS_MAP_MMIO`**<br>`src/arch/x86_64/user_mode.zig` | Unlike `SYS_PORT_IN`/`OUT` (which enforce `pci_claims`), `SYS_MAP_MMIO` maps any non-RAM physical page `>= 1 MiB` into a `CAP_MMIO` service—including host `LAPIC` (`0xFEE0_0000`), `IOAPIC` (`0xFEC0_0000`), `VT-d` DRHD (`0xFED9_0000`), `MCFG` ECAM, or another service's PCI BARs (enabling arbitrary IPI injection or IOMMU/IRQ takeover from Ring 3). | Driver confinement, `A10` |
+| `R0.6` | **`SYSCALL`/`SYSRET` & `int 0x80` Entry Hazards**<br>`src/arch/x86_64/user_mode.zig`<br>`src/arch/x86_64/idt.zig` | `fastSyscallEntry` runs briefly in Ring 0 with user `RSP` before `swapgs` and before `sysretq` without dedicated `IST` stacks on NMI (`2`), `#DB` (`1`), or `#MC` (`18`) (only `#DF` uses `IST1`), and executes `sysretq` without checking canonical `%rcx` (Ring-0 `#GP` on user `RSP`, CVE-2012-0217 class). `syscallIsr` (`int 0x80`) loads `0x23` into `%gs`, clobbering `IA32_GS_BASE`. | Ring-0 entry safety, `A10` |
+| `R0.7` | **VT-d IOMMU Translation Disabled**<br>`src/arch/x86_64/vtd.zig` | `vtd.init` programs an all-zero root table (`GCMD_SRTP`) and flushes context cache, **never sets `GCMD_TE`**, and never binds `SlDomain` / `ContextEntry` mappings to `netd` or `storaged` PCI BDFs or `SYS_ALLOC_DMA` frames. Physical PCIe DMA can read/write arbitrary host RAM including Ring 0. | Hardware DMA isolation, `A10` |
+| `R0.8` | **Multi-Thread Fault Leak & Restart Race**<br>`src/arch/x86_64/user_mode.zig`<br>`src/services/service_manager.zig` | On a Ring-3 `#PF`/`#GP`, only the faulting thread is marked `.blocked`; sibling threads (`netd`/`storaged` pollers) keep running in the faulted PML4 while PML4/heap/ELF/DMA frames and `pci_claims` leak, and `superviseFaultedServices` spawns a duplicate service instance under the same `sid`. | Service recovery, `A10` |
+| `R0.9` | **Control-Plane Auth & HHDM Read Vector**<br>`src/control/control_handler.zig`<br>`src/arch/x86_64/vmx.zig` | `.registry_sync` lacks sender authentication; `isAuthorizedMicrovmSource` checks `hdr.src.endpoint` without `node_config.isLocalAddress(hdr.src.node)`; `.create_microvm` copies caller-supplied `kernel_phys`/`initramfs_phys` via HHDM directly into guest EPT pages without capability/ownership validation. | Control isolation, `A10`, `A12` |
+| `R0.10` | **SMP Scheduler TSC Accounting Race**<br>`src/kernel/scheduler.zig` | `last_tsc_stamp` is a single global scalar shared unsafely across all CPUs instead of `[smp.MAX_CPUS]u64`, skewing per-thread `total_tsc` accounting on SMP hosts. | Telemetry/quotas, `A10` |
+
+#### P0/P1 — Hypervisor Correctness, Exokernel Boundary & Full-VM Platform Gaps
+
+| ID | Subsystem & Files | Verified Finding & Impact | Blocks |
+| --- | --- | --- | --- |
+| `R1.1` | **AP vCPU `HLT` Termination & vCPU-0 Bias**<br>`src/arch/x86_64/vmx.zig` | Any AP vCPU (`cur_vcpu >= 1`) executing `HLT` runs `vmclear` and exits its run loop permanently instead of blocking until a virtual interrupt/IPI arrives; periodic timer ticks and `drainMicrovmIngress` also run exclusively on `cur_vcpu == 0`, breaking standard Linux/Windows/OVMF SMP idle loops. | SMP guests, `A10`, `A11` |
+| `R1.2` | **Guest `XCR0` / `AVX` State Leak**<br>`src/arch/x86_64/vmx.zig`<br>`src/kernel/scheduler.zig` | Guest `CPUID` exposes host `XSAVE`/`AVX` features and `VMEXIT_REASON_XSETBV` writes physical `XCR0` directly without saving/restoring host `XCR0` or using `XSAVE`/`XRSTOR` (only 512-byte `fxsave64`/`fxrstor64` is used), leaking `YMM`/`ZMM` state across vCPUs and services. | Multi-tenant VM isolation, `A10`, `A11` |
+| `R1.3` | **Cross-CPU `VMCLEAR`/`INVEPT` & Registry Locking**<br>`src/arch/x86_64/vmx.zig`<br>`src/vmm/microvm_registry.zig` | `invalidateEptRoot` executes `INVEPT` only on the calling CPU; `reclaimInstanceResources` fails to clear active VMCS state owned by remote CPUs (no remote `VMCLEAR`/`INVEPT` IPI). `microvm_registry.findMutable` drops `registry_lock` and returns raw `*Instance` pointers mutated concurrently across cores. | Safe VM teardown, `A10` |
+| `R1.4` | **Split Virtual Interrupt Controllers**<br>`src/arch/x86_64/vmx.zig`<br>`src/vmm/vlapic.zig`<br>`src/vmm/vioapic.zig`<br>`src/vmm/virtio_net.zig` | Guest LAPIC writes update both legacy inline arrays and `vlapic.zig`, while reads consult only legacy arrays; `vlapic.tickTimer` and `vioapic.raiseIrq` are disconnected from `injectGuestInterrupt` (breaking APIC-mode guests once 8259 PIC is masked); `virtio_net.injectPacket` sets `interrupt_status |= 1` without injecting a guest IRQ. | Generic Linux/Windows/UEFI guests, `A11` |
+| `R1.5` | **PCIe `MCFG`, BAR Relocation & Virtio-PCI Mismatch**<br>`src/vmm/pc_platform.zig`<br>`src/arch/x86_64/vmx.zig` | `fw_cfg` ACPI `MCFG` advertises ECAM at `0xE000_0000` while `vmx.zig` traps `0xB000_0000`; `>= 3 GiB` guest EPT RAM overlaps PCI MMIO (`isGuestMmioWindow` only excludes `>= 0xFD00_0000`); MMIO dispatch hardcodes `0xFD00_0000`/`0xFE00_0000` ignoring guest BAR reprogramming; PCI config advertises Virtio-PCI v1.0 `common_cfg` at BAR0+0 while BAR0 actually serves Virtio-MMIO v2 (`'virt'`) registers. | Standard OVMF / Ubuntu / Windows PCI drivers, `A11` |
+| `R1.6` | **Unconditional Nested VMX Stubs**<br>`src/arch/x86_64/vmx.zig`<br>`src/vmm/nested_vmx.zig` | VMX exits `19..27` and `50`/`53` (`VMCALL`..`VMXON`, `INVEPT`, `INVVPID`) advance guest `RIP` with VMX-success RFLAGS for all guests without `#UD` gating when nested VMX is disabled, CPL0/`CR4.VMXE` validation, or VMX instruction operand decoding. | Guest architectural compliance, `A10`, `A14` |
+| `R1.7` | **Ring-0 Virtual Device Bloat & Mutable Grant HPAs**<br>`src/arch/x86_64/vmx.zig`<br>`src/vmm/*`<br>`src/vmm/microvm_bridge.zig` | All virtual device models execute in Ring 0 (`CONSTITUTION.md` §2.1 debt), and `microvm_bridge` passes raw guest-writable `data_hpa` frames to `storaged` while guest EPT retains RW permissions (allowing concurrent guest mutation during AEAD/checksum staging). | Exokernel boundary, `#plan-grants`, `A10` |
+| `R1.8` | **Full-VM Firmware, vTPM, Media & Input Gaps**<br>`src/vmm/efi_vars.zig`<br>`src/vmm/vtpm.zig`<br>`src/vmm/pc_platform.zig` | `efi_vars.zig` and `vtpm.zig` are custom volatile Ring-0 prototypes rather than persistent `OVMF_VARS` `pflash` NVRAM + Secure Boot enrollment and standards-compliant TCG TPM 2.0 Part 3 command marshaling with encrypted NVMe persistence. Installer media (AHCI/ATAPI or Virtio-PCI v1.0 block/SCSI) and PS/2 or USB tablet/keyboard HID are not yet implemented. | `A11` (`Ubuntu 26.04 LTS`, `Windows 11 26H2`) |
+
+#### P1/P2 — Distributed Consensus, PKI, Storage & Networking Integration Gaps
+
+| ID | Subsystem & Files | Verified Finding & Impact | Blocks |
+| --- | --- | --- | --- |
+| `R2.1` | **Raft §5.2 Vote-Flip Bug, Volatile Log & 1-Node Quorum Fallback**<br>`src/user/protocols/clusterd_protocol.zig`<br>`src/user/clusterd.zig` | `ConsensusState.handleVoteRequestWithLog` allows an active candidate to change `voted_for` mid-term to a higher `candidate_node_id`, violating Raft §5.2 Election Safety (two leaders possible in one term). `ClusterCheckpoint` persists scalar `term`/`voted_for`/`commit_index` asynchronously without the Raft `entries[]` log; `InstallSnapshot` omits RSM state payload; `executeMgmtRequest` drops `cluster_size` to `1` whenever `activePeerCount() == 0`. | Consensus safety, `A12`, `A13` |
+| `R2.2` | **Shared-Secret CA Key & Legacy Fallback Paths**<br>`src/user/clusterd.zig`<br>`src/user/netd.zig`<br>`src/ipc/dipc.zig` | `ClusterCa.fromSeed(g_enroll_key)` derives the **CA private signing key** identically on every node from `cluster_secret` (any compromised node can mint arbitrary `NodeCertificate` identities). `g_ephemeral_dh` is static per boot; `netd` initializes/rekeys overlay peers with `g_overlay_psk` fallback over custom `COVL` UDP framing (not DTLS 1.3); `g_http_enc_last_seq` is one global volatile counter across all HTTP clients; legacy DIPC wire auth remains shared-HMAC without replay protection. | Unique node identity & transport security, `A12` |
+| `R2.3` | **`CowPool` & Multi-Page PRP Bypass on Guest Disks**<br>`src/user/storaged.zig`<br>`src/user/protocols/cow_volume.zig` | `storaged` creates a `CowPool` on disk attach/snapshot, **but live guest `virtio-blk` reads/writes bypass `CowPool`** (`translateAttachedVmSector` writes linear LBAs directly) and reject transfers `> 4096` bytes (`buildNvmePrp` unused on guest I/O). `persistCowMetadata` overwrites metadata LBAs in-place without atomic ping-pong/WAL commit. | Durable standalone disks & snapshots, `A10`, `A11` |
+| `R2.4` | **Synthetic Span-Weave Payloads vs Guest Volumes**<br>`src/user/storaged.zig`<br>`src/user/clusterd.zig`<br>`src/user/protocols/span_weave.zig` | Live `sealAndPersistSpanWeaveExtent` writes synthetic strings (`"catenary-sw-extent-v1:<gen>"`) rather than guest volume blocks, and guest `virtio-blk` writes are local-only rather than routed through a 3-node primary/replica/sentinel `SpanWeaveCluster` quorum pipeline. | Distributed virtual volumes, `A13` |
+| `R2.5` | **Fragment Reassembly, IPv6 DNS/DHCPv6 & IRQ Blocking**<br>`src/user/protocols/net_overlay.zig`<br>`src/user/protocols/virtual_switch.zig`<br>`src/user/netd.zig`<br>`src/user/storaged.zig` | `FragmentGuard` drops non-initial fragments rather than performing bounded reassembly for transport policy (`FUT-NET-EDGE`); built-in DNS only handles IPv4 UDP/53 and DHCPv6 is absent; `netd` (`rxPollerLoop`) and `storaged` poll hardware rings via `SYS_YIELD`/spinloops rather than sleeping on `SYS_IRQ_BIND`/`SYS_IRQ_WAIT`. | Edge networking & CPU efficiency, `A10`, `A12` |
+| `R2.6` | **Synthetic Container Runtime Harness**<br>`src/user/containerd.zig`<br>`src/user/protocols/oci_runtime.zig` | `containerd` hashes a static `0xAB` buffer and decodes a stack-local `GuestAgentFrame` at boot; OCI tar/gzip layer extraction, rootfs volume staging, and live MicroVM virtio-serial/vsock guest-agent channels remain unimplemented. | Container orchestration |
+
+### 3. Prioritized Remediation Roadmap
+
+Work must proceed in strict dependency order so higher-level VM, consensus, and distributed storage milestones do not build upon unsafe Ring-0 primitives:
+
+1. **Track R0 — Ring-0, Bare-Metal SMP & Capability Hardening (Prerequisite for `A10`)**
+   - **CPU/Stack/Syscall integrity (`R0.1`, `R0.2`, `R0.3`, `R0.6`, `R0.10`):** Unify all per-CPU indexing on `smp.getCurrentCpuId()` (hardware APIC-ID-to-logical-slot lookup); allocate dedicated guarded 32–64 KiB host stacks per vCPU thread and kernel thread (calling `paging.mapGuardPage` on both low/high guard frames and moving `virtio_net` staging off the kernel stack); add dedicated `IST` stacks for NMI, `#DB`, and `#MC`; canonical-check `%rcx` before `sysretq` and preserve `GS.base` in `int 0x80`; convert `last_tsc_stamp` to per-CPU storage.
+   - **Memory/MMIO/DMA/Control confinement (`R0.4`, `R0.5`, `R0.7`, `R0.8`, `R0.9`):** Make `broadcastTlbShootdown` synchronous with guaranteed per-core acknowledgment before any `pmm.freePage()` and emit shootdowns on `SYS_MAP_RECV`/`SYS_MAP_MMIO`; restrict `SYS_MAP_MMIO` to `pci_claims`-verified BAR ranges with an explicit host MMIO denylist (`LAPIC`, `IOAPIC`, `VT-d`, `HPET`, `MCFG`); program VT-d context entries per driver BDF from `SYS_ALLOC_DMA` SLPT domains and enable `GCMD_TE` (with queued/register IOTLB invalidation); terminate all sibling threads and reclaim PML4/DMA/PCI claims atomically before service restart; require local-node verification on control ops, authenticate `.registry_sync`, and replace raw `kernel_phys`/`initramfs_phys` pointers with capability-verified boot/grant handles.
+2. **Track R1A — Multi-vCPU VMX & Virtual Platform Correctness (Prerequisite for `A10` & `A11`)**
+   - **vCPU lifecycle & CPU state (`R1.1`, `R1.2`, `R1.3`, `R1.6`):** Implement architectural AP `HLT` sleep/wakeup on virtual IRQ/IPI/timer events and per-vCPU ingress/timer routing; save/restore host and guest `XCR0` + `XSAVE`/`XRSTOR` (or mask `XSAVE`/`AVX` in guest `CPUID` until enabled); add cross-CPU `VMCLEAR` and `INVEPT` IPIs on VM stop/teardown and replace raw `*Instance` returns with fine-grained per-VM locking; inject `#UD` on nested VMX instructions whenever nested VMX is not explicitly enabled for a support-VM profile.
+   - **Interrupt & PCIe/Virtio coherence (`R1.4`, `R1.5`):** Unify `vlapic` + `vioapic` + legacy 8259 PIC into a single authoritative IRQ router wired to `injectGuestInterrupt` and `virtio_net` RX; align `MCFG` and ECAM trap base (`0xB000_0000`), carve out a below-4 GiB PCI MMIO hole (`0xB000_0000..0xFFFF_FFFF`) redirecting `>= 2.75 GiB` guest RAM above `4 GiB`, honor dynamic PCI BAR relocation, and implement true Virtio-PCI v1.0 register access (`common_cfg`/`notify`/`isr`/`device_cfg`) alongside legacy MMIO MicroVM profiles.
+3. **Track R1B — Ring-3 VMM De-Privileging, Scoped Buffer Grants & Full-VM Platform (`A10` & `A11`)**
+   - **Exokernel device migration (`R1.7`):** Implement the multi-service immutable/pinned [buffer grant broker](#plan-grants) (eliminating mutable guest `data_hpa` exposure) and extract complex device models (`virtio-*`, `pc_platform`, `pflash`, `fw_cfg`, `ramfb`, `efi_vars`, `vtpm`) out of Ring 0 into capability-scoped Ring-3 VMM backend processes driven by synchronous I/O-exit forwarding.
+   - **Pinned Full-VM guest support (`R1.8`):** Add split `OVMF_CODE` (RO) + `OVMF_VARS` (persistent RW NVMe-backed CFI `pflash`) with UEFI Secure Boot key enrollment, standards-compliant TCG TPM 2.0 Part 3 command/response marshaling with encrypted per-VM NVMe state, Virtio-PCI v1.0 block/SCSI + AHCI/ATAPI ISO installer media, and PS/2 + USB HID pointer/keyboard input to pass `FUT-GUEST-U` (`Ubuntu Server 26.04 LTS`) and `FUT-GUEST-W` (`Windows 11 Pro 26H2`).
+4. **Track R2A — True Node PKI, Durable Raft & Authenticated Transport (`A12`)**
+   - **Consensus & persistence (`R2.1`):** Remove the mid-term candidate `voted_for` flip in `handleVoteRequestWithLog`; persist the Raft `entries[]` log and flush `current_term`/`voted_for` synchronously via NVMe WAL before sending consensus replies; serialize full RSM state in `InstallSnapshot`; prohibit `cluster_size = 1` auto-downgrade on multi-node-configured hosts.
+   - **Zero-shared-secret identity & transport (`R2.2`):** Provision an offline/genesis-only `ClusterCa` public root with unique per-node CSPRNG Ed25519 keys (never deriving the CA private key on member nodes), rotate ephemeral X25519 keys per session/rekey without PSK fallback, migrate node control/DIPC and overlay associations to mutually authenticated replay-safe transport (DTLS 1.3 / AEAD channels with per-session sequence state), and disable legacy shared-HMAC remote acceptance in secure mode.
+5. **Track R2B — Live CoW + 3-Node Span-Weave Volumes & Edge Networking (`A10`, `A12`, `A13`)**
+   - **Storage data plane (`R2.3`, `R2.4`):** Wire `CowPool` (with atomic ping-pong/journaled metadata commits) and multi-page `buildNvmePrp` DMA into live guest `virtio-blk` requests; route distributed guest volumes through the 3-node `SpanWeaveCluster` quorum pipeline (two independently flushed AEAD copies on distinct nodes + durable 2-of-3 Raft metadata commit before guest completion).
+   - **Edge networking, IRQ efficiency & containers (`R2.5`, `R2.6`):** Add bounded IPv4/IPv6 fragment reassembly before transport classification, IPv6 DNS + DHCPv6 bootstrap, and interrupt-driven (`SYS_IRQ_WAIT`) NIC/NVMe service loops; optionally complete real OCI tar/gzip layer unpacking and virtio-serial/vsock guest-agent channels in `containerd`.
+6. **Track R3 — Optional L1 Support MicroVM & Nested VMX (`A14`)**
+   - Only after `A10`/`A11` direct-VM isolation passes: implement full VMX instruction operand decoding, shadow VMCS lifecycle, EPT01+EPT12 -> EPT02 composition with `INVEPT`/`INVVPID` invalidation, and quota accounting for an isolated L1 Linux/KVM support MicroVM (`FUT-VIRT`, `FUT-SUPPORT-VM`).
 
 ---
 
@@ -232,27 +319,67 @@ The current code includes multiple-vCPU admission and AP startup, VM resource re
 
 ```
 src/
-├── arch/x86_64/
-│   ├── vmx.zig              # Ring-0 VMX, EPT radix walker, per-core stacks, virtual UART
-│   ├── smp.zig              # AP core bringup, vmx.initApCore invocation
-│   ├── gdt.zig              # Per-core TSS base discovery
-│   └── user_mode.zig        # Syscall dispatch for ops 28 & 29
+├── main.zig                 # Limine entry, boot integrity checks, subsystem init
+├── arch.zig                 # Cross-arch dispatch (x86_64 + aarch64 build parity)
+├── syscall_abi.zig          # 64-op capability-masked syscall ABI (ops 1..36)
+├── arch/
+│   ├── aarch64/cpu.zig      # AArch64 freestanding build stubs
+│   └── x86_64/
+│       ├── acpi.zig         # RSDP/XSDT/MADT/HPET/MCFG/DMAR discovery
+│       ├── gdt.zig          # Per-CPU GDT/TSS descriptors & SYSCALL data blocks
+│       ├── idt.zig          # Exception/IRQ/IPI gates (0x40..0x4F, 0xEE, 0xEF)
+│       ├── ioapic.zig       # Host IOAPIC redirection programming
+│       ├── irq_broker.zig   # Ring-3 IRQ binding & wait queues
+│       ├── paging.zig       # 4-level HHDM/user page tables, W^X & guard helpers
+│       ├── smp.zig          # MADT AP bring-up, LAPIC timers, TLB shootdown IPI
+│       ├── user_mode.zig    # SYSCALL/SYSRET & int 0x80 dispatch, MMIO/DMA/PCI claims
+│       ├── vmx.zig          # VMX/EPT engine, vCPU lifecycle & in-kernel exit dispatch
+│       └── vtd.zig          # Intel VT-d DMAR register probe & SLPT domain model
 ├── kernel/
-│   └── scheduler.zig        # Thread pinned_cpu affinity & AP core VMX scheduling
-├── vmm/
-│   ├── microvm_registry.zig # Multi-VM instance registry, spinlock synchronization, UART state
-│   ├── microvm_bridge.zig   # DIPC bridge & EPT address translation
-│   └── linux_boot.zig       # Linux bzImage & E820 setup
-├── control/
-│   └── control_handler.zig  # Multi-instance dynamic launch & core distribution
-├── syscall_abi.zig          # Syscall definitions (28 & 29)
+│   ├── pmm.zig              # Bitmap physical frame allocator & guarded region helper
+│   ├── scheduler.zig        # Per-core runqueues, sleep/recv parking, core affinity
+│   ├── entropy.zig          # RDSEED/RDRAND-conditioned ChaCha20 CSPRNG
+│   ├── trust.zig            # Kernel & Ring-3 ELF SHA-256 manifest verification
+│   └── varde_shell.zig      # Built-in Ring-0 diagnostic & recovery shell
+├── ipc/
+│   ├── dipc.zig             # Single-owner 4 KiB page-flipping DIPC message format
+│   └── router.zig           # Lock-protected service mailboxes & blocking receive
 ├── services/
-│   └── service_bootstrap.zig# Syscall whitelist bitmasks
+│   ├── service_bootstrap.zig# Per-service 64-bit syscall capability masks
+│   └── service_manager.zig  # Ring-3 ELF loader & exponential-backoff fault supervisor
+├── control/
+│   └── control_handler.zig  # Kernel control endpoint (VM launch/stop/teardown, storage ack)
+├── vmm/
+│   ├── microvm_registry.zig # Multi-VM/multi-vCPU registry, UART & device state
+│   ├── microvm_bridge.zig   # Ring-0 <-> Ring-3 DIPC bridge for virtio-net/virtio-blk
+│   ├── buffer_grant.zig     # Single-slot virtio-blk GPA grant tracker
+│   ├── linux_boot.zig       # Linux bzImage & E820 direct boot loader
+│   ├── pc_platform.zig      # Virtual PCIe ECAM, Virtio-PCI caps & guest ACPI builder
+│   ├── pflash.zig           # CFI01 flash ROM/OVMF_CODE MMIO model
+│   ├── fw_cfg.zig           # QEMU-style fw_cfg selector/DMA & ACPI table loader
+│   ├── ramfb.zig            # 800x600 XRGB8888 guest framebuffer model
+│   ├── vlapic.zig           # Virtual LAPIC state machine (INIT/SIPI, LVT timer)
+│   ├── vioapic.zig          # Virtual 24-pin IOAPIC redirection model
+│   ├── mmio_decode.zig      # x86_64 MMIO instruction decoder
+│   ├── virtio_{net,blk,rng}.zig # Virtual network, block & RNG device models
+│   ├── efi_vars.zig         # Prototype guest EFI variable state (volatile)
+│   ├── vtpm.zig             # Prototype guest vTPM register model (volatile)
+│   ├── nested_vmx.zig       # Nested VMX/EPT02 state-machine model
+│   └── vm_snapshot.zig      # Fail-closed VM snapshot/restore contract stub
 └── user/
-    ├── lib.zig              # Userspace syscall wrappers
-    └── windowd.zig          # Ring-3 TUI compositor, console pane & live switching
-test_qemu.sh                 # Automated smoke test harness (SMOKE_PROFILE=phase9)
-tests/                       # E2E test suite (Tiers 1-4)
+    ├── lib.zig              # Freestanding Ring-3 syscall/DIPC runtime
+    ├── netd.zig             # Virtio-Net/e1000 drivers, IPv4/IPv6/TCP, vSwitch & overlay
+    ├── storaged.zig         # NVMe driver, per-VM extents, CoW pool & Span-Weave AEAD
+    ├── clusterd.zig         # Enrollment, Raft consensus, fencing, HTTP API & repair
+    ├── configd.zig          # Local authority for vNIC policy & VM disk attachment
+    ├── windowd.zig          # Framebuffer TUI compositor, guest console & cluster ops
+    ├── dashd.zig            # Local telemetry dashboard service
+    ├── containerd.zig       # Partition WAL journal & OCI protocol self-test service
+    ├── telemetry.zig        # Periodic host/VM resource metrics collector
+    └── protocols/           # Pure state-machine & wire-protocol modules (virtual_switch,
+                             # net_overlay, span_weave, cow_volume, clusterd_protocol,
+                             # cluster_keys, cluster_journal, http_mgmt, oci_runtime, tcp)
+test_qemu*.sh                # Automated single-node, 2-node & 3-node QEMU/KVM smoke harnesses
 ```
 
 
@@ -293,47 +420,67 @@ compatibility are separate future projects, not prerequisites for these targets.
 <a id="plan-virtualization--2-current-baseline-and-evidence-limits"></a>
 ### 2. Current baseline and evidence limits
 
-The following describes the checked-in and currently modified source, not a new
-test result:
+The following describes the checked-in source and verified audit boundaries, not
+a new test result:
 
 * The [Linux boot loader](src/vmm/linux_boot.zig) parses an x86 Linux
   `bzImage` and constructs Linux boot parameters and a memory map. The
   [VMX core](src/arch/x86_64/vmx.zig) stages a kernel and initramfs, configures
-  VMX/EPT and guest state, and has Linux-entry and demo paths. The
-  [guest asset notes](assets/guest/README.md) describe the intended direct
-  Linux bring-up. This is a Linux-specific experimental baseline, not generic
-  firmware boot.
+  VMX/EPT and guest state, and has Linux-entry and demo paths. Early Tier-B
+  platform modules ([pflash.zig](src/vmm/pflash.zig),
+  [fw_cfg.zig](src/vmm/fw_cfg.zig), [ramfb.zig](src/vmm/ramfb.zig),
+  [pc_platform.zig](src/vmm/pc_platform.zig), [vlapic.zig](src/vmm/vlapic.zig),
+  [vioapic.zig](src/vmm/vioapic.zig), and
+  [mmio_decode.zig](src/vmm/mmio_decode.zig)) provide CFI ROM/OVMF loading,
+  `fw_cfg` DMA ACPI table delivery, and PCIe ECAM probing, while
+  [guest asset notes](assets/guest/README.md) describe direct Linux bring-up.
+  However, `MCFG` (`0xE000_0000`) currently disagrees with trapped ECAM
+  (`0xB000_0000`), Virtio-PCI v1.0 capabilities advertise `common_cfg` at
+  `BAR0+0` while `BAR0` still serves Virtio-MMIO v2 registers, and `>= 3 GiB`
+  guest RAM overlaps below-4 GiB PCI MMIO (`R1.5`). This remains an
+  experimental baseline, not working generic UEFI OS boot.
 * The [instance registry](src/vmm/microvm_registry.zig) contains per-instance
   EPT-root, VMCS, quota and device fields and admits one to four vCPUs. The VMX
   code has per-vCPU VMCS state and AP startup paths; the `phase30` profile targets
   a two-vCPU self-test guest. These do **not** establish complete per-vCPU
-  isolation, multi-vCPU correctness, or multi-tenant safety.
+  isolation, multi-vCPU correctness, or multi-tenant safety: `VMCS_HOST_RSP`
+  still shares one `per_cpu_host_stack` per physical CPU (`R0.2`), AP `HLT`
+  permanently parks the AP vCPU (`R1.1`), guest `XSETBV` mutates physical
+  `XCR0` without `XSAVE`/`XRSTOR` isolation (`R1.2`), `vlapic`/`vioapic` are
+  not unified with `injectGuestInterrupt` (`R1.4`), and `findMutable` returns
+  unlocked `*Instance` pointers (`R1.3`).
 * Existing [virtio-net](src/vmm/virtio_net.zig),
-  [virtio-blk](src/vmm/virtio_blk.zig), and
-  [MicroVM bridge](src/vmm/microvm_bridge.zig) code are bring-up paths, with
-  substantial guest device handling still adjacent to Ring 0. They are not
-  evidence of the bounded userspace backends described below. The
-  [storage service](src/user/storaged.zig) now rejects requests without
-  NVMe, serializes the shared block request layout, and issues NVMe Flush when
-  a volatile write cache is present. Virtio FUA is handled with a write-then-
-  flush fallback rather than the NVMe Write FUA bit. Scoped buffer grants,
-  power-loss/recovery evidence, and a durability guarantee remain absent.
+  [virtio-blk](src/vmm/virtio_blk.zig),
+  [virtio-rng](src/vmm/virtio_rng.zig), and
+  [MicroVM bridge](src/vmm/microvm_bridge.zig) code execute inside Ring 0
+  alongside platform MMIO models (`R1.7`), rather than as the bounded Ring-3
+  userspace backends described below. The
+  [storage service](src/user/storaged.zig) rejects requests without NVMe,
+  serializes the shared block request layout, and issues NVMe Flush when a
+  volatile write cache is present (handling Virtio FUA with write-then-flush).
+  Although [buffer_grant.zig](src/vmm/buffer_grant.zig) tracks a single active
+  `virtio-blk` GPA per VM and [vtd.zig](src/arch/x86_64/vtd.zig) models 4-level
+  VT-d SLPT tables, `microvm_bridge` still exposes guest-writable `data_hpa`
+  frames directly to `storaged` (`R1.7`), `vtd.init` does not enable `GCMD_TE`
+  DMA remapping (`R0.7`), and guest block I/O bypasses `CowPool` (`R2.3`).
 * Stop is asynchronous and the VMX path contains VMCS/EPT reclamation and
-  INVEPT mechanisms. Their presence and historical `phase10` markers do not
-  establish safe teardown under all concurrent vCPU, device, DMA and
-  invalidation races. The virtio-net backend rejects TX and RX when the
-  registry no longer reports the VM as running. Complete VM snapshot and
-  restore are unavailable: the prototype does not capture and coordinate the
-  full VM and the public operations fail closed.
+  local `INVEPT` mechanisms, but lacks cross-CPU `VMCLEAR`/`INVEPT` shootdown
+  IPIs when tearing down vCPUs active on remote cores (`R1.3`). Complete VM
+  snapshot and restore are unavailable: [vm_snapshot.zig](src/vmm/vm_snapshot.zig)
+  fails closed because full vCPU, memory, device, and disk capture are not
+  coordinated.
 * The [QEMU smoke script](test_qemu.sh) defines Linux guest serial milestones
   and can run Catenary inside QEMU accelerated by the **external host's** KVM.
   Its presence is not a recorded successful run. The historical scenario tests
   described in [TEST_INFRA.md](TEST_INFRA.md) used models and constructed
   traces; their runner is not present here and they are not live VM evidence.
-* General-purpose UEFI boot, Windows installation, vTPM 2.0, a durable
-  virtual-disk contract, and Catenary-provided nested VMX/KVM are unimplemented
-  as complete end-to-end features in this VMM. No firmware, Windows, nested-KVM,
-  or physical-host acceptance test was run as part of this documentation change.
+* General-purpose UEFI installation, persistent Secure Boot variables,
+  standards-compliant vTPM 2.0, installer media, HID input, a durable
+  virtual-disk contract, and Catenary-provided nested VMX/KVM remain
+  incomplete (`efi_vars.zig` and `vtpm.zig` are volatile prototypes, and nested
+  VMX exits currently stub-succeed without `#UD` gating or operand decode;
+  `R1.6`, `R1.8`). No firmware, Windows, nested-KVM, or physical-host
+  acceptance test was run as part of this documentation update.
 
 In the existing QEMU/KVM smoke arrangement, the external Linux/KVM host is L0,
 Catenary is L1, and its test Linux guest is L2. That arrangement is useful for
@@ -876,17 +1023,17 @@ implementations:
 <a id="plan-network--baseline-and-boundary"></a>
 ### Baseline and boundary
 
-[virtio-net](src/vmm/virtio_net.zig) contains guest queue handling and a DIPC handoff to `netd`; the [MicroVM bridge](src/vmm/microvm_bridge.zig), [router](src/ipc/router.zig), and [netd](src/user/netd.zig) provide other existing transport pieces, including an experimental encrypted overlay. These do not establish the complete secure switching and multi-node acceptance contract below. Legacy [DIPC](src/ipc/dipc.zig) uses a shared cluster HMAC without replay protection; neither that key nor guest-supplied MAC/IP addresses is individual identity.
+[virtio-net](src/vmm/virtio_net.zig) contains guest queue handling and a DIPC handoff to `netd` (note that `virtio_net.injectPacket` currently sets `interrupt_status` without triggering guest IRQ injection; `R1.4`); the [MicroVM bridge](src/vmm/microvm_bridge.zig), [router](src/ipc/router.zig), and [netd](src/user/netd.zig) provide other existing transport pieces, including an experimental encrypted overlay (`net_overlay.zig`). Legacy [DIPC](src/ipc/dipc.zig) uses a shared cluster HMAC without replay protection; neither that key nor guest-supplied MAC/IP addresses is individual identity.
 
-The current partial path additionally uses [virtual_switch.zig](src/user/protocols/virtual_switch.zig) for bounded IPv4/IPv6 TCP/UDP classification, host-provided MAC/IP bindings, per-port ingress/egress rules, attachment generations, and policy revisions. Guest TX is identified by its kernel-generated MicroVM endpoint, never parsed as a `netd` command, and cannot fall through to raw NIC transmit. Local `configd` polls kernel VM snapshots, attaches a host-assigned MAC to each running VM on the default local segment, and requests detach when a VM stops or disappears. Identical attach and detach retries are idempotent; switch-wide monotonic generations prevent stale requests from affecting a later attachment and fail closed on exhaustion. `configd` validates local `netd` acknowledgements, including their source node, request ID, generation and revision.
+The current partial path uses [virtual_switch.zig](src/user/protocols/virtual_switch.zig) for bounded IPv4/IPv6 TCP/UDP/ICMP classification, host-provided MAC/IP bindings, per-port ingress/egress rules, attachment generations, policy revisions, built-in segment gateway responders (RFC 2131 DHCPv4, IPv6 SLAAC Router Advertisements, IPv4 UDP/53 DNS A/AAAA, and virtual gateway ARP/NDP), and policy-enforced stateful `Nat44Table` uplink translation. Guest TX is identified by its kernel-generated MicroVM endpoint, never parsed as a `netd` command, and cannot fall through to raw NIC transmit. Local `configd` polls kernel VM snapshots, attaches a host-assigned MAC to each running VM on the default local segment, and requests detach when a VM stops or disappears. Identical attach and detach retries are idempotent; switch-wide monotonic generations prevent stale requests from affecting a later attachment and fail closed on exhaustion. `configd` validates local `netd` acknowledgements, including their source node, request ID, generation and revision.
 
 The local native shell accepts `vnic-bind <vm-id> <ipv4-or-> <ipv6-or->`, for example `vnic-bind 2 10.77.0.2 fd00::2`. A hyphen clears that address family. This replaces the **host's permitted source-address bindings**, not the guest's own network configuration; it is volatile, supports at most one address per family through this command, and clears both ingress and egress allow rules on every successful update. The port therefore remains default-deny until explicitly authorized. Only local `windowd` may request the change; `configd` serializes and retries it using a correlated request ID and the current attachment generation/revision. A timeout is indeterminate, not proof of failure. Invalid, duplicate, multicast, loopback and conflicting bindings are rejected. Operators can add and revoke rules with `vnic-allow` and `vnic-clear`.
 
 Only `netd` may request the kernel to queue a policy-approved frame for a currently running VM. The `vnic-bind` profile checks configuration and detach, while `phase10` checks selected local guest-to-guest traffic; the cluster harnesses also exercise overlay paths. These checks do not establish all the acceptance cases below.
 
-For existing DIPC forwarding, local service source endpoints are bound to their service capabilities, and remote source claims are accepted only from `netd` with a valid cluster tag. Incoming wire messages must match their IPv6 source address and cannot claim a local or loopback source. This remains a shared-key, non-confidential protocol without replay protection; the separate experimental guest overlay is not the proposed DTLS transport below.
+For existing DIPC forwarding, local service source endpoints are bound to their service capabilities, and remote source claims are accepted only from `netd` with a valid cluster tag. Incoming wire messages must match their IPv6 source address and cannot claim a local or loopback source. This remains a shared-key, non-confidential protocol without replay protection. Although `netd` and `clusterd` now exchange Ed25519-signed ephemeral X25519 overlay handshakes (`OverlayKexPayload`), every node currently derives the `ClusterCa` signing key from `cluster_secret`, `netd` retains a `g_overlay_psk` fallback on initial peer setup and `.overlay_rekey`, and wire framing uses custom `COVL` UDP/47890 packets rather than the proposed RFC 9147 DTLS 1.3 transport (`R2.2`).
 
-The complete bootstrap, authorized uplink, fragment/reassembly, lifecycle, policy-convergence and independently authenticated transport contracts remain acceptance work. Existing ARP/NDP, flow state, counters, fragment guards and overlays are partial implementations, not evidence that the matrix below passes.
+The complete bootstrap (including IPv6 DNS transport and DHCPv6), bounded fragment reassembly (`FragmentGuard` currently drops non-initial fragments rather than reassembling permitted fragmented flows; `R2.5`), interrupt-driven NIC wakeup (`netd` currently polls via `SYS_YIELD`), policy-convergence, and independently authenticated transport contracts remain acceptance work. Existing ARP/NDP, DHCPv4/SLAAC/DNS, NAT44, flow state, counters, fragment guards and overlays are partial implementations, not evidence that the matrix below passes.
 
 Keep device access and packet switching, policy, overlay, and address management in Ring 3, using capability-limited handoffs and the proposed [buffer ownership contract](#plan-grants). Ring 0 supplies physical isolation, local IPC, scheduling, and virtualization primitives. DIPC control messages and guest Ethernet frames are distinct planes and must not be interpreted interchangeably.
 
@@ -994,9 +1141,11 @@ implementation required here already exists.
 ### 1. Current implementation and limits
 
 - [storaged](src/user/storaged.zig) already scans for NVMe, initializes
-	controller and I/O queues, and has NVMe read/write command paths. It is not
-	accurate to describe NVMe support as entirely future work.
-- When no NVMe device is found, requests now complete with I/O error instead of
+	controller and I/O queues, includes multi-page PRP2/PRP-list construction
+	(`buildNvmePrp`) and an async `NvmeCidTracker`, and has NVMe read/write
+	command paths. It is not accurate to describe NVMe support as entirely future
+	work.
+- When no NVMe device is found, requests complete with I/O error instead of
 	returning synthetic success. Host-local smoke writes use the same NVMe path
 	as other block requests; `vmid == 0` no longer bypasses persistence.
 - Flush requests issue an NVMe Flush when Identify Controller reports a
@@ -1008,13 +1157,25 @@ implementation required here already exists.
 	contract.
 - The [virtio-blk device](src/vmm/virtio_blk.zig) and
 	[guest bridge](src/vmm/microvm_bridge.zig) implement queue notification,
-	descriptor handling, DIPC routing, and completion/interrupt plumbing. The
-	bridge now serializes the shared 32-byte
+	descriptor handling, DIPC routing, single-slot GPA grant tracking
+	([buffer_grant.zig](src/vmm/buffer_grant.zig)), and completion/interrupt
+	plumbing. The bridge serializes the shared 32-byte
 	[block request](src/user/protocols/storaged_protocol.zig) directly,
-	including VM/chain identity and buffer metadata. Descriptor lengths and
-	sector alignment are bounded to the current single-page NVMe PRP path. The
-	present direct host-physical-address path is not evidence that the scoped
-	DMA and ownership design below exists.
+	including VM/chain identity and buffer metadata. Live guest `virtio-blk`
+	requests in `storaged` remain bounded to single-page (`<= 4096` byte)
+	transfers (`buildNvmePrp` is not yet wired to multi-page guest requests), and
+	`microvm_bridge` still passes guest-writable `data_hpa` addresses rather than
+	immutable/pinned grant snapshots (`R1.7`, `R2.3`).
+- [cow_volume.zig](src/user/protocols/cow_volume.zig) implements an
+	extent-mapped Copy-on-Write pool with serialized NVMe metadata, and
+	`storaged` instantiates a `CowPool` during disk attach/snapshot commands.
+	However, **live guest `virtio-blk` reads and writes currently bypass
+	`CowPool`**, translating directly to linear in-place LBAs
+	(`translateAttachedVmSector`), and `persistCowMetadata` overwrites its NVMe
+	metadata region in place without ping-pong or WAL crash atomicity (`R2.3`).
+	Likewise, live `storaged` Span-Weave operations (`sealAndPersistSpanWeaveExtent`)
+	currently AEAD-seal synthetic test payloads (`"catenary-sw-extent-v1:<gen>"`)
+	rather than guest virtual-disk blocks (`R2.4`).
 - `containerd` reserves LBA 8191 for a single-writer write-ahead journal and
 	scans all 16 configured partition-header sectors on startup. A checksummed
 	intent contains the exact versioned partition header; the writer flushes the
@@ -1022,20 +1183,18 @@ implementation required here already exists.
 	clears and flushes the journal. Startup replays a valid intent idempotently
 	before scanning. Invalid nonzero journal or header sectors stop allocation
 	rather than treating possibly damaged metadata as free. Legacy version-1
-	partition headers remain readable. QEMU seeds a valid uncommitted intent and
-	observes replay, scan, a new transaction, header readback, and journal clear.
-	This is single-writer software recovery for the current host-local
-	`containerd` metadata workflow, exercised against QEMU storage, not power-cut
-	evidence or proof that real devices honor flushes. `storaged` also implements
-	per-VM extents and experimental Span-Weave staging, audit and repair paths;
-	those do not establish the complete durable-volume or authorization contract.
-	An unattached VM's block requests fail closed. Complete VM snapshot and
-	restore requests are unavailable: the prototype does not coordinate a disk,
-	memory and device capture. A metadata read error stops the scan and prevents
-	subsequent writes. The host-local request and response path uses loopback addresses and
-	validates endpoint, node, message length, and response operation, so a change
-	of the node's network address does not invalidate this exchange.
-- The default QEMU smoke path now observes an actual NVMe write, an FUA
+	partition headers remain readable, while [oci_runtime.zig](src/user/protocols/oci_runtime.zig)
+	provides unit-tested SHA-256 layer verification and guest-agent framing
+	without real tar/gzip image extraction (`R2.6`). QEMU seeds a valid
+	uncommitted intent and observes replay, scan, a new transaction, header
+	readback, and journal clear. This is single-writer software recovery for the
+	host-local `containerd` metadata workflow against QEMU storage, not power-cut
+	evidence or proof that real devices honor flushes. An unattached VM's block
+	requests fail closed. Complete VM snapshot and restore requests fail closed
+	as unavailable. A metadata read error stops the scan and prevents subsequent
+	writes. The host-local request and response path uses loopback addresses and
+	validates endpoint, node, message length, and response operation.
+- The default QEMU smoke path observes an actual NVMe write, an FUA
 	write+flush fallback, and readback of a test partition header. The
 	`journal-recovery` profile seeds a valid intent record and verifies QEMU
 	replay and transaction completion. These are QEMU integration checks only;
@@ -1571,10 +1730,11 @@ outcomes so each run can be reproduced and checked against the invariants.
 <a id="plan-cluster--current-implementation-and-limits"></a>
 ### Current implementation and limits
 
-- [The DIPC router](src/ipc/router.zig) routes local messages or hands remote messages to `netd`; [netd](src/user/netd.zig) contains a virtio NIC driver and an IPv6/DIPC networking path. [clusterd](src/user/clusterd.zig) and its [protocol](src/user/protocols/clusterd_protocol.zig) provide discovery, resource advertisements, remote launch requests, and telemetry. A request or timeout does not establish safe ownership transfer or failover.
-- [DIPC authentication](src/ipc/dipc.zig) uses a cluster-wide shared HMAC key without replay protection. Any holder can impersonate another node; it is neither an individual node identity nor encryption. The separate guest switch and encrypted overlay are experimental and do not by themselves establish the proposed identity and policy contract.
+- [The DIPC router](src/ipc/router.zig) routes local messages or hands remote messages to `netd`; [netd](src/user/netd.zig) contains `virtio-net` and `e1000` NIC drivers and an IPv4/IPv6/TCP + DIPC networking path. [clusterd](src/user/clusterd.zig) and its [protocol](src/user/protocols/clusterd_protocol.zig) provide discovery, resource advertisements, remote launch requests, telemetry, 64-entry sliding-window Raft compaction, and metadata-only `InstallSnapshot` RPCs. A request or timeout does not establish safe ownership transfer or failover.
+- [DIPC authentication](src/ipc/dipc.zig) uses a cluster-wide shared HMAC key without replay protection. Any holder can impersonate another node; it is neither an individual node identity nor encryption. Although [cluster_keys.zig](src/user/protocols/cluster_keys.zig) adds Ed25519 `ClusterCa` / `NodeCertificate` verification, every node currently derives the `ClusterCa` private signing key deterministically from `build_options.cluster_secret` (`R2.2`), so unique per-node non-impersonable identity is not yet established.
+- [ConsensusState](src/user/protocols/clusterd_protocol.zig) and [cluster_journal.zig](src/user/protocols/cluster_journal.zig) persist scalar `current_term`, `voted_for`, `commit_index`, and `desired_revision` to ping-pong NVMe sectors, but do **not** persist the Raft `entries[]` log, flush votes asynchronously rather than before sending vote/append replies, transmit only metadata hashes in `InstallSnapshot`, fall back to `cluster_size = 1` when `activePeerCount() == 0`, and contain a non-standard candidate `voted_for` mid-term flip in `handleVoteRequestWithLog` (`R2.1`).
 - [Boot initialization](src/main.zig) compares a software kernel hash with a configured expected hash. Without one, production mode fails closed and non-production mode is permissive. The expected hash may come from the boot command line; the check is not a hardware-rooted trust chain. [The manifest](src/kernel/trust.zig) and [service verification](src/services/service_manager.zig) are not evidence of UEFI Secure Boot enforcement, TPM-backed measured boot, remote attestation, or a hardware-protected node identity.
-- [windowd](src/user/windowd.zig), [dashd](src/user/dashd.zig), and [configd](src/user/configd.zig) provide native interface and telemetry paths. [clusterd](src/user/clusterd.zig) includes enrollment, consensus, fencing and management paths; the [two-node](test_qemu_cluster.sh) and [three-node](test_qemu_cluster_3node.sh) scripts exercise selected cluster scenarios. Those paths do not establish the complete authenticated management, partition and failover guarantees below.
+- [windowd](src/user/windowd.zig), [dashd](src/user/dashd.zig), [configd](src/user/configd.zig), and [http_mgmt.zig](src/user/protocols/http_mgmt.zig) (`std.http`/`std.json` parser + HTML web UI) provide native and HTTP management paths (noting `g_http_enc_last_seq` currently tracks anti-replay via a single volatile global sequence counter; `R2.2`). The [two-node](test_qemu_cluster.sh) and [three-node](test_qemu_cluster_3node.sh) scripts exercise selected cluster scenarios, not the complete authenticated management, partition and failover guarantees below.
 - [storaged](src/user/storaged.zig) has an NVMe path, fails block requests when no NVMe is available, issues NVMe Flush when Identify Controller reports a volatile write cache, and handles virtio FUA with a write-then-flush fallback. QEMU write/flush/readback does not establish physical power-loss durability, native NVMe FUA, crash recovery, quorum, or durable replication.
 
 <a id="plan-cluster--design-boundaries-and-assumptions--proposed"></a>
@@ -1633,7 +1793,7 @@ Run future integration tests against real Catenary nodes in QEMU and, for fencin
 <a id="plan-grants"></a>
 ## Guest data-plane buffers and grants — proposed, not implemented
 
-The [virtual network plan](#plan-network) needs packet buffers and scoped grants that do not yet exist as a complete contract. This proposal does **not** change the one-owner disposal invariant in the [DIPC ownership rules](docs/DIPC_OWNERSHIP.md), imply that a DIPC control page is a guest Ethernet frame, or grant a service arbitrary access to guest memory.
+The [virtual network plan](#plan-network) and Ring-3 VMM device migration (`R1.7`) need packet/block buffers and scoped grants that do not yet exist as a complete contract. Although [buffer_grant.zig](src/vmm/buffer_grant.zig) introduces a single-slot Ring-0 `GrantTable` tracking one active `virtio-blk` GPA range per VM, it neither snapshots/pins immutable pages against concurrent guest EPT mutation nor replaces raw `data_hpa` forwarding. This proposal does **not** change the one-owner disposal invariant in the [DIPC ownership rules](docs/DIPC_OWNERSHIP.md), imply that a DIPC control page is a guest Ethernet frame, or grant a service arbitrary access to guest memory.
 
 <a id="plan-grants--authority-and-lifetime"></a>
 ### Authority and lifetime
